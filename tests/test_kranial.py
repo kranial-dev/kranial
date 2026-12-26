@@ -17,8 +17,8 @@ import kranial as k  # noqa: E402
 
 
 def run_cli(*argv, db):
-    return subprocess.run([sys.executable, str(ROOT / "kranial.py"), "--db", str(db), *argv],
-                          capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-m", "kranial", "--db", str(db), *argv],
+                          capture_output=True, text=True, cwd=str(ROOT))
 
 
 class KranialTests(unittest.TestCase):
@@ -835,10 +835,10 @@ class RecipeTests(unittest.TestCase):
                 "platform": "Windows", "gpus": [
                     {"name": "AMD Radeon RX 9700", "vram_bytes": 16 * 2**30}]}),
                 encoding="utf-8")
-            res = subprocess.run([sys.executable, str(ROOT / "kranial.py"),
+            res = subprocess.run([sys.executable, "-m", "kranial",
                                   "setup", "--plan", "--hardware-json", str(hw_file),
                                   "--out", str(out), "--home", str(home)],
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, cwd=str(ROOT))
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse(home.exists())
             plan = json.loads(out.read_text(encoding="utf-8"))
@@ -854,10 +854,10 @@ class RecipeTests(unittest.TestCase):
                 "platform": "Linux", "gpus": [
                     {"name": "AMD Radeon RX 9070", "vram_bytes": 16 * 2**30}]}),
                 encoding="utf-8")
-            res = subprocess.run([sys.executable, str(ROOT / "kranial.py"),
+            res = subprocess.run([sys.executable, "-m", "kranial",
                                   "setup", "--plan", "--json",
                                   "--hardware-json", str(hw_file)],
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, cwd=str(ROOT))
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(json.loads(res.stdout)["decision"]["engine"],
                              "radiance")

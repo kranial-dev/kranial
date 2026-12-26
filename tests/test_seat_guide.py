@@ -9,7 +9,7 @@ import pathlib
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-GUIDE = (ROOT / "KRANIAL_SEAT_GUIDE.md").read_text(encoding="utf-8")
+GUIDE = (ROOT / "kranial" / "KRANIAL_SEAT_GUIDE.md").read_text(encoding="utf-8")
 
 ONE_LINER = (
     "Kranial: on every ticket, claim your lease first, checkpoint state "

@@ -18,9 +18,9 @@ import kranial as k  # noqa: E402
 
 
 def run_cli(*argv, db):
-    return subprocess.run([sys.executable, str(ROOT / "kranial.py"),
+    return subprocess.run([sys.executable, "-m", "kranial",
                            "--db", str(db), *argv],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, cwd=str(ROOT))
 
 
 GOOD_TICKET = """\
@@ -181,7 +181,7 @@ class RolesTests(unittest.TestCase):
         self.assertIn("ERROR", res.stdout)
 
     def test_roles_doc_covers_contracts_and_both_topologies(self):
-        doc = (ROOT / "ROLES.md").read_text(encoding="utf-8")
+        doc = (ROOT / "kranial" / "ROLES.md").read_text(encoding="utf-8")
         for role in k.ROLE_CONTRACTS:
             self.assertIn(role, doc, role)
         self.assertIn("Roles are contracts, not required seats", doc)
@@ -307,7 +307,7 @@ class PresetsTests(RolesTests):
         self.assertEqual(data["preset"]["label"], "Custom / veteran mapping")
 
     def test_preset_doc_covers_all_presets(self):
-        doc = (ROOT / "ROLES.md").read_text(encoding="utf-8")
+        doc = (ROOT / "kranial" / "ROLES.md").read_text(encoding="utf-8")
         for name in ("solo model worker", "small orchestrated team",
                      "large parallel team", "custom / veteran mapping"):
             self.assertIn(name, doc.lower(), name)

@@ -29,10 +29,22 @@ No existing tool needs to be replaced for Kranial to be useful.
 ## Quickstart
 
 Prerequisites: **Python 3.10+** (tested on 3.15.x). No third-party
-dependencies and no install step — the CLI uses only the Python standard
-library. Run every command from the folder containing `kranial.py` and
-`migrations/`, because paths are relative. On some systems the
-interpreter is `python3` instead of `python`.
+dependencies — the CLI uses only the Python standard library. Install
+from PyPI (alpha, not yet published — build locally from this repo with
+`python -m pip wheel .` first):
+
+```sh
+pip install kranial
+kranial --help
+```
+
+or run from a clone without installing:
+
+```sh
+python -m kranial --help
+```
+
+On some systems the interpreter is `python3` instead of `python`.
 
 ```sh
 # 1. Plan first — hardware/stack detection, engine recommendation, and a
