@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""kranial — alpha CLI: leases, checkpoints, resume over the SQLite ledger.
+
+Stdlib only. DB path: --db, else $KRANIAL_DB, else $TRANSCENDENCE_DB,
+else ~/.kranial/transcendence.sqlite. No other defaults are assumed.
+
+    python kranial.py migrate
+    python kranial.py claim --ticket T-XXX --holder Sherry
+    python kranial.py heartbeat --ticket T-XXX --holder Sherry
+    python kranial.py checkpoint --ticket T-XXX --holder Sherry --state-json '{...}'
+    python kranial.py resume --ticket T-XXX
+    python kranial.py evidence add --ticket T-XXX --path <p> --kind report
+    python kranial.py gate --ticket T-XXX --gate ALBERT --inspector Albert --outcome APPROVED
+    python kranial.py precedents "<fts5 query>"
+
+Migrations live in migrations/ (v1..v4), applied forward-only and
+idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SQL_DIR = Path(__file__).resolve().parent / "migrations"
+MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
+              (2, SQL_DIR / "0002_fts5_rag.sql"),
+              (3, SQL_DIR / "0003_caretaker.sql"),
+              (4, SQL_DIR / "0004_leases_checkpoints.sql")]
+SGT = timezone(timedelta(hours=8))
+
+
+def default_db_path() -> Path:
+    return Path(os.environ.get("KRANIAL_DB")
+                or os.environ.get("TRANSCENDENCE_DB")
+                or Path.home() / ".kranial" / "transcendence.sqlite")
+
+
+def now_sgt() -> str:
+    return datetime.now(SGT).isoformat(timespec="seconds")
+
+
+def _fmt_iso(dt):
+    return dt.astimezone(SGT).isoformat(timespec="seconds")
+
+
+def connect(db: Path) -> sqlite3.Connection:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+@contextmanager
+def db_conn(db):
+    conn = connect(Path(db))
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def user_version(conn) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def migrate(db: Path) -> list[int]:
+    applied = []
+    with db_conn(db) as conn:
+        for version, path in MIGRATIONS:
+            if user_version(conn) >= version:
+                continue
+            conn.executescript(path.read_text(encoding="utf-8"))
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (version, now_sgt()))
+            conn.execute(f"PRAGMA user_version = {version}")
+            conn.commit()
+            applied.append(version)
+    return applied
+
+
+def _require_ticket(conn, ticket_id):
+    if not conn.execute("SELECT 1 FROM ticket WHERE id = ?", (ticket_id,)).fetchone():
+        raise SystemExit(f"error: unknown ticket {ticket_id!r} (add-ticket first)")
+
+
+def _require_table(conn, table):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,)).fetchone():
+        raise SystemExit(f"error: table {table} missing — run migrate first")
+
+
+def _active_lease(conn, ticket_id):
+    return conn.execute(
+        "SELECT * FROM lease WHERE ticket_id = ? AND released_at IS NULL",
+        (ticket_id,)).fetchone()
+
+
+def cmd_migrate(args):
+    applied = migrate(Path(args.db))
+    print(f"migrated: {applied}" if applied else "already up to date")
+
+
+def cmd_status(args):
+    db = Path(args.db)
+    if not db.exists():
+        print(f"db: {db} (missing — run migrate)")
+        return
+    with db_conn(db) as conn:
+        print(f"db: {db}")
+        print(f"user_version: {user_version(conn)}")
+        for table in ("ticket", "lease", "checkpoint", "evidence", "ticket_gate"):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                            (table,)).fetchone():
+                print(f"  {table}: {conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]} rows")
+
+
+def cmd_claim(args):
+    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    expires = _fmt_iso(at + timedelta(seconds=args.ttl_seconds))
+    with db_conn(Path(args.db)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "lease")
+        cur = _active_lease(conn, args.ticket)
+        if cur and datetime.fromisoformat(cur["expires_at"]) > at and cur["holder"] != args.holder:
+            raise SystemExit(
+                f"error: {args.ticket} leased by {cur['holder']} until {cur['expires_at']}")
+        if cur:
+            conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                         (_fmt_iso(at), cur["id"]))
+        conn.execute(
+            "INSERT INTO lease (ticket_id, holder, acquired_at, heartbeat_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (args.ticket, args.holder, _fmt_iso(at), _fmt_iso(at), expires))
+        conn.commit()
+    print(f"claimed {args.ticket} for {args.holder} until {expires}")
+
+
+def cmd_heartbeat(args):
+    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    with db_conn(Path(args.db)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "lease")
+        cur = _active_lease(conn, args.ticket)
+        if not cur or cur["holder"] != args.holder:
+            raise SystemExit(f"error: {args.ticket} not leased by {args.holder}")
+        if datetime.fromisoformat(cur["expires_at"]) <= at:
+            raise SystemExit(f"error: lease for {args.ticket} expired at {cur['expires_at']}")
+        expires = _fmt_iso(at + timedelta(seconds=args.ttl_seconds))
+        conn.execute("UPDATE lease SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
+                     (_fmt_iso(at), expires, cur["id"]))
+        conn.commit()
+    print(f"heartbeat {args.ticket} for {args.holder} until {expires}")
+
+
+def cmd_checkpoint(args):
+    if bool(args.state_file) == bool(args.state_json):
+        raise SystemExit("error: exactly one of --state-file / --state-json is required")
+    raw = (Path(args.state_file).read_text(encoding="utf-8")
+           if args.state_file else args.state_json)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"error: state is not JSON: {exc}")
+    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    with db_conn(Path(args.db)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "checkpoint")
+        seq = args.seq
+        if seq is None:
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM checkpoint WHERE ticket_id = ?",
+                (args.ticket,)).fetchone()[0]
+        conn.execute(
+            "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (args.ticket, args.holder, seq, canonical, digest, now_sgt()))
+        conn.commit()
+    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest[:16]}...")
+
+
+def cmd_resume(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "checkpoint")
+        lease = _active_lease(conn, args.ticket)
+        row = conn.execute(
+            "SELECT * FROM checkpoint WHERE ticket_id = ? ORDER BY seq DESC LIMIT 1",
+            (args.ticket,)).fetchone()
+        out = {"ticket": args.ticket, "lease": dict(lease) if lease else None,
+               "checkpoint": None}
+        if row:
+            ok = hashlib.sha256(row["state_json"].encode("utf-8")).hexdigest() == row["state_sha256"]
+            out["checkpoint"] = {"id": row["id"], "holder": row["holder"], "seq": row["seq"],
+                                 "created_at": row["created_at"], "sha256_ok": ok,
+                                 "state": json.loads(row["state_json"])}
+            if not ok:
+                print(f"warning: checkpoint seq={row['seq']} sha256 mismatch", file=sys.stderr)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_evidence_add(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_ticket(conn, args.ticket)
+        conn.execute(
+            "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256, width, height,"
+            " opaque, bbox, in_repo, committed_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (args.ticket, args.path, args.kind, args.bytes, args.sha256,
+             args.width, args.height, args.opaque, args.bbox,
+             1 if args.in_repo else 0, args.committed_sha))
+        conn.commit()
+    print(f"evidence recorded for {args.ticket}: {args.path}")
+
+
+def cmd_gate(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_ticket(conn, args.ticket)
+        conn.execute(
+            "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
+            " decision_md_anchor) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (args.ticket, args.gate, args.inspector, args.outcome,
+             args.at or now_sgt(), args.verbatim, args.decision_md_anchor))
+        conn.commit()
+    print(f"gate {args.outcome} recorded for {args.ticket}")
+
+
+def _fts_query(query: str) -> str:
+    if any(c in query for c in '"*:^') or any(
+            t in ("AND", "OR", "NOT", "NEAR") for t in query.split()):
+        return query
+    return " ".join(f'"{t}"' for t in query.split())
+
+
+def cmd_precedents(args):
+    kinds = ("episode", "decision") if args.kind == "all" else (args.kind,)
+    hits = []
+    with db_conn(Path(args.db)) as conn:
+        for kind in kinds:
+            if kind == "episode":
+                q = ("SELECT e.id, e.date, e.title, e.source, e.ticket_id,"
+                     " snippet(episode_fts, 1, '[', ']', '…', 12) AS snippet,"
+                     " bm25(episode_fts) AS rank"
+                     " FROM episode_fts JOIN episode e ON e.rowid = episode_fts.rowid"
+                     " WHERE episode_fts MATCH ? ORDER BY rank LIMIT ?")
+            else:
+                q = ("SELECT d.id, d.date, d.author, d.title, d.source, d.ticket_id,"
+                     " snippet(decision_fts, -1, '[', ']', '…', 12) AS snippet,"
+                     " bm25(decision_fts) AS rank"
+                     " FROM decision_fts JOIN decision d ON d.rowid = decision_fts.rowid"
+                     " WHERE decision_fts MATCH ? ORDER BY rank LIMIT ?")
+            for r in conn.execute(q, (_fts_query(args.query), args.limit)):
+                hit = dict(r); hit["kind"] = kind
+                hits.append(hit)
+    hits.sort(key=lambda h: h["rank"])
+    for h in hits[:args.limit]:
+        print(json.dumps(h, ensure_ascii=False))
+    if not hits:
+        print(f"no precedents for {args.query!r}", file=sys.stderr)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description="kranial alpha CLI")
+    p.add_argument("--db", default=str(default_db_path()), help="DB path (default: %(default)s)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("migrate").set_defaults(fn=cmd_migrate)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+
+    a = sub.add_parser("claim"); a.set_defaults(fn=cmd_claim)
+    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--ttl-seconds", type=int, default=900); a.add_argument("--at")
+
+    a = sub.add_parser("heartbeat"); a.set_defaults(fn=cmd_heartbeat)
+    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--ttl-seconds", type=int, default=900); a.add_argument("--at")
+
+    a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
+    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--seq", type=int)
+
+    a = sub.add_parser("resume"); a.set_defaults(fn=cmd_resume)
+    a.add_argument("--ticket", required=True)
+
+    ev = sub.add_parser("evidence")
+    ev_sub = ev.add_subparsers(dest="ev_cmd", required=True)
+    a = ev_sub.add_parser("add"); a.set_defaults(fn=cmd_evidence_add)
+    a.add_argument("--ticket", required=True); a.add_argument("--path", required=True)
+    a.add_argument("--kind", required=True); a.add_argument("--bytes", type=int)
+    a.add_argument("--sha256"); a.add_argument("--width", type=int)
+    a.add_argument("--height", type=int); a.add_argument("--opaque", type=int)
+    a.add_argument("--bbox"); a.add_argument("--in-repo", action="store_true")
+    a.add_argument("--committed-sha")
+
+    a = sub.add_parser("gate"); a.set_defaults(fn=cmd_gate)
+    a.add_argument("--ticket", required=True); a.add_argument("--gate", required=True)
+    a.add_argument("--inspector", required=True); a.add_argument("--outcome", required=True)
+    a.add_argument("--at"); a.add_argument("--verbatim"); a.add_argument("--decision-md-anchor")
+
+    a = sub.add_parser("precedents"); a.set_defaults(fn=cmd_precedents)
+    a.add_argument("query"); a.add_argument("--kind", default="all",
+                                            choices=["all", "episode", "decision"])
+    a.add_argument("--limit", type=int, default=10)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except sqlite3.IntegrityError as exc:
+        raise SystemExit(f"error: constraint — {exc}")
+    except sqlite3.OperationalError as exc:
+        raise SystemExit(f"error: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
