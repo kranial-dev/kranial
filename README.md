@@ -54,6 +54,42 @@ Setup never moves/renames the file; with `--no-migrate` it leaves the
 schema alone, otherwise only pending migrations are applied
 (forward-only, idempotent).
 
+## Guided setup recipes
+
+`setup --plan` (or `--dry-run`, which prints the scaffold plan first) detects
+hardware/OS, picks an engine from a decision table, and prints a gated install
+plan — prerequisite checks, per-step size/source/hash-or-digest pin/rollback,
+a VRAM-sized default model, harness/runtime wiring, seed profiles and a smoke
+ticket. **Plan mode touches nothing:** no directories, no downloads, no
+installs. Each step is gated until the previous one is confirmed; nothing runs
+on the user's machine without a gate. `--hardware-json FILE` overrides probing
+(`{"platform": ..., "gpus": [{"name": ..., "vram_bytes": ..., "driver": ...}]}`),
+`--json` prints machine-readable output, `--out FILE` writes the plan JSON to
+that one file (scratch only).
+
+| Hardware | Engine | Route |
+|---|---|---|
+| Windows/Linux NVIDIA Blackwell (RTX 50-series) | **Basalt** | Prebuilt release archive v0.11.0 (hash-pinned), driver R580+, CUDA 13 + cuBLAS, `uv` venv, `basalt doctor` |
+| Linux AMD RDNA3/4 (incl. Strix) | **Radiance** | Codeberg StillDeadcode/radiance 2.13.0, Docker `stilldeadcode/radiance` (digest-pinned), amdgpu + ROCm 10.1 check, compose `tp1`; source-build fallback (CMake/Ninja/ROCm) |
+| Windows AMD RDNA4 | **Brilliance** | adamczhang/Brilliance 2026.12.25 win64 zip (SHA256-pinned), Windows 11 + Adrenalin 26.11.2; R9700 supported, 9070/9060 XT **preview** (labelled, never the default); smoke profile MiniCPM5-2B (3.04 GiB) |
+
+Default model is sized to VRAM (≥20 GiB → Qwen3-32B Q4_K_M, ≥12 GiB →
+Qwen3-14B, ≥6 GiB → Qwen3-8B, else MiniCPM5-2B); Brilliance defaults to the
+pinned MiniCPM5-2B smoke profile until a larger model is proven.
+
+**Validation provenance is stated honestly:** this machine has no AMD GPU, so
+the Radiance and Brilliance recipes are marked
+*untested-on-AMD here — community evidence needed* in every plan and seed
+profile. Preview GPUs are labelled `preview` in the GPU-support check and
+never promoted to default.
+
+```sh
+python kranial.py setup --plan                 # detect + print plan, touches nothing
+python kranial.py setup --plan --json --out scratch/plan.json
+python kranial.py setup --dry-run              # scaffold plan + recipe plan
+python kranial.py setup                        # only this writes config + migrates
+```
+
 ## Database path
 
 `migrate` creates the DB if needed. Path resolution, first match wins:

@@ -670,3 +670,102 @@ class DefaultsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecipeTests(unittest.TestCase):
+    def _hw(self, platform, gpus):
+        return k.detect_hardware(platform_name=platform, machine="test",
+                                 env={}, gpus=gpus)
+
+    def _plan(self, platform, gpus):
+        return k.build_recipe_plan(hardware=self._hw(platform, gpus))
+
+    def test_decision_blackwell_basalt(self):
+        p = self._plan("Windows", [{"name": "NVIDIA GeForce RTX 5090",
+                                    "vendor": "NVIDIA", "vram_bytes": 32 * 2**30,
+                                    "driver": "591.86"}])
+        self.assertEqual(p["decision"]["engine"], "basalt")
+        self.assertIn("Basalt", p["wiring"]["engine"])
+        self.assertEqual(p["default_model"]["model"], "Qwen3-32B")
+        checks = {c["name"]: c for c in p["prerequisites"]}
+        self.assertEqual(checks["nvidia-driver"]["status"], "pass")
+
+    def test_decision_old_nvidia_driver_unknown(self):
+        p = self._plan("Windows", [{"name": "NVIDIA GeForce RTX 5090",
+                                    "vendor": "NVIDIA", "vram_bytes": 32 * 2**30,
+                                    "driver": "560.1"}])
+        checks = {c["name"]: c for c in p["prerequisites"]}
+        self.assertEqual(checks["nvidia-driver"]["status"], "unknown")
+
+    def test_decision_radiance_linux_amd(self):
+        p = self._plan("Linux", [{"name": "AMD Radeon RX 7900 XTX",
+                                  "vendor": "AMD", "vram_bytes": 24 * 2**30,
+                                  "driver": None}])
+        self.assertEqual(p["decision"]["engine"], "radiance")
+        self.assertIn("untested-on-AMD here", p["provenance"])
+        self.assertTrue(any(s["pin"] and "digest" in s["pin"]
+                            for s in p["steps"]))
+        self.assertIn("tp1", " ".join(s["action"] for s in p["steps"]))
+
+    def test_decision_brilliance_r9700_supported(self):
+        p = self._plan("Windows", [{"name": "AMD Radeon RX 9700",
+                                    "vendor": "AMD", "vram_bytes": 16 * 2**30,
+                                    "driver": None}])
+        self.assertEqual(p["decision"]["engine"], "brilliance")
+        self.assertEqual(p["wiring"]["gpu_tier"], "supported")
+        self.assertEqual(p["default_model"]["model"], "MiniCPM5-2B")
+        self.assertEqual(p["default_model"]["approx_bytes"], int(3.04 * 2**30))
+
+    def test_brilliance_9070_preview_never_default(self):
+        p = self._plan("Windows", [{"name": "AMD Radeon RX 9070 XT",
+                                    "vendor": "AMD", "vram_bytes": 16 * 2**30,
+                                    "driver": None}])
+        self.assertEqual(p["wiring"]["gpu_tier"], "preview")
+        self.assertNotEqual(p["default_model"]["model"], "Qwen3-14B")
+        self.assertTrue(any(pr["name"] == "preview-gpu"
+                            for pr in p["seed_profiles"]))
+        self.assertTrue(any("SHA256-pinned" in (s["pin"] or "")
+                            for s in p["steps"]))
+
+    def test_no_gpu_unknown_and_vram_tiers(self):
+        p = self._plan("Windows", [])
+        self.assertEqual(p["decision"]["engine"], "unknown")
+        self.assertEqual(k.default_model_for_vram(None)["model"], "MiniCPM5-2B")
+        self.assertEqual(k.default_model_for_vram(8 * 2**30)["model"], "Qwen3-8B")
+        self.assertEqual(k.default_model_for_vram(14 * 2**30)["model"], "Qwen3-14B")
+
+    def test_plan_touches_nothing_and_json_serializable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            out = Path(tmp) / "plan.json"
+            hw_file = Path(tmp) / "hw.json"
+            hw_file.write_text(json.dumps({
+                "platform": "Windows", "gpus": [
+                    {"name": "AMD Radeon RX 9700", "vram_bytes": 16 * 2**30}]}),
+                encoding="utf-8")
+            res = subprocess.run([sys.executable, str(ROOT / "kranial.py"),
+                                  "setup", "--plan", "--hardware-json", str(hw_file),
+                                  "--out", str(out), "--home", str(home)],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(home.exists())
+            plan = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(plan["decision"]["engine"], "brilliance")
+            self.assertEqual(plan["smoke_ticket"]["ticket"], "T-SMOKE-BRILLIANCE")
+            self.assertIn("Brilliance", res.stdout)
+            self.assertIn("3.04 GiB", res.stdout)
+
+    def test_plan_json_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hw_file = Path(tmp) / "hw.json"
+            hw_file.write_text(json.dumps({
+                "platform": "Linux", "gpus": [
+                    {"name": "AMD Radeon RX 9070", "vram_bytes": 16 * 2**30}]}),
+                encoding="utf-8")
+            res = subprocess.run([sys.executable, str(ROOT / "kranial.py"),
+                                  "setup", "--plan", "--json",
+                                  "--hardware-json", str(hw_file)],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout)["decision"]["engine"],
+                             "radiance")
