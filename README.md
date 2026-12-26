@@ -1,5 +1,7 @@
 # Kranial (alpha)
 
+Kranial keeps your AI workers on-task through compaction, crashes, and stack swaps.
+
 > **Status: alpha. Community-supported. No support commitment and no SLA.**
 > Expect rough edges, breaking changes between alpha releases, and
 > features that are planned but not yet shipped. Issues and pull requests
@@ -30,8 +32,7 @@ No existing tool needs to be replaced for Kranial to be useful.
 
 Prerequisites: **Python 3.10+** (tested on 3.15.x). No third-party
 dependencies — the CLI uses only the Python standard library. Install
-from PyPI (alpha, not yet published — build locally from this repo with
-`python -m pip wheel .` first):
+from PyPI (alpha):
 
 ```sh
 pip install kranial
@@ -96,10 +97,10 @@ python kranial.py precedents "lease"
 All subcommands: `python kranial.py --help` (and `--help` after any
 subcommand, e.g. `python kranial.py claim --help`).
 
-> **No binary or registry package exists yet.** Kranial ships today as a
-> single-file Python CLI (`kranial.py`) plus SQL migrations. Clone the
-> repository and run it with Python. A packaged/registry release is
-> planned, not available.
+> Kranial is published on PyPI as `kranial` (alpha). Install with
+> `pip install kranial`, or run from a clone without installing with
+> `python -m kranial`. The package includes the SQL migrations and seat
+> documentation as package data.
 
 ## What works in this alpha
 
@@ -143,10 +144,7 @@ Verified against the current `main` branch (see "Evidence levels" below):
 
 ### Planned, not yet available
 
-- Packaged binary / registry release.
 - A hosted or multi-user service of any kind.
-- ROCm / integrated-GPU acceleration for the AMD Linux engine
-  (see engine table — untested).
 - Larger-model proven profiles for the Windows AMD engine beyond the
   pinned smoke model.
 
@@ -194,16 +192,18 @@ untested, never presented as supported.
 | Engine | Best for | Platform / GPU fit | Evidence level | Provenance / source |
 | --- | --- | --- | --- | --- |
 | **Basalt** | NVIDIA GPUs, including Blackwell (RTX 50-series) | Windows / Linux, NVIDIA; CUDA 13 + cuBLAS, driver R580+; prebuilt release archive v0.11.0, hash-pinned | **Probed on NVIDIA hardware** (driver check via `nvidia-smi`); install steps gated, not auto-run | Kranial recipe `_recipe_basalt` in `kranial.py`; upstream release `basalt/basalt` v0.11.0 |
-| **Radiance** | AMD GPUs on Linux (RDNA3/4, incl. Strix) | Linux, AMD RDNA3/4; ROCm 10.1, Docker (`stilldeadcode/radiance:2.13.0`, digest-pinned) or source build | **CPU/host-backend smoke verified 2026-12-26** — tiny model (SmolLM2-135M-Instruct) served and generated in a container with no GPU visible (host backend, 126.7 tok/s decode). **ROCm / iGPU path untested** — no `/dev/kfd`, no ROCm/hip installed in the test environment | Kranial recipe `_recipe_radiance` in `kranial.py`; upstream `StillDeadcode/radiance` 2.13.0 (Codeberg); smoke run recorded 2026-12-26 |
+| **Radiance** | AMD GPUs on Linux (RDNA3/4, incl. Strix) | Linux, AMD RDNA3/4; ROCm 10.1, Docker (`stilldeadcode/radiance:2.13.0`, digest-pinned) or source build | **GPU validated 2026-12-26** — wife laptop Acer Swift 7840U/780M gfx1103 CachyOS Docker MiniCPM5-2B IQ8R loaded 2.1s 2.97GiB decode 22.75 tok/s prompt 199.7 TTFT 106ms. Earlier CPU/host-backend smoke also verified 2026-12-26 (SmolLM2-135M-Instruct, host backend, 126.7 tok/s decode, no GPU visible) | Kranial recipe `_recipe_radiance` in `kranial.py`; upstream `StillDeadcode/radiance` 2.13.0 (Codeberg); GPU validation recorded 2026-12-26 |
 | **Brilliance** | AMD GPUs on Windows (RDNA4) | Windows 11, AMD RDNA4; Adrenalin 26.11.2; win64 zip 2026.12.25, SHA256-pinned; R9700 supported, 9070 / 9060 XT preview (labelled, never the default) | **Untested on AMD hardware** — recipe only; community evidence needed. Pinned smoke profile: MiniCPM5-2B (3.04 GiB) | Kranial recipe `_recipe_brilliance` in `kranial.py`; upstream `adamczhang/Brilliance` release 2026.12.25 |
 
 Notes:
 
 - Basalt also serves non-Blackwell NVIDIA cards; Blackwell-only kernels
   fall back where needed.
-- Radiance's GPU (ROCm) route and any integrated-GPU route are
-  **untested** as of this draft. Do not assume acceleration until a
-  GPU-visible run is recorded.
+- Radiance's GPU route is validated 2026-12-26 on an Acer Swift
+  7840U/780M gfx1103 (CachyOS, Docker, MiniCPM5-2B IQ8R: loaded 2.1s,
+  2.97GiB, decode 22.75 tok/s, prompt 199.7, TTFT 106ms). Other GPU
+  models and ROCm builds beyond that run remain unproven — re-run
+  `setup --plan` and check the recorded evidence for your machine.
 - Brilliance defaults to the pinned MiniCPM5-2B smoke profile until a
   larger model is proven on that engine; VRAM tiers do not promote it.
 - Engine versions, pins, and sources are recorded in the plan Kranial
@@ -371,14 +371,17 @@ See the `LICENSE` file for the full text, and `NOTICE` for attribution informati
 How the claims in this draft are backed:
 
 - **Verified by test** — covered by the automated test suite
-  (`python -m unittest discover -s tests`, 55 tests passing at time of
+  (`python -m unittest discover -s tests`, 72 tests passing at time of
   writing).
 - **Verified by run** — exercised end to end on a scratch database or
-  in a container, with output recorded (e.g. the Radiance host-backend
-  smoke, 2026-12-26; lifecycle detect/setup/update/archive smoke).
+  in a container, with output recorded (e.g. Radiance GPU validation
+  2026-12-26 — Acer Swift 7840U/780M gfx1103, CachyOS, Docker,
+  MiniCPM5-2B IQ8R, loaded 2.1s, 2.97GiB, decode 22.75 tok/s, prompt
+  199.7, TTFT 106ms; Radiance host-backend smoke, 2026-12-26;
+  lifecycle detect/setup/update/archive smoke).
 - **Recipe only** — the plan is implemented and printed by
   `setup --plan`, but no install has been run on that hardware yet
-  (Brilliance; Radiance ROCm/iGPU path).
+  (Brilliance).
 - **Planned** — intended, not implemented. Labelled as such above.
 
 *Describes the current alpha on the `main` branch; behaviour may change before a tagged release.*
