@@ -69,6 +69,140 @@ python kranial.py ticket lint --file ticket.txt
 #    stop at the human final gate.
 ```
 
+## Guided setup presets — solo → small → large → custom
+
+The ladder between the novice single-model default above and the
+veteran free mapping below. A preset is **guidance only**: it writes
+nothing. Applying one means `agent add` for new seats, `roles apply
+--confirm` for role changes (dry-run first), and pasting the listed
+Soul blocks. The schema never changes — roles stay in
+`agent_profile.role` (v6), tickets/checkpoints/evidence/gate rows are
+append-only, and `add-ticket` re-registration updates in place.
+**Upgrading or downgrading between presets never loses data** —
+downgrades map roles back the same way and leave extra seats
+registered but unclaimed; never delete a seat, ticket, or evidence
+row to shrink a preset.
+
+```sh
+python kranial.py roles topology --mode solo|small|large|custom [--json]
+```
+
+Model tiers below are the `VRAM_TIERS` defaults from
+`default_model_for_vram` (all Q4_K_M): ≥20 GiB Qwen3-32B · 12–20 GiB
+Qwen3-14B · 6–12 GiB Qwen3-8B · <6 GiB/unknown MiniCPM5-2B. Run
+`setup --plan` first in every preset — it probes hardware and picks
+the engine (`decide_engine`) before any model is chosen. In every
+preset the human final gate is a person, never a seat on its own
+authority, and the worker who produced evidence never records the
+gate that accepts it.
+
+| Preset | Seats | Models | Router | Next step |
+| --- | --- | --- | --- | --- |
+| `solo` — solo model worker | 1 seat (`worker`) + human gatekeeper | 1 | omitted | → `small` |
+| `small` — small orchestrated team | decomposer, worker, inspector + human | 1–2, sequential | optional | → `large` |
+| `large` — large parallel team | decomposer, worker lanes (≥4), inspector(s), optional router + human | 2–3 tiers | optional, recommended | → `custom` |
+| `custom` — veteran mapping | existing seats, detected | kept per seat | opt-in | top of the ladder |
+
+### Solo model worker (`--mode solo`)
+
+- **Seats/roles:** one seat registered as `worker` (the only seat);
+  `decomposer` and `inspector` are separate passes by the same seat
+  (fresh claim, evidence re-read from disk); `gatekeeper` is the
+  human person.
+- **Soul blocks:** `worker`, then `decomposer` and `inspector`
+  (worn as separate passes); the `gatekeeper` block goes to the
+  human's instructions, not the seat's. Plus the Kranial seat
+  pointer above all of them.
+- **Gate policy:** worker pass produces evidence only, never a gate;
+  inspector pass records MICA first (same-model self-checking is
+  evidence, not a gate); human ALBERT final, word-for-word
+  `--verbatim`; CARRIE only before v4. Stop at the named gate.
+- **Hardware/model:** any single GPU, including <6 GiB / unknown
+  VRAM. One model only — the VRAM-tier default for the probed GPU.
+  One job at a time; generation keeps the single-runner VRAM
+  hand-off (unload before, free after).
+- **Upgrade → `small`, no data loss:** keep the solo seat as
+  `worker`; `agent add` a decomposer (strongest model) and an
+  inspector (different/stronger model than the worker if VRAM
+  allows); `roles apply --confirm` only if the stored role changes;
+  paste the new seats' Soul blocks. Existing tickets, checkpoints,
+  evidence, and gate rows are untouched.
+
+### Small orchestrated team (`--mode small`)
+
+- **Seats/roles:** `decomposer` lead (strongest model; no production
+  work), one `worker` (mid tier), one `inspector` (different or
+  stronger than the worker preferred; same model only with an
+  independent evidence re-read), human `gatekeeper`. Router optional
+  — add only for a verbatim pass-through with no judgement.
+- **Soul blocks:** `decomposer`, `worker`, `inspector` per seat;
+  `router` only if that seat exists; `gatekeeper` to the human only.
+- **Gate policy:** gate separation by seat — the producing worker
+  never records the accepting gate. MICA first by the inspector
+  from actual files/hashes/diffs (REJECTED names the exact failed
+  check; ≤3 surgical retries); CARRIE method sign-off before v4;
+  ALBERT final for canon, method, visual approval, batch,
+  promotion, spending, merge. Router records no gate.
+- **Hardware/model:** `setup --plan` first. 12 GiB+ preferred so
+  the decomposer/inspector tier fits with sequential worker
+  loading; below that, one model loaded at a time. Two tiers max:
+  decomposer/inspector Qwen3-14B (12–20 GiB) or Qwen3-32B
+  (≥20 GiB); worker Qwen3-8B (6–12 GiB) or the same model
+  reloaded. Unknown/<6 GiB: MiniCPM5-2B worker, human-led
+  decomposition.
+- **Upgrade → `large`, no data loss:** keep all three seats and
+  their roles. Add a router (optional) and one specialised
+  `worker` seat per parallel lane (art, sound, writing, design,
+  QA…) plus a second inspector when lanes run concurrently;
+  `roles apply --confirm` for role changes only; paste the new
+  seats' Soul blocks.
+
+### Large parallel team (`--mode large`)
+
+- **Seats/roles:** `decomposer` lead; a pool of specialised
+  `worker` lanes (art, sound, writer, designer, QA — all the same
+  `worker` contract; specialisation lives in the seat_id and the
+  ticket recipe, not in new roles); one or more `inspector` seats,
+  never the producer of the evidence they accept; optional
+  `router`; human `gatekeeper`. At least 6 seats in total.
+- **Soul blocks:** `decomposer`, `worker` (every lane seat),
+  `inspector` (every inspector seat), `router` if added,
+  `gatekeeper` to the human only.
+- **Gate policy:** gate separation by seat *and* by evidence —
+  an inspector never checks a lane it worked. MICA first on every
+  ticket from actual files/hashes/diffs; same-model checker bots
+  are evidence, not gates. CARRIE before v4; ALBERT final,
+  human, word-for-word. Parallelism is ticket-scoped: distinct
+  tickets, distinct job folders/files, one claim per ticket;
+  generation stays behind a single runner with VRAM hand-off —
+  heavy models serialise even across lanes.
+- **Hardware/model:** `setup --plan` first; size the pool to
+  probed VRAM/GPUs. 20 GiB+ or multi-GPU/multi-host recommended;
+  below that run lanes sequentially and treat the setup as
+  `small`. Tiers: decomposer Qwen3-32B (≥20 GiB); inspectors
+  Qwen3-14B (12–20 GiB), a different model from the lanes they
+  check; worker lanes Qwen3-8B (6–12 GiB) per lane,
+  MiniCPM5-2B for lightweight lanes. Unknown/<6 GiB: do not
+  scale past `solo`. Heartbeat leases at least every TTL/2 during
+  long parallel runs.
+- **Upgrade → `custom`, no data loss:** freeze the large topology
+  and remap freely with `roles topology --mode custom` +
+  `roles apply` (dry-run first, `--confirm` to write). To shrink:
+  map lanes back to `worker`/`inspector` and leave extra seats
+  registered but unclaimed.
+
+### Custom / veteran mapping (`--mode custom`)
+
+The veteran path with its ladder position made explicit: detect
+existing `agent_profile` seats, propose a role per seat, report
+uncovered non-optional roles as gaps, and apply only a confirmed
+mapping (see the Veteran section below for the full heuristic and
+apply rules). Models stay as registered per seat; re-run
+`setup --plan` only when hardware or engine changes. Custom is the
+top of the ladder — jump straight here from any preset by mapping
+the existing seats, or refine a large topology in place, without
+data loss.
+
 ## Veteran — detect, propose, diff, gated apply
 
 Existing seats are detected from `agent_profile`; nothing is invented

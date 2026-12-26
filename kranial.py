@@ -34,7 +34,7 @@ D:\\Kranial\\data\\transcendence.sqlite), else config "db", else
     python kranial.py dashboard [--out dashboard.html] [--json] [--limit N]
         [--heartbeat-threshold-minutes 30] [--age-threshold-hours 24] [--now ISO]
     python kranial.py roles list | roles show --role <role>
-    python kranial.py roles topology --mode novice|veteran
+    python kranial.py roles topology --mode novice|veteran|solo|small|large|custom
     python kranial.py roles apply --mapping-json FILE [--dry-run | --confirm]
     python kranial.py ticket schema | ticket lint --file <ticket> [--json]
 
@@ -2317,6 +2317,367 @@ def novice_topology():
     }
 
 
+# Guided setup presets (T-KRANIAL-ROLES-TOPOLOGY amendment): the ladder
+# between the novice single-model default and the veteran free mapping.
+# A preset is guidance only — it writes nothing. Applying one means
+# `agent add` for new seats, `roles apply --confirm` for role changes,
+# and pasting the listed Soul blocks; the DB schema, ticket history,
+# checkpoints, evidence, and gate rows are never rewritten (see
+# UPGRADE_NO_LOSS). Model tiers below are the VRAM_TIERS defaults chosen
+# by `default_model_for_vram`; `setup --plan` / `decide_engine` pick the
+# engine from probed hardware before any model is chosen.
+UPGRADE_NO_LOSS = (
+    "No data loss: upgrades only ADD agent_profile rows (`agent add`) and "
+    "change the role column (`roles apply --confirm`, dry-run first). "
+    "Schema stays v6 — roles live in agent_profile.role, no migration, "
+    "no new table. Tickets, checkpoints, evidence, and gate rows are "
+    "append-only and are never rewritten; `add-ticket` re-registration "
+    "updates in place. Downgrades map roles back the same way and leave "
+    "extra seats registered but unclaimed — never delete a seat, ticket, "
+    "or evidence row to shrink a preset."
+)
+
+# VRAM-tier shorthand shared by the preset hardware/model guidance.
+_MODEL_TIERS = {
+    ">=20 GiB": "Qwen3-32B Q4_K_M (VRAM_TIERS top tier)",
+    "12-20 GiB": "Qwen3-14B Q4_K_M",
+    "6-12 GiB": "Qwen3-8B Q4_K_M",
+    "<6 GiB / unknown": "MiniCPM5-2B Q4_K_M (smallest safe default)",
+}
+
+PRESETS = {
+    "solo": {
+        "label": "Solo model worker",
+        "seats": 1,
+        "min_seats": 1,
+        "models": 1,
+        "topology": "One seat, one model. The seat is registered as "
+                    "`worker`; decomposer and inspector are separate "
+                    "passes by the same seat (fresh claim, evidence "
+                    "re-read from disk) and the final gate is the human "
+                    "person. Router omitted.",
+        "seats_roles": [
+            {"seat_id": "<you>", "role": "worker", "model_tier": "single",
+             "notes": "Only seat. Wears decomposer/inspector passes in "
+                      "separate claims; never records its own acceptance "
+                      "gate."},
+            {"seat_id": "(human person)", "role": "gatekeeper",
+             "model_tier": "none",
+             "notes": "Final gate is a person, not a seat — ALBERT, "
+                      "word-for-word --verbatim."},
+        ],
+        "soul_blocks": ["worker", "decomposer", "inspector",
+                        "gatekeeper (human only — paste into the human's "
+                        "instructions, not the seat's)"],
+        "gate_policy": [
+            "Worker pass produces evidence only; it never records a gate.",
+            "Inspector pass re-checks actual files/hashes from disk and "
+            "records MICA first — a different pass even on the same model; "
+            "same-model self-checking is evidence, not a gate.",
+            "Human final gate (ALBERT) is a person; no seat self-approves. "
+            "CARRIE method sign-off only before a v4 attempt.",
+            "Stop at the named gate; one deliverable per ticket.",
+        ],
+        "hardware_model": {
+            "guidance": "Start with `setup --plan` (detect hardware, "
+                        "decide engine, touches nothing). Any single GPU "
+                        "works, including <6 GiB / unknown VRAM.",
+            "model": "One model only — the VRAM_TIERS default for the "
+                     "probed GPU: " + "; ".join(
+                         f"{k}: {v}" for k, v in _MODEL_TIERS.items()) + ".",
+            "concurrency": "One model / one job at a time. If generation "
+                           "runs, keep the single-runner VRAM hand-off "
+                           "(unload before, free after) — never two "
+                           "heavy jobs in one VRAM budget.",
+        },
+        "setup_steps": [
+            "1. python kranial.py setup --plan (detect hardware/engine)",
+            "2. python kranial.py setup",
+            "3. python kranial.py agent add --seat-id <you> "
+            "--display-name \"<You>\" --model <VRAM-tier default> "
+            "--role worker",
+            "4. Paste Soul blocks: roles show --role worker, then "
+            "decomposer and inspector (worn as separate passes)",
+            "5. python kranial.py roles topology --mode solo",
+            "6. First ticket: ticket schema -> ticket lint until ok:true, "
+            "then claim -> checkpoint --require-lease -> evidence add -> "
+            "MICA gate -> stop at the human final gate",
+        ],
+        "upgrade": {"to": "small", "how": "Keep the solo seat as `worker`; "
+                    "`agent add` a decomposer (strongest model) and an "
+                    "inspector (different/stronger model than the worker "
+                    "if VRAM allows); `roles apply --confirm` only if the "
+                    "solo seat's stored role needs changing. Paste the new "
+                    "seats' Soul blocks. " + UPGRADE_NO_LOSS},
+        "license": "Apache-2.0 (see LICENSE / NOTICE)",
+    },
+    "small": {
+        "label": "Small orchestrated team",
+        "seats": 3,
+        "min_seats": 3,
+        "models": "1-2 (sequential loading)",
+        "topology": "Three seats plus the human: a decomposer lead, one "
+                    "worker, one inspector. The router is optional — add "
+                    "it only when a verbatim pass-through with no "
+                    "judgement is genuinely needed.",
+        "seats_roles": [
+            {"seat_id": "<lead, e.g. Carrie>", "role": "decomposer",
+             "model_tier": "strongest (12-20 GiB: Qwen3-14B; >=20 GiB: "
+                           "Qwen3-32B)",
+             "notes": "Decomposes intent into atomic tickets, signs off "
+                      "method before v4. Executes no production work."},
+            {"seat_id": "<worker>", "role": "worker",
+             "model_tier": "mid (6-12 GiB: Qwen3-8B), or the lead's model "
+                           "loaded sequentially",
+             "notes": "Exactly one ticket at a time; evidence, not "
+                      "approval."},
+            {"seat_id": "<inspector, e.g. Mica>", "role": "inspector",
+             "model_tier": "different or stronger than the worker's "
+                           "preferred; same model only with independent "
+                           "evidence re-read",
+             "notes": "Records MICA first on every ticket; never fixes "
+                      "inside an inspection."},
+            {"seat_id": "(human person)", "role": "gatekeeper",
+             "model_tier": "none",
+             "notes": "Final gate is a person — ALBERT, word-for-word."},
+        ],
+        "soul_blocks": ["decomposer", "worker", "inspector",
+                        "router (only if the router seat is added)",
+                        "gatekeeper (human only)"],
+        "gate_policy": [
+            "Gate separation by seat: the producing worker never records "
+            "the gate that accepts its evidence.",
+            "MICA first — recorded by the inspector seat from actual "
+            "files/hashes/diffs, not the worker's summary; REJECTED names "
+            "the exact failed check (<=3 surgical retries).",
+            "CARRIE method sign-off before any v4 attempt; ALBERT final "
+            "for canon, method, visual approval, batch, promotion, "
+            "spending, merge. Human final gate is never self-recorded.",
+            "Router, when present, records no gate — routing is not a "
+            "gate; it delegates verbatim to exactly one named worker.",
+        ],
+        "hardware_model": {
+            "guidance": "`setup --plan` first. 12 GiB+ VRAM preferred so "
+                       "the decomposer/inspector tier fits alongside "
+                       "sequential worker loading; <12 GiB still works "
+                       "with one model loaded at a time.",
+            "model": "Two tiers max: decomposer/inspector on the "
+                     "12-20 GiB tier (Qwen3-14B Q4_K_M) or >=20 GiB "
+                     "(Qwen3-32B Q4_K_M); worker on 6-12 GiB "
+                     "(Qwen3-8B Q4_K_M) or the same model reloaded. "
+                     "Unknown/<6 GiB: fall back to MiniCPM5-2B Q4_K_M "
+                     "for the worker and keep decomposition human-led.",
+            "concurrency": "Sequential model loading on one GPU; one "
+                           "worker job at a time, with the single-runner "
+                           "VRAM hand-off for generation.",
+        },
+        "setup_steps": [
+            "1. python kranial.py setup --plan; then python kranial.py "
+            "setup (if not already done)",
+            "2. agent add the three seats above with their tier models "
+            "and roles (decomposer, worker, inspector)",
+            "3. Paste each seat's Soul block from `roles show --role "
+            "<role>`; human gatekeeper block goes to the human, not a seat",
+            "4. python kranial.py roles topology --mode small (re-read "
+            "before the first ticket)",
+            "5. First ticket: ticket schema -> ticket lint until "
+            "ok:true; run claim -> checkpoint --require-lease -> "
+            "evidence add -> MICA (inspector) -> stop at ALBERT",
+        ],
+        "upgrade": {"to": "large", "how": "Keep all three seats and their "
+                    "roles. Add a router seat (optional) and one "
+                    "specialised `worker` seat per parallel lane (e.g. "
+                    "art, sound, writing, design, QA) plus a second "
+                    "inspector when lanes run concurrently; "
+                    "`roles apply --confirm` for any role changes only. "
+                    "Paste the new seats' Soul blocks. " + UPGRADE_NO_LOSS},
+        "license": "Apache-2.0 (see LICENSE / NOTICE)",
+    },
+    "large": {
+        "label": "Large parallel team",
+        "seats": 6,
+        "min_seats": 6,
+        "models": "2-3 tiers",
+        "topology": "A decomposer lead, an optional router, a pool of "
+                    "specialised worker seats running in parallel on "
+                    "distinct tickets, inspector(s) who never produced "
+                    "the evidence they accept, and the human final "
+                    "gatekeeper. Workers share the `worker` contract; "
+                    "specialisation lives in the seat_id and its ticket "
+                    "recipe, not in new roles.",
+        "seats_roles": [
+            {"seat_id": "<lead, e.g. Carrie>", "role": "decomposer",
+             "model_tier": "strongest (>=20 GiB: Qwen3-32B Q4_K_M)",
+             "notes": "Decomposition, method sign-off before v4, final "
+                      "QA coordination. No bulk production work."},
+            {"seat_id": "<router, optional>", "role": "router",
+             "model_tier": "any (pass-through only)",
+             "notes": "Delegates verbatim to exactly one named worker; "
+                      "no judgement, no gate."},
+            {"seat_id": "<worker-art / -sound / -writer / -designer / "
+             "-qa ...>", "role": "worker",
+             "model_tier": "mid (6-12 GiB: Qwen3-8B Q4_K_M) per lane, "
+                           "scaled by VRAM_TIERS",
+             "notes": "One lane, one ticket at a time; parallel lanes "
+                      "only on distinct tickets, files, and VRAM "
+                      "budgets."},
+            {"seat_id": "<inspector, e.g. Mica>", "role": "inspector",
+             "model_tier": "different or stronger than each lane's worker",
+             "notes": "Records MICA first; never inspects its own lane's "
+                      "output if it also works a lane."},
+            {"seat_id": "<inspector-2, when lanes run concurrently>",
+             "role": "inspector", "model_tier": "different or stronger "
+             "than the lanes it checks",
+             "notes": "Second inspector for parallel lanes; still never "
+                      "the producer of the evidence it accepts."},
+            {"seat_id": "(human person)", "role": "gatekeeper",
+             "model_tier": "none",
+             "notes": "Final gate is a person — ALBERT, word-for-word."},
+        ],
+        "soul_blocks": ["decomposer", "router (if the seat is added)",
+                        "worker (paste into every worker lane seat)",
+                        "inspector (paste into every inspector seat)",
+                        "gatekeeper (human only)"],
+        "gate_policy": [
+            "Gate separation by seat and by evidence: the worker who "
+            "produced evidence never records the gate that accepts it; "
+            "an inspector never checks a lane it worked.",
+            "MICA first on every ticket, from actual files/hashes/diffs; "
+            "checker bots on the same model as the lane worker are "
+            "evidence, not gates.",
+            "CARRIE method sign-off before any v4 attempt; ALBERT final "
+            "for canon, method, visual approval, batch, promotion, "
+            "spending, merge — human final gate, never self-recorded.",
+            "Parallelism is ticket-scoped: distinct tickets, distinct "
+            "job folders/files, one claim per ticket; generation stays "
+            "behind a single runner with VRAM hand-off (serialise "
+            "heavy models even across lanes).",
+        ],
+        "hardware_model": {
+            "guidance": "`setup --plan` first; size the pool to probed "
+                       "VRAM/GPUs. 20 GiB+ or multi-GPU/multi-host "
+                       "recommended; below that, run lanes sequentially "
+                       "and treat the setup as `small` until hardware "
+                       "allows true parallelism.",
+            "model": "2-3 tiers: decomposer >=20 GiB (Qwen3-32B "
+                     "Q4_K_M); inspectors 12-20 GiB (Qwen3-14B "
+                     "Q4_K_M), different model from the lanes they "
+                     "check; worker lanes 6-12 GiB (Qwen3-8B Q4_K_M) "
+                     "per lane, MiniCPM5-2B Q4_K_M for lightweight "
+                     "lanes. Unknown/<6 GiB: do not scale past solo.",
+            "concurrency": "Parallel only where VRAM budgets are "
+                           "disjoint; heavy generation serialised through "
+                           "one runner with unload/free hand-off. "
+                           "Heartbeat leases at least every TTL/2 during "
+                           "long parallel runs.",
+        },
+        "setup_steps": [
+            "1. python kranial.py setup --plan; confirm hardware fits "
+            "the lanes (see hardware_model) or stay on `small`",
+            "2. agent add decomposer, inspectors, and one worker seat "
+            "per lane (all role=worker), router only if needed",
+            "3. Paste Soul blocks per seat from `roles show --role "
+            "<role>` (worker block into every lane; gatekeeper to the "
+            "human only)",
+            "4. python kranial.py roles topology --mode large",
+            "5. First tickets: one per lane, ticket lint until "
+            "ok:true; claim -> checkpoint --require-lease -> evidence "
+            "add -> MICA (non-producer inspector) -> stop at ALBERT",
+        ],
+        "upgrade": {"to": "custom", "how": "Freeze the large topology "
+                    "and remap freely: `roles topology --mode custom` "
+                    "detects the current seats, then `roles apply` "
+                    "(dry-run first, --confirm to write). To shrink "
+                    "instead: map lanes back to `worker`/`inspector` "
+                    "and leave extra seats registered but unclaimed. "
+                    + UPGRADE_NO_LOSS},
+        "license": "Apache-2.0 (see LICENSE / NOTICE)",
+    },
+    "custom": {
+        "label": "Custom / veteran mapping",
+        "seats": "existing (detected, never invented)",
+        "min_seats": 1,
+        "models": "kept per seat",
+        "topology": "The veteran path: detect existing agent_profile "
+                    "seats, propose a role per seat by heuristic, report "
+                    "uncovered non-optional roles as gaps, and apply "
+                    "only a confirmed mapping. Multi-seat and router use "
+                    "are opt-in; a seat is never created for a role.",
+        "seats_roles": [
+            {"seat_id": "<each detected seat>", "role": "(proposed by "
+             "heuristic, then confirmed)",
+             "model_tier": "unchanged — only the role column is proposed",
+             "notes": "A stored role already naming a contract stands; "
+                      "decomp*/orchestrat* -> decomposer, inspect*/qa -> "
+                      "inspector, gate*/albert -> gatekeeper, rout* -> "
+                      "router, otherwise worker."},
+            {"seat_id": "(human person)", "role": "gatekeeper",
+             "model_tier": "none",
+             "notes": "Final gate is a person, even when a seat is "
+                      "mapped gatekeeper for method sign-off passes."},
+        ],
+        "soul_blocks": ["decomposer", "worker", "inspector",
+                        "gatekeeper (human only)", "router (only if "
+                        "mapped)"],
+        "gate_policy": [
+            "Same structural gates as every preset: producer never "
+            "records the accepting gate; MICA first; CARRIE before v4; "
+            "human ALBERT final, word-for-word.",
+            "Apply is gated: default / --dry-run prints the diff only; "
+            "--confirm writes; --dry-run with --confirm is an error. "
+            "The diff you confirm is the diff that is written, and the "
+            "human who confirms it owns the override.",
+        ],
+        "hardware_model": {
+            "guidance": "No hardware change: models stay as registered "
+                       "per seat. Re-run `setup --plan` only when "
+                       "hardware or engine changes.",
+            "model": "Kept per seat; check each seat against VRAM_TIERS "
+                     "(>=20 GiB Qwen3-32B, 12-20 GiB Qwen3-14B, "
+                     "6-12 GiB Qwen3-8B, <6 GiB/unknown MiniCPM5-2B, "
+                     "all Q4_K_M) when assigning a new lane.",
+            "concurrency": "As the mapped seats allow; serialise heavy "
+                           "generation through one runner with VRAM "
+                           "hand-off regardless of seat count.",
+        },
+        "setup_steps": [
+            "1. python kranial.py roles topology --mode custom "
+            "(read-only detection + proposal + gaps)",
+            "2. Edit the mapping ({\"Seat\": \"role\"} or a list of "
+            "{seat_id, role}) — gaps stay gaps until a seat exists",
+            "3. python kranial.py roles apply --mapping-json "
+            "mapping.json (diff only), then --confirm",
+            "4. Paste each changed seat's Soul block from `roles show "
+            "--role <role>`",
+        ],
+        "upgrade": {"to": "custom", "how": "Custom is the top of the "
+                    "ladder: solo -> small -> large -> custom, or jump "
+                    "straight here from any preset by mapping the "
+                    "existing seats. " + UPGRADE_NO_LOSS},
+        "license": "Apache-2.0 (see LICENSE / NOTICE)",
+    },
+}
+
+PRESET_ORDER = ["solo", "small", "large", "custom"]
+
+
+def preset_topology(name):
+    """Guided setup preset: seats/roles, Soul blocks, gate policy,
+    hardware/model guidance, and the no-data-loss upgrade path.
+
+    Pure guidance — writes nothing. `novice` remains the first-run
+    single-model default and `veteran` the detection mode; presets are
+    the named steps between them, `custom` being the veteran mapping
+    with its ladder position made explicit."""
+    if name not in PRESETS:
+        raise ValueError(f"unknown preset {name!r} "
+                         f"(choices: {', '.join(PRESET_ORDER)})")
+    data = json.loads(json.dumps(PRESETS[name]))  # copy, not the source
+    data["mode"] = name
+    data["human_final_gate"] = True
+    return data
+
+
 def _propose_role(row):
     """Heuristic seat -> role proposal from an existing agent_profile row.
     A role already naming a contract stands; otherwise keywords in the
@@ -2411,15 +2772,45 @@ def cmd_roles_topology(args):
             print(f"\nHuman final gate: {data['human_final_gate']} "
                   f"| License: {data['license']}")
         return
+    if args.mode in ("solo", "small", "large"):
+        data = preset_topology(args.mode)
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print(f"{data['label']}: {data['topology']}")
+            print("\nSeats / roles:")
+            for s in data["seats_roles"]:
+                print(f"  {s['seat_id']}: {s['role']} "
+                      f"(model tier: {s['model_tier']}) — {s['notes']}")
+            print("\nSoul blocks (paste from `roles show --role <role>`):")
+            for b in data["soul_blocks"]:
+                print(f"  - {b}")
+            print("\nGate policy:")
+            for rule in data["gate_policy"]:
+                print(f"  - {rule}")
+            print("\nHardware / model guidance:")
+            for key in ("guidance", "model", "concurrency"):
+                print(f"  {key}: {data['hardware_model'][key]}")
+            print(f"\nUpgrade -> {data['upgrade']['to']}: "
+                  f"{data['upgrade']['how']}")
+            print("\nSetup, step by step:")
+            for step in data["setup_steps"]:
+                print(f"  {step}")
+            print(f"\nHuman final gate: {data['human_final_gate']} "
+                  f"| License: {data['license']}")
+        return
     with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "agent_profile")
         rows = [dict(r) for r in conn.execute(
             "SELECT seat_id, display_name, role, model FROM agent_profile")]
     data = veteran_proposal(rows)
+    if args.mode == "custom":
+        data["mode"] = "custom"
+        data["preset"] = preset_topology("custom")
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
     else:
-        print(f"veteran: {data['detected_seats']} seat(s) detected, "
+        print(f"{args.mode}: {data['detected_seats']} seat(s) detected, "
               f"multi-seat={data['multi_seat']}, router optional")
         for p in data["proposal"]:
             print(f"  {p['seat_id']}: {p['current_role'] or '(none)'} "
@@ -2669,7 +3060,9 @@ def build_parser():
     a.add_argument("--role", required=True, choices=list(ROLE_CONTRACTS))
     a.add_argument("--json", action="store_true")
     a = rl_sub.add_parser("topology"); a.set_defaults(fn=cmd_roles_topology)
-    a.add_argument("--mode", required=True, choices=["novice", "veteran"])
+    a.add_argument("--mode", required=True,
+                   choices=["novice", "veteran", "solo", "small", "large",
+                            "custom"])
     a.add_argument("--json", action="store_true")
     a = rl_sub.add_parser("apply"); a.set_defaults(fn=cmd_roles_apply)
     a.add_argument("--mapping-json", required=True,

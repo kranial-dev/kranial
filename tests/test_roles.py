@@ -200,5 +200,123 @@ class RolesTests(unittest.TestCase):
         self.assertIn("[T-XXX] [Assignee:", data["template"])
 
 
+class PresetsTests(RolesTests):
+    """Guided setup presets (amendment): solo / small / large / custom.
+    Every preset must carry seats/roles, Soul blocks, gate policy,
+    hardware/model guidance, and a no-data-loss upgrade path."""
+
+    def _preset(self, name):
+        data = k.preset_topology(name)
+        self.assertEqual(data["mode"], name)
+        self.assertTrue(data["human_final_gate"], name)
+        self.assertTrue(data["seats_roles"], name)
+        self.assertTrue(data["soul_blocks"], name)
+        self.assertTrue(data["gate_policy"], name)
+        self.assertTrue(data["hardware_model"]["guidance"], name)
+        self.assertTrue(data["hardware_model"]["model"], name)
+        self.assertTrue(data["hardware_model"]["concurrency"], name)
+        self.assertTrue(data["setup_steps"], name)
+        self.assertIn("No data loss", data["upgrade"]["how"], name)
+        self.assertIn("agent_profile.role", data["upgrade"]["how"], name)
+        for entry in data["seats_roles"]:
+            self.assertIn(entry["role"], list(k.ROLE_CONTRACTS) +
+                          ["(proposed by heuristic, then confirmed)",
+                           "gatekeeper (human only — paste into the human's "
+                           "instructions, not the seat's)"], entry)
+        for block in data["soul_blocks"]:
+            role = block.split(" ")[0]
+            self.assertIn(role, k.ROLE_CONTRACTS, (name, block))
+            self.assertTrue(k.ROLE_CONTRACTS[role]["soul_block"], role)
+        return data
+
+    def test_three_presets_plus_custom(self):
+        self.assertEqual(k.PRESET_ORDER, ["solo", "small", "large",
+                                          "custom"])
+        for name in k.PRESET_ORDER:
+            self._preset(name)
+        with self.assertRaises(ValueError):
+            k.preset_topology("mega")
+
+    def test_solo_one_seat_one_model_worker_router_omitted(self):
+        data = self._preset("solo")
+        self.assertEqual((data["seats"], data["models"]), (1, 1))
+        seat_roles = {s["role"] for s in data["seats_roles"]}
+        self.assertEqual(seat_roles, {"worker", "gatekeeper"})
+        self.assertNotIn("router", [s["role"] for s in
+                                    data["seats_roles"]])
+        self.assertTrue(any("never records a gate" in g or
+                            "never records" in g
+                            for g in data["gate_policy"]))
+        self.assertIn("MiniCPM5-2B", data["hardware_model"]["model"])
+        self.assertEqual(data["upgrade"]["to"], "small")
+
+    def test_small_three_distinct_seats_plus_human(self):
+        data = self._preset("small")
+        self.assertEqual(data["seats"], 3)
+        seat_roles = [s["role"] for s in data["seats_roles"]]
+        self.assertEqual(seat_roles[:3], ["decomposer", "worker",
+                                          "inspector"])
+        self.assertEqual(seat_roles[3], "gatekeeper")
+        self.assertTrue(any("MICA first" in g for g in
+                            data["gate_policy"]))
+        self.assertIn("Qwen3-14B", data["hardware_model"]["model"])
+        self.assertEqual(data["upgrade"]["to"], "large")
+
+    def test_large_parallel_pool_never_self_inspected(self):
+        data = self._preset("large")
+        self.assertGreaterEqual(data["min_seats"], 6)
+        roles = [s["role"] for s in data["seats_roles"]]
+        self.assertGreaterEqual(roles.count("worker"), 1)
+        self.assertGreaterEqual(roles.count("inspector"), 2)
+        self.assertIn("router", roles)
+        self.assertIn("decomposer", roles)
+        self.assertTrue(any("never checks a lane it worked" in g or
+                            "never the producer" in g
+                            for g in data["gate_policy"]))
+        self.assertTrue(any("serialise" in g or "serial" in g
+                            for g in data["gate_policy"]))
+        self.assertEqual(data["upgrade"]["to"], "custom")
+
+    def test_upgrade_chain_solo_small_large_custom(self):
+        self.assertEqual(self._preset("solo")["upgrade"]["to"], "small")
+        self.assertEqual(self._preset("small")["upgrade"]["to"], "large")
+        self.assertEqual(self._preset("large")["upgrade"]["to"], "custom")
+        self.assertEqual(self._preset("custom")["upgrade"]["to"], "custom")
+
+    def test_preset_cli_modes_and_json(self):
+        for mode in ("solo", "small", "large"):
+            res = run_cli("roles", "topology", "--mode", mode, "--json",
+                          db=self.db)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["mode"], mode)
+            self.assertIn("seats_roles", data)
+        res = run_cli("roles", "topology", "--mode", "small", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Small orchestrated team", res.stdout)
+        self.assertIn("Seats / roles", res.stdout)
+        self.assertIn("Upgrade -> large", res.stdout)
+        # custom reads the DB like veteran, plus the preset block
+        self._add_agent("Sherry", role="worker", model="m1")
+        res = run_cli("roles", "topology", "--mode", "custom", "--json",
+                      db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["mode"], "custom")
+        self.assertEqual(data["detected_seats"], 1)
+        self.assertEqual(data["preset"]["label"], "Custom / veteran mapping")
+
+    def test_preset_doc_covers_all_presets(self):
+        doc = (ROOT / "ROLES.md").read_text(encoding="utf-8")
+        for name in ("solo model worker", "small orchestrated team",
+                     "large parallel team", "custom / veteran mapping"):
+            self.assertIn(name, doc.lower(), name)
+        self.assertIn("never loses data", doc)
+        self.assertIn("VRAM_TIERS", doc)
+        for heading in ("Seats/roles", "Soul blocks", "Gate policy",
+                        "Hardware/model", "Upgrade"):
+            self.assertIn(heading, doc)
+
+
 if __name__ == "__main__":
     unittest.main()
