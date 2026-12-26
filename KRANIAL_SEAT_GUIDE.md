@@ -224,7 +224,35 @@ minimum-complete.
 
 ---
 
+---
+
+## 6. Roles & topology (T-KRANIAL-ROLES-TOPOLOGY)
+
+Roles are **contracts, not required seats** — full contracts, Soul
+blocks, and setup flows are in `ROLES.md` (machine-readable via
+`roles show --role <role>`). Seat ↔ lifecycle mapping:
+
+- **decomposer** — writes the atomic ticket; `ticket schema` +
+  `ticket lint` before dispatch. No claim, no production work.
+- **worker** — the only role that claims: `claim` → `checkpoint
+  --require-lease` → `evidence add` → stop at the named gate. Never
+  records its own acceptance gate.
+- **inspector** — verifies evidence from disk, records the MICA gate
+  first; REJECTED names the exact failed check.
+- **gatekeeper (human final gate)** — records ALBERT with `--verbatim`;
+  no seat self-approves. CARRIE only for method sign-off / before-v4.
+- **router (optional)** — verbatim pass-through to one named worker;
+  routing is not a gate.
+
+Novice default: one seat, one model, the four non-optional roles worn
+as passes (`roles topology --mode novice`). Veteran: detect existing
+seats, propose, diff, then `roles apply --dry-run` / `--confirm`
+(`roles topology --mode veteran`) — multi-seat and router are
+opt-in. Roles live in `agent_profile.role`; this ticket changed no
+schema, no Soul, and no live DB.
+
 *This guide changes only by a ticket that names it. Soul one-liner text is
 pinned by T-KRANIAL-DOGFOOD-DESIGN §1; command behaviour by
 T-KRANIAL-DOGFOOD-PHASE0 (release/close/--require-lease, self-hashing
-evidence, single-row add-ticket).*
+evidence, single-row add-ticket); role contracts by
+T-KRANIAL-ROLES-TOPOLOGY.*

@@ -121,6 +121,13 @@ Verified against the current `main` branch (see "Evidence levels" below):
   step-by-step install plan with prerequisite checks, source and
   hash/digest pins, rollback actions, a VRAM-sized default model, and a
   smoke ticket. Plan mode writes nothing.
+- **Role contracts & topology** — five roles (`decomposer`, `worker`,
+  `inspector`, `gatekeeper`, optional `router`) stored as contracts in
+  `agent_profile.role` (no migration). Novice default: one seat, one
+  model, roles worn as passes with structural gate separation and a
+  human final gate. Veteran: detect existing seats, propose a mapping,
+  diff, then gated apply. `ticket schema` / `ticket lint` scaffold the
+  atomic ticket format for weak orchestrators. See `ROLES.md`.
 
 ### Planned, not yet available
 
@@ -237,6 +244,72 @@ python kranial.py stack show --id 1
 Migration v6 is forward-only from v5: `migrate` applies it only when
 `user_version < 6`; re-running applies nothing.
 
+## Roles & topology
+
+Roles are **contracts, not required seats**: five contracts —
+`decomposer`, `worker`, `inspector`, `gatekeeper`, and optional
+`router` — each with responsibilities, forbidden actions, inputs,
+outputs, gates, lifecycle steps, and a paste-ready Soul block.
+Stored in the existing `agent_profile.role` column (schema v6, no
+migration). One seat may wear several roles on different passes;
+gate separation is structural — the worker pass never records the
+gate that accepts its evidence, and the final gate is a person.
+
+```sh
+python kranial.py roles list [--json]
+python kranial.py roles show --role worker [--json]   # full contract + Soul block
+```
+
+Full design (contracts, Soul blocks, setup flows): **`ROLES.md`**.
+
+### Novice default — single-model, step by step
+
+One seat, one model, roles worn as passes
+(`decomposer → worker → inspector → human gatekeeper`, router omitted):
+
+```sh
+python kranial.py setup --plan          # 1. detect + gated plan, touches nothing
+python kranial.py setup                 # 2. scaffold, defaults, migrate
+python kranial.py agent add --seat-id <you> --display-name "<You>" \
+  --model <single-model> --role worker  # 3. the one seat
+# 4. Paste Soul blocks: roles show --role decomposer|worker|inspector|gatekeeper
+python kranial.py roles topology --mode novice   # 5. re-read the plan
+# 6. First ticket: fill `ticket schema`, lint until ok:true
+python kranial.py ticket schema
+python kranial.py ticket lint --file ticket.txt
+# 7. add-ticket -> claim -> checkpoint --require-lease -> evidence add
+#    -> gate MICA -> stop at the human final gate
+```
+
+### Veteran — detect, propose, diff, gated apply
+
+```sh
+python kranial.py roles topology --mode veteran [--json]   # read-only proposal
+python kranial.py roles apply --mapping-json mapping.json            # diff only
+python kranial.py roles apply --mapping-json mapping.json --confirm  # writes roles
+```
+
+The proposal maps existing `agent_profile` seats heuristically
+(role already naming a contract stands; `decomp*`/`orchestrat*` →
+decomposer, `inspect*`/`qa` → inspector, `gate*`/`albert` →
+gatekeeper, `rout*` → router, else worker); uncovered roles are
+gaps, never phantom seats. Default and `--dry-run` write nothing;
+`--confirm` writes exactly the printed diff. Multi-seat and router
+use are opt-in. Any override is acknowledged explicitly by editing
+the mapping and confirming its diff.
+
+### Ticket lint / schema
+
+```sh
+python kranial.py ticket schema [--json]            # atomic ticket template
+python kranial.py ticket lint --file <ticket> [--json]  # exit 1 on FAIL
+```
+
+`ticket lint` checks the `[T-XXX] [Assignee: …]` header and every
+labelled field of the atomic format (AGENTS.md §5), plus a recipe
+warning for visual-asset tickets. Scaffolding, not a gate: it proves
+shape, never scope, method, or acceptance.
+
 ## Lifecycle commands
 
 ```sh
@@ -286,7 +359,7 @@ See the `LICENSE` file for the full text, and `NOTICE` for attribution informati
 How the claims in this draft are backed:
 
 - **Verified by test** — covered by the automated test suite
-  (`python -m unittest discover -s tests`, 36 tests passing at time of
+  (`python -m unittest discover -s tests`, 55 tests passing at time of
   writing).
 - **Verified by run** — exercised end to end on a scratch database or
   in a container, with output recorded (e.g. the Radiance host-backend

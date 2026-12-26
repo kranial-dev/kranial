@@ -33,6 +33,10 @@ D:\\Kranial\\data\\transcendence.sqlite), else config "db", else
     python kranial.py stack show --id N
     python kranial.py dashboard [--out dashboard.html] [--json] [--limit N]
         [--heartbeat-threshold-minutes 30] [--age-threshold-hours 24] [--now ISO]
+    python kranial.py roles list | roles show --role <role>
+    python kranial.py roles topology --mode novice|veteran
+    python kranial.py roles apply --mapping-json FILE [--dry-run | --confirm]
+    python kranial.py ticket schema | ticket lint --file <ticket> [--json]
 
 Lifecycle: detect reports hardware/stack (read-only), setup writes
 defaults + migrates, update is gated (--confirm) and backs up before
@@ -2092,6 +2096,433 @@ def cmd_precedents(args):
         print(f"no precedents for {args.query!r}", file=sys.stderr)
 
 
+# ---------------------------------------------------------------- roles
+# Role contracts (T-KRANIAL-ROLES-TOPOLOGY): roles are contracts, not
+# required seats. One seat may wear several roles on different passes, and
+# several seats may share one role; a seat is only ever required to be
+# registered (`agent add`) and to claim/checkpoint under its current role.
+# Gate separation is structural: the worker who produced evidence never
+# records the gate that accepts it, and the human final gate is never
+# recorded by a seat on its own authority.
+
+ROLE_CONTRACTS = {
+    "decomposer": {
+        "optional": False,
+        "summary": "Splits intent into self-contained, one-deliverable "
+                   "tickets in the atomic format; owns scope, acceptance "
+                   "checks, and must-remain-unchanged lists.",
+        "does": ["Write tickets with exact inputs, deliverables, "
+                 "constraints, acceptance check, and named gate",
+                 "Keep each ticket to one gated step's deliverable package",
+                 "Route each ticket to exactly one named worker"],
+        "does_not": ["Execute production work, run generation, or fix code",
+                     "Approve its own decomposition at a gate it also passes"],
+        "inputs": ["Producer intent / approved method and canon"],
+        "outputs": ["Atomic ticket (AGENTS.md section 5 format)"],
+        "gates": ["MICA inspection of ticket completeness before dispatch"],
+        "lifecycle": ["ticket schema", "ticket lint --file <ticket>"],
+        "soul_block": (
+            "Decomposer: split intent into one-deliverable tickets in the "
+            "atomic format (assignee, attempt, inputs, deliverable, "
+            "constraints, prior failures, must-remain-unchanged, acceptance "
+            "check, named gate). Never execute production work, approve "
+            "your own tickets, or merge. Lint every ticket with "
+            "`ticket lint` before dispatch."),
+    },
+    "worker": {
+        "optional": False,
+        "summary": "Executes exactly one self-contained ticket as written; "
+                   "returns evidence, not approval.",
+        "does": ["Claim the lease first, checkpoint before every long step "
+                 "and before compaction",
+                 "Produce the ticket's deliverable and hash-recorded evidence",
+                 "Stop at the named gate and return to inspection"],
+        "does_not": ["Record its own acceptance gate",
+                     "Change method, recipe, source, or destination",
+                     "Use internal retries to evade inspection or the gate"],
+        "inputs": ["One self-contained ticket naming exact paths"],
+        "outputs": ["Deliverable + evidence rows (bytes/sha256 computed "
+                    "by the CLI)"],
+        "gates": ["None recorded by the worker — MICA first, then the "
+                  "ticket's named gate"],
+        "lifecycle": ["add-ticket -> claim -> checkpoint --require-lease "
+                      "-> evidence add -> stop at named gate"],
+        "soul_block": (
+            "Worker: execute exactly the ticket as written. Claim your "
+            "lease first, checkpoint before any long step or compaction, "
+            "record evidence with hash, stop at the named gate. A claim or "
+            "checkpoint without its hash is not done. Never record your "
+            "own acceptance gate, change the approved method, or invent "
+            "inputs the ticket did not name."),
+    },
+    "inspector": {
+        "optional": False,
+        "summary": "Independently checks actual files, hashes, diffs, "
+                   "tests, and captures against the ticket — worker "
+                   "claims and self-QA are evidence, not approval.",
+        "does": ["Verify the evidence named by the ticket, not the "
+                 "worker's summary of it",
+                 "Record the MICA gate row with the exact failed check "
+                 "when rejecting",
+                 "Dispatch at most the ticketed surgical retries (default "
+                 "3 after the initial attempt) with what must stay unchanged"],
+        "does_not": ["Fix code, assets, or method inside an inspection",
+                     "Approve on a checker of the same model as the worker "
+                     "without independent value"],
+        "inputs": ["Ticket, evidence paths, acceptance check"],
+        "outputs": ["Gate row (MICA) + defect list with reproduction steps"],
+        "gates": ["MICA (first gate on every ticket)"],
+        "lifecycle": ["resume -> verify outputs_so_far hashes -> gate "
+                      "--gate MICA"],
+        "soul_block": (
+            "Inspector: verify the actual files, hashes, diffs, tests, "
+            "and captures named by the ticket — a worker's claim is not "
+            "evidence. Record the MICA gate first; REJECTED names the "
+            "exact failed check. Never fix inside an inspection; ticket "
+            "fixes to the named worker."),
+    },
+    "gatekeeper": {
+        "optional": False,
+        "summary": "Owns the final, human gate: canon, method, visual "
+                   "approval, batch, promotion, spending, merge. The "
+                   "human final gate is never self-recorded by a seat.",
+        "does": ["Decide the named final gate from inspected evidence",
+                 "Record the ALBERT gate row with the decision verbatim "
+                 "(word-for-word, dated)",
+                 "Hold batch/promotion/wiring until the gate passes"],
+        "does_not": ["Produce work, inspect its own work, or be replaced "
+                     "by a checker bot",
+                     "Approve by chat alone — a decision that exists only "
+                     "in a chat thread did not happen"],
+        "inputs": ["Inspected evidence + gate rows so far"],
+        "outputs": ["Gate row (ALBERT) with --verbatim decision"],
+        "gates": ["ALBERT (last, where reserved); CARRIE only for method "
+                  "sign-off / before-v4"],
+        "lifecycle": ["gate --gate ALBERT --verbatim \"<decision>\""],
+        "soul_block": (
+            "Gatekeeper (human final gate): canon, method, visual "
+            "approval, batch, promotion, spending, and merge are yours "
+            "alone. Decide only from inspected evidence; record the "
+            "ALBERT gate row with the decision word-for-word. Nothing "
+            "promotes, batches, or merges before your gate passes."),
+    },
+    "router": {
+        "optional": True,
+        "summary": "Optional pass-through: hands a ticket verbatim to the "
+                   "one named worker and returns the result faithfully. "
+                   "No judgement, no production work.",
+        "does": ["Delegate each ticket verbatim to exactly the named "
+                 "worker",
+                 "Escalate ambiguity, approval, spending, or conflicts "
+                 "instead of deciding them",
+                 "Distinguish the worker's claim from independent "
+                 "inspection in the return"],
+        "does_not": ["Substitute another bot, edit files, run tests, "
+                     "judge quality, approve, or merge",
+                     "Create follow-up tickets on its own initiative"],
+        "inputs": ["Ticket addressed to a named worker"],
+        "outputs": ["Worker result, returned faithfully"],
+        "gates": ["None — routing is not a gate"],
+        "lifecycle": ["receive ticket -> delegate verbatim -> return "
+                      "result, distinguishing claim from verification"],
+        "soul_block": (
+            "Router (optional): delegate each ticket verbatim to exactly "
+            "the named worker — never substitute, never execute, never "
+            "approve. Escalate ambiguity, approvals, spending, and "
+            "conflicts upward. Return the worker's result faithfully, "
+            "distinguishing claim from independent verification."),
+    },
+}
+
+# Atomic ticket format (AGENTS.md section 5). Label -> expected shape.
+TICKET_FIELDS = [
+    ("Assignee", r"\[Assignee:\s*\S[^\]]*\]"),
+    ("Attempt", r"-\s*Attempt:\s*\S+"),
+    ("Working folder", r"-\s*Working folder:\s*\S+"),
+    ("Inputs", r"-\s*Inputs:\s*\S+"),
+    ("Deliverable", r"-\s*Deliverable:\s*\S+"),
+    ("Constraints", r"-\s*Constraints:\s*.+"),
+    ("Prior failures", r"-\s*Prior failures:\s*.+"),
+    ("Must remain unchanged", r"-\s*Must remain unchanged:\s*.+"),
+    ("Acceptance Check", r"-\s*Acceptance Check:\s*\S+"),
+    ("Gate", r"-\s*Gate:\s*.+"),
+]
+TICKET_HEADER_RE = re.compile(r"\[T-[A-Za-z0-9][A-Za-z0-9_-]*\]")
+
+
+def lint_ticket_text(text):
+    """Lint one atomic ticket (AGENTS.md section 5) for weak orchestrators.
+
+    Returns {ok, errors, warnings, fields_found}. Missing or empty labelled
+    fields and a missing [T-XXX] header are errors; nothing here approves
+    scope, method, or gate — lint is scaffolding, not a gate."""
+    errors, found = [], []
+    if not TICKET_HEADER_RE.search(text):
+        errors.append("missing [T-XXX] ticket header")
+    for label, pattern in TICKET_FIELDS:
+        if re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE):
+            found.append(label)
+        else:
+            errors.append(f"missing or empty field: {label}")
+    warnings = []
+    if re.search(r"visual|sprite|art", text, re.IGNORECASE) and \
+            not re.search(r"recipe|prompt verbatim|denoise", text, re.IGNORECASE):
+        warnings.append("visual-asset ticket without a recipe block "
+                        "(prompt verbatim, method, template, denoise, seed, refs)")
+    return {"ok": not errors, "errors": errors, "warnings": warnings,
+            "fields_found": found}
+
+
+def novice_topology():
+    """Default setup for a novice: ONE seat, ONE model, roles worn as
+    passes. Gate separation is by pass, not by seat count: the worker
+    pass never records the gate that accepts its own evidence, and the
+    human final gate is a person, never the seat."""
+    return {
+        "mode": "novice",
+        "seats": 1,
+        "models": 1,
+        "topology": "single-model: one seat, one model, roles as passes "
+                    "(decomposer -> worker -> inspector -> human "
+                    "gatekeeper; router omitted)",
+        "roles": ["decomposer", "worker", "inspector", "gatekeeper"],
+        "optional_roles_omitted": ["router"],
+        "gate_separation": [
+            "Worker pass produces evidence only; it never records a gate.",
+            "Inspector pass re-checks the actual files/hashes and records "
+            "the MICA gate — a different pass, even on the same model.",
+            "Human final gate (ALBERT) is a person; no seat self-approves.",
+            "Same-model self-checking is evidence, not a gate.",
+        ],
+        "human_final_gate": True,
+        "setup_steps": [
+            "1. python kranial.py setup --plan  (detect hardware, choose "
+            "engine; touches nothing)",
+            "2. python kranial.py setup  (scaffold home, write defaults, "
+            "migrate)",
+            "3. python kranial.py agent add --seat-id <you> "
+            "--display-name \"<You>\" --model <single-model> "
+            "--role worker",
+            "4. Paste the Soul blocks from `roles show --role <role>` "
+            "into that one seat's Soul (decomposer, worker, inspector, "
+            "gatekeeper) — one seat, four role blocks, worn as passes",
+            "5. python kranial.py roles topology --mode novice  "
+            "(re-read this plan before the first ticket)",
+            "6. Write the first ticket from `ticket schema`; run "
+            "`ticket lint --file <ticket>` until ok:true",
+            "7. add-ticket -> claim -> checkpoint --require-lease -> "
+            "evidence add -> gate MICA -> stop at the human final gate",
+        ],
+        "license": "Apache-2.0 (see LICENSE / NOTICE)",
+    }
+
+
+def _propose_role(row):
+    """Heuristic seat -> role proposal from an existing agent_profile row.
+    A role already naming a contract stands; otherwise keywords in the
+    stored role/display_name suggest one. Unknown seats propose 'worker':
+    a seat is never invented for a role, and a missing role is reported
+    as a gap, not filled with a phantom seat."""
+    current = (row.get("role") or "").strip()
+    if current.lower() in ROLE_CONTRACTS:
+        return current.lower()
+    hay = f"{current} {row.get('display_name') or ''}".lower()
+    if any(k in hay for k in ("decomp", "orchestrat", "carrie")):
+        return "decomposer"
+    if any(k in hay for k in ("inspect", "qa", "check")):
+        return "inspector"
+    if any(k in hay for k in ("gate", "albert", "human")):
+        return "gatekeeper"
+    if "rout" in hay:
+        return "router"
+    return "worker"
+
+
+def veteran_proposal(rows):
+    """Detect an existing topology from agent_profile rows and propose a
+    role mapping. Pure: reads only; applying is a separate, gated step
+    (`roles apply`)."""
+    proposal, diff = [], []
+    for row in sorted(rows, key=lambda r: r.get("seat_id") or ""):
+        current = (row.get("role") or "").strip()
+        proposed = _propose_role(row)
+        proposal.append({"seat_id": row.get("seat_id"), "current_role": current,
+                         "proposed_role": proposed,
+                         "model": row.get("model") or ""})
+        if proposed != current:
+            diff.append({"seat_id": row.get("seat_id"), "from": current,
+                         "to": proposed})
+    covered = {p["proposed_role"] for p in proposal}
+    gaps = [r for r in ROLE_CONTRACTS if r not in covered and r != "router"]
+    return {"mode": "veteran",
+            "detected_seats": len(rows),
+            "multi_seat": len(rows) > 1,
+            "router_optional": True,
+            "proposal": proposal,
+            "diff": diff,
+            "gaps": gaps,
+            "note": "Proposal only — nothing is written until "
+                    "`roles apply --confirm`. Override any mapping and "
+                    "acknowledge it explicitly (see ROLES.md)."}
+
+
+def cmd_roles_list(args):
+    data = [{"role": name, "optional": c["optional"], "summary": c["summary"]}
+            for name, c in ROLE_CONTRACTS.items()]
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        for d in data:
+            print(f"{d['role']}{' (optional)' if d['optional'] else ''}\t{d['summary']}")
+
+
+def cmd_roles_show(args):
+    contract = ROLE_CONTRACTS.get(args.role)
+    if not contract:
+        raise SystemExit(f"error: unknown role {args.role!r} "
+                         f"(choices: {', '.join(ROLE_CONTRACTS)})")
+    data = {"role": args.role, **contract}
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(f"# {args.role}" + (" (optional)" if contract["optional"] else ""))
+        print(contract["summary"])
+        for section in ("does", "does_not", "inputs", "outputs", "gates",
+                        "lifecycle"):
+            print(f"\n{section}:")
+            for item in contract[section]:
+                print(f"  - {item}")
+        print(f"\nSoul block (paste-ready):\n{contract['soul_block']}")
+
+
+def cmd_roles_topology(args):
+    if args.mode == "novice":
+        data = novice_topology()
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print(data["topology"])
+            print("\nGate separation:")
+            for rule in data["gate_separation"]:
+                print(f"  - {rule}")
+            print("\nSetup, step by step:")
+            for step in data["setup_steps"]:
+                print(f"  {step}")
+            print(f"\nHuman final gate: {data['human_final_gate']} "
+                  f"| License: {data['license']}")
+        return
+    with db_conn(_resolve_db(args)) as conn:
+        _require_table(conn, "agent_profile")
+        rows = [dict(r) for r in conn.execute(
+            "SELECT seat_id, display_name, role, model FROM agent_profile")]
+    data = veteran_proposal(rows)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(f"veteran: {data['detected_seats']} seat(s) detected, "
+              f"multi-seat={data['multi_seat']}, router optional")
+        for p in data["proposal"]:
+            print(f"  {p['seat_id']}: {p['current_role'] or '(none)'} "
+                  f"-> {p['proposed_role']} (model: {p['model'] or 'unknown'})")
+        print(f"diff: {len(data['diff'])} change(s); gaps: "
+              f"{', '.join(data['gaps']) or 'none'}")
+        print(data["note"])
+
+
+def _load_mapping(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"error: cannot read mapping {path}: {exc}")
+    if isinstance(data, dict):
+        items = [{"seat_id": k, "role": v} for k, v in data.items()]
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise SystemExit("error: mapping must be a JSON object "
+                         "{seat_id: role} or a list of {seat_id, role}")
+    for item in items:
+        if not isinstance(item, dict) or not item.get("seat_id") \
+                or item.get("role") not in ROLE_CONTRACTS:
+            raise SystemExit(f"error: bad mapping entry {item!r} "
+                             f"(role choices: {', '.join(ROLE_CONTRACTS)})")
+    return items
+
+
+def cmd_roles_apply(args):
+    if args.dry_run and args.confirm:
+        raise SystemExit("error: pass exactly one of --dry-run or --confirm")
+    items = _load_mapping(args.mapping_json)
+    with db_conn(_resolve_db(args)) as conn:
+        _require_table(conn, "agent_profile")
+        diff = []
+        for item in items:
+            row = conn.execute(
+                "SELECT role FROM agent_profile WHERE seat_id = ?",
+                (item["seat_id"],)).fetchone()
+            if not row:
+                raise SystemExit(f"error: unknown seat {item['seat_id']!r} "
+                                 "(register with `agent add` first)")
+            if row["role"] != item["role"]:
+                diff.append({"seat_id": item["seat_id"], "from": row["role"],
+                             "to": item["role"]})
+        if not args.confirm:
+            print("dry-run (default): no changes written")
+            for d in diff:
+                print(f"  {d['seat_id']}: {d['from'] or '(none)'} -> {d['to']}")
+            print(f"{len(diff)} change(s) proposed")
+            return
+        for d in diff:
+            conn.execute("UPDATE agent_profile SET role = ?, updated_at = ? "
+                         "WHERE seat_id = ?", (d["to"], now_sgt(), d["seat_id"]))
+        conn.commit()
+    print(f"applied {len(diff)} role change(s)")
+    for d in diff:
+        print(f"  {d['seat_id']}: {d['from'] or '(none)'} -> {d['to']}")
+
+
+def cmd_ticket_schema(args):
+    template = ["[T-XXX] [Assignee: <seat>]",
+                "- Attempt: <v1 initial | v2/v3 Mica correction retry | "
+                "v4 after Carrie method sign-off>",
+                "- Working folder: <D:\\Agents\\Shared\\jobs\\YYYY-MM-DD\\<ticket-id>\\>",
+                "- Inputs: <exact paths>",
+                "- Deliverable: <exact file path(s)>",
+                "- Constraints: <schema, method, scope rules>",
+                "- Prior failures: <none, or exact failure modes + evidence paths>",
+                "- Must remain unchanged: <approved parts, or none>",
+                "- Acceptance Check: <exact CLI command or evidence>",
+                "- Gate: <return to Mica inspection | Albert gate | "
+                "Carrie method sign-off | stop>"]
+    data = {"fields": [label for label, _ in TICKET_FIELDS],
+            "template": "\n".join(template)}
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(data["template"])
+
+
+def cmd_ticket_lint(args):
+    try:
+        text = Path(args.file).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"error: cannot read ticket file: {exc}")
+    result = lint_ticket_text(text)
+    result["file"] = args.file
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"ticket lint: {'OK' if result['ok'] else 'FAIL'} "
+              f"({args.file})")
+        for err in result["errors"]:
+            print(f"  ERROR: {err}")
+        for warn in result["warnings"]:
+            print(f"  WARNING: {warn}")
+        print(f"  fields found: {', '.join(result['fields_found'])}")
+    if not result["ok"]:
+        raise SystemExit(1)
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="kranial alpha CLI")
     p.add_argument("--db", default=None,
@@ -2229,6 +2660,33 @@ def build_parser():
     a.add_argument("query"); a.add_argument("--kind", default="all",
                                             choices=["all", "episode", "decision"])
     a.add_argument("--limit", type=int, default=10)
+
+    rl = sub.add_parser("roles")
+    rl_sub = rl.add_subparsers(dest="roles_cmd", required=True)
+    a = rl_sub.add_parser("list"); a.set_defaults(fn=cmd_roles_list)
+    a.add_argument("--json", action="store_true")
+    a = rl_sub.add_parser("show"); a.set_defaults(fn=cmd_roles_show)
+    a.add_argument("--role", required=True, choices=list(ROLE_CONTRACTS))
+    a.add_argument("--json", action="store_true")
+    a = rl_sub.add_parser("topology"); a.set_defaults(fn=cmd_roles_topology)
+    a.add_argument("--mode", required=True, choices=["novice", "veteran"])
+    a.add_argument("--json", action="store_true")
+    a = rl_sub.add_parser("apply"); a.set_defaults(fn=cmd_roles_apply)
+    a.add_argument("--mapping-json", required=True,
+                   help='file with {"seat_id": "role", ...} or '
+                        '[{"seat_id": ..., "role": ...}]')
+    a.add_argument("--dry-run", action="store_true",
+                   help="print the diff only (default when neither flag is given)")
+    a.add_argument("--confirm", action="store_true",
+                   help="write the proposed roles to agent_profile")
+
+    tk = sub.add_parser("ticket")
+    tk_sub = tk.add_subparsers(dest="ticket_cmd", required=True)
+    a = tk_sub.add_parser("schema"); a.set_defaults(fn=cmd_ticket_schema)
+    a.add_argument("--json", action="store_true")
+    a = tk_sub.add_parser("lint"); a.set_defaults(fn=cmd_ticket_lint)
+    a.add_argument("--file", required=True)
+    a.add_argument("--json", action="store_true")
     return p
 
 
