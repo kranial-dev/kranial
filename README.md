@@ -1,8 +1,9 @@
 # kranial (alpha)
 
 Lease + checkpoint resume layer over the SQLite production ledger.
-Stdlib-only Python CLI; migrations v1–v5 in `migrations/` (v5 adds
-`agent_profile` + `stack_snapshot`).
+Stdlib-only Python CLI; migrations v1–v6 in `migrations/` (v5 adds
+`agent_profile` + `stack_snapshot`; v6 adds the layered stack model — see
+"Agents & stack (v6)" below).
 
 ## Prerequisites
 
@@ -31,7 +32,7 @@ counts. Always run `migrate` first; other commands fail with
 ## Example flow
 
 ```sh
-# 1. Create/upgrade the DB (idempotent; prints applied versions, e.g. [1, 2, 3, 4, 5])
+# 1. Create/upgrade the DB (idempotent; prints applied versions, e.g. [1, 2, 3, 4, 5, 6])
 python kranial.py migrate
 
 # 2. Create the ticket first — claim/checkpoint/resume/gate/evidence all
@@ -93,28 +94,60 @@ python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
 python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
 ```
 
-## Agents & stack (v5)
+## Agents & stack (v6)
+
+The stack is modelled as five **separate layers** — harness, runtime,
+endpoint, engine, model — each recorded with a name, optional version,
+provenance (`detected` | `probed` | `config` | `user-confirmed` |
+`unknown`) and confidence 0.0–1.0. Layers are never conflated: a runtime
+binary (e.g. the `claude` CLI found on PATH) is evidence for the runtime
+layer only and never implies an engine; unprobed layers stay `unknown`
+(0.0) rather than guessed. The authoritative record is `layers_json`
+(JSON keyed by layer) on `agent_profile` and `stack_snapshot`; flattened
+columns mirror it for SQL/dashboard use, and the legacy v5 fields
+(`harness`, `model`, `engine_name`, …) are kept.
 
 ```sh
 # Seat registry: add upserts by --seat-id (display_name/role/harness/model/
 # soul_path/agents_path default to '', status defaults to ACTIVE, updated_at
-# stamped on every write). list prints one line per seat (--json for rows);
-# show prints one profile as JSON.
+# stamped on every write). Layered fields: --runtime, --runtime-version,
+# --endpoint, --engine, --engine-version, --model-version, or replace the
+# whole record with --layers-json '{"harness": {"name": "MausBot", ...}}'.
+# Omitted layers are recorded as unknown; explicit --harness/--runtime/…
+# overrides become user-confirmed (confidence 1.0) while leaving other
+# layers untouched. list prints one line per seat (--json for rows, incl.
+# layers); show prints one profile as JSON.
 python kranial.py agent add --seat-id Sherry --display-name Sherry \
-  --role "Lead Systems & Engine Coder" --harness MausBot --model claude-opus-5-6
+  --role "Lead Systems & Engine Coder" --harness MausBot \
+  --runtime claude-code --endpoint http://localhost:8080 \
+  --engine Basalt --model muse-glimmer-1.5-30b-unbound
 python kranial.py agent list [--json]
 python kranial.py agent show --seat-id Sherry
 
-# Stack capture: read-only probes only, reusing `detect` (plus RAM, an
-# optional nvidia-smi GPU probe, and a `claude --version` engine probe —
-# nothing is installed). Fields the probes cannot determine stay NULL;
-# engine/harness fall back to 'unknown'/'kranial-cli'. config_json is the
+# detect: read-only layer detection. Probes localhost:8080 (and 127.0.0.1)
+# /health, /models, /v1/models (a healthy /health yields endpoint, engine
+# and model as probed; a non-JSON or auth-gated /models is reported in
+# probes only). Fallbacks read C:\basalt\basalt_config.json (override with
+# $KRANIAL_BASALT_CONFIG; key names only, never values/secrets) for engine
+# and first-model hints, and PATH binaries for runtime. Env names honoured:
+# $KRANIAL_BASALT_CONFIG, $KRANIAL_ENDPOINT (comma-separated candidates),
+# $KRANIAL_DB, $TRANSCENDENCE_DB. --json prints layers + probes.
+python kranial.py detect [--json] [--home DIR]
+
+# Stack capture: read-only probes only, reusing `detect` (plus human
+# RAM/VRAM, an optional nvidia-smi GPU probe, and a `claude --version`
+# probe — nothing is installed). --harness/--runtime/--endpoint/--engine/
+# --model overrides become user-confirmed layers. config_json is the
 # ~/.kranial/config.json text ('{}' when no config exists). Snapshots are
 # append-only; list is newest first, show takes --id.
 python kranial.py stack capture [--json] [--home DIR]
 python kranial.py stack list [--json] [--limit N]
 python kranial.py stack show --id 1
 ```
+
+Migration v6 is forward-only from v5: `migrate` applies `0006` only when
+`user_version < 6` (re-running applies nothing), adding the layer columns
+to `agent_profile` and `stack_snapshot`.
 
 ## Dashboard
 
@@ -140,10 +173,13 @@ python kranial.py --db D:\Kranial\data\transcendence.sqlite dashboard \
 python kranial.py dashboard --json --limit 10
 ```
 
-Note: as of T-KRANIAL-DASHBOARD-V2 the live DB `D:\Kranial\data\transcendence.sqlite`
-is still at schema v4 — the v5 migration is forward-only and has not been
-applied to it yet; dashboard v2 renders against it read-only (Agents/Stack
-sections show empty / "not captured yet", pending migrations lists 5).
+Note: as of T-KRANIAL-STACK-V2 the live DB `D:\Kranial\data\transcendence.sqlite`
+is still at schema v4 — the v5 and v6 migrations are forward-only and have
+not been applied to it yet; the dashboard renders against it read-only
+(Agents/Stack sections show empty / "not captured yet", pending migrations
+lists 5 and 6). The dashboard also shows a Layers (v6) table with
+provenance/confidence and human-readable RAM/VRAM; the Agents table scrolls
+inside its own container at min-width 1100px so layered rows don't wrap.
 
 Tests: `python -m unittest discover -s tests` (from repo root).
 

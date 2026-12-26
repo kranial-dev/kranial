@@ -31,8 +31,12 @@ defaults + migrates, update is gated (--confirm) and backs up before
 migrating with rollback on failure, archive exports a verified snapshot.
 v5 adds agent_profile (seat registry) and stack_snapshot (append-only
 machine/stack captures reusing detect's read-only probes).
+v6 adds the layered stack model (harness, runtime, endpoint, engine, model;
+each name/version + provenance + confidence) to agent_profile and
+stack_snapshot. Detection never infers an engine from a runtime binary:
+unprobed layers stay 'unknown'.
 
-Migrations live in migrations/ (v1..v5), applied forward-only and
+Migrations live in migrations/ (v1..v6), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 
@@ -46,6 +50,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -55,8 +62,16 @@ MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
               (2, SQL_DIR / "0002_fts5_rag.sql"),
               (3, SQL_DIR / "0003_caretaker.sql"),
               (4, SQL_DIR / "0004_leases_checkpoints.sql"),
-              (5, SQL_DIR / "0005_agents_stack.sql")]
+              (5, SQL_DIR / "0005_agents_stack.sql"),
+              (6, SQL_DIR / "0006_layered_stack.sql")]
 SGT = timezone(timedelta(hours=8))
+
+LAYER_NAMES = ("harness", "runtime", "endpoint", "engine", "model")
+LAYER_PROVENANCE = ("detected", "probed", "config", "user-confirmed", "unknown")
+# Binary -> runtime layer name. A runtime binary never implies an engine.
+RUNTIME_BINARIES = {"claude": "claude-code"}
+PROBE_ROUTES = ("/health", "/models", "/v1/models")
+PROBE_TIMEOUT_SECONDS = 2.0
 
 
 def default_db_path() -> Path:
@@ -139,7 +154,8 @@ def default_config(db: Path) -> dict:
             "gate": "ALBERT", "python_min": "3.10"}
 
 
-def detect_stack(db=None, home=None, which=shutil.which) -> dict:
+def detect_stack(db=None, home=None, which=shutil.which, fetcher=None,
+                 basalt_config_path=None, env=None) -> dict:
     db = Path(db) if db else default_db_path()
     parent = db.parent
     disk = None
@@ -147,6 +163,8 @@ def detect_stack(db=None, home=None, which=shutil.which) -> dict:
         disk = {"free_bytes": shutil.disk_usage(str(parent)).free}
     except OSError:
         disk = None
+    layers, probes = _detect_layers(which=which, fetcher=fetcher or _probe_http,
+                                    basalt_config_path=basalt_config_path, env=env)
     return {"ok": sys.version_info >= (3, 10),
             "python": sys.version.split()[0],
             "platform": platform.system(),
@@ -158,7 +176,172 @@ def detect_stack(db=None, home=None, which=shutil.which) -> dict:
             "home": str(_config_home(home)),
             "db_path": str(db),
             "db_exists": db.exists(),
-            "disk": disk}
+            "disk": disk, "layers": layers, "probes": probes}
+
+
+# ---------------------------------------------------------------- layered stack
+
+def _layer(name="", version=None, provenance="unknown", confidence=0.0, **extra):
+    layer = {"name": name, "version": version, "provenance": provenance,
+             "confidence": confidence}
+    layer.update(extra)
+    return layer
+
+
+def _human_bytes(n):
+    """Human RAM/VRAM, e.g. '16.0 GiB'; None stays None ('not captured')."""
+    if n is None:
+        return None
+    try:
+        value = float(n)
+    except (TypeError, ValueError):
+        return None
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(value) < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{value:.1f} TiB"
+
+
+def _probe_http(url, timeout=PROBE_TIMEOUT_SECONDS):
+    """Read-only GET. Returns {status, body} (body parsed JSON or short text)
+    or None on any failure. Never sends headers/keys: no secret values leak."""
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(65536).decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = raw[:500]
+            return {"status": resp.status, "body": body}
+    except urllib.error.HTTPError as exc:  # 401/404 etc.: server is reachable
+        try:
+            raw = exc.read(65536).decode("utf-8", errors="replace")
+            body = json.loads(raw)
+        except Exception:
+            body = None
+        return {"status": exc.code, "body": body}
+    except (OSError, ValueError):
+        return None
+
+
+def _default_basalt_config() -> Path:
+    override = os.environ.get("KRANIAL_BASALT_CONFIG")
+    if override:
+        return Path(override)
+    if sys.platform == "win32":
+        return Path("C:/basalt/basalt_config.json")
+    return Path.home() / ".basalt" / "basalt_config.json"
+
+
+def _read_basalt_config(path=None) -> dict:
+    """Read-only parse of basalt_config.json; {} when absent/unparseable.
+    Extracts only engine/server/model hints — never dumps the raw file."""
+    path = Path(path) if path else _default_basalt_config()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    hints = {}
+    server = data.get("server")
+    if isinstance(server, dict) and server.get("port"):
+        hints["server_port"] = server["port"]
+    models = data.get("models")
+    if isinstance(models, list) and models and isinstance(models[0], dict):
+        hints["first_model_alias"] = models[0].get("alias") or models[0].get("name")
+    hints["config_path"] = str(path)
+    return hints
+
+
+def _detect_runtimes(which=shutil.which):
+    """PATH binaries -> runtime layers. Never infers an engine from these."""
+    found = []
+    for binary, runtime_name in RUNTIME_BINARIES.items():
+        path = which(binary)
+        if not path:
+            continue
+        version = None
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True,
+                                 text=True, timeout=10, check=True).stdout.strip()
+            version = out.splitlines()[0] if out else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+        found.append({"name": runtime_name, "version": version, "path": path})
+    return found
+
+
+def _endpoint_candidates(env=None):
+    env = os.environ if env is None else env
+    candidates = []
+    for var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+        value = env.get(var)
+        if value:
+            candidates.append(value.rstrip("/"))
+    for host in ("http://localhost:8080", "http://127.0.0.1:8080"):
+        if host not in candidates:
+            candidates.append(host)
+    return candidates
+
+
+def _detect_layers(which=shutil.which, fetcher=_probe_http, env=None,
+                   basalt_config_path=None) -> tuple[dict, dict]:
+    """Build the 5-layer stack + probe evidence. Read-only, short timeouts.
+    Precedence: probed > detected/config > unknown; overrides applied by
+    capture_stack afterwards. Env vars are read by NAME only for *_BASE_URL;
+    *_API_KEY / *_AUTH_TOKEN values are never read into the result."""
+    env = os.environ if env is None else env
+    probes = {"env_base_urls": [v for v in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
+                                if env.get(v)],
+              "endpoints": [], "runtimes": [], "basalt_config": {}}
+    layers = {name: _layer() for name in LAYER_NAMES}
+
+    runtimes = _detect_runtimes(which)
+    probes["runtimes"] = runtimes
+    if runtimes:
+        first = runtimes[0]
+        layers["runtime"] = _layer(first["name"], first.get("version"),
+                                   "detected", 0.95, path=first["path"])
+
+    basalt = _read_basalt_config(basalt_config_path)
+    probes["basalt_config"] = basalt
+
+    health = None
+    for base in _endpoint_candidates(env):
+        for route in PROBE_ROUTES:
+            result = fetcher(base + route)
+            if result is None:
+                continue
+            probes["endpoints"].append({"url": base + route,
+                                        "status": result["status"]})
+            if 200 <= result["status"] < 300 and isinstance(result.get("body"), dict):
+                health = (base, route, result["body"])
+                break
+            if result["status"] not in (401, 403):  # reachable, but keep looking
+                break
+        if health:
+            break
+    if health:
+        base, _route, body = health
+        parsed = urllib.parse.urlparse(base)
+        layers["endpoint"] = _layer(base, None, "probed", 0.9,
+                                    protocol=parsed.scheme or "http")
+        if isinstance(body.get("service"), str) and body["service"]:
+            layers["engine"] = _layer(body["service"], None, "probed", 0.9)
+        if isinstance(body.get("model"), str) and body["model"]:
+            layers["model"] = _layer(body["model"], None, "probed", 0.9)
+    elif probes["env_base_urls"]:
+        base = _endpoint_candidates(env)[0]
+        layers["endpoint"] = _layer(base, None, "config", 0.5,
+                                    protocol=urllib.parse.urlparse(base).scheme or "http")
+    if layers["engine"]["provenance"] == "unknown" and basalt:
+        layers["engine"] = _layer("Basalt", None, "config", 0.8)
+    if layers["model"]["provenance"] == "unknown" and basalt.get("first_model_alias"):
+        layers["model"] = _layer(basalt["first_model_alias"], None, "config", 0.7)
+    return layers, probes
 
 
 def cmd_detect(args):
@@ -171,6 +354,12 @@ def cmd_detect(args):
                     "db_path", "db_exists"):
             print(f"{key}: {info[key]}")
         print(f"disk_free_bytes: {info['disk']['free_bytes'] if info['disk'] else 'unknown'}")
+        print("layers:")
+        for name in LAYER_NAMES:
+            layer = info["layers"][name]
+            print(f"  {name}: {layer['name'] or 'unknown'}"
+                  f" version={layer['version'] or '-'}"
+                  f" provenance={layer['provenance']} confidence={layer['confidence']}")
         print(f"ok: {info['ok']}")
     if not info["ok"]:
         raise SystemExit("error: Python 3.10+ required")
@@ -388,20 +577,91 @@ def cmd_status(args):
 
 # ---------------------------------------------------------------- agents
 
+def _agent_layers_from_args(args) -> dict:
+    """Layered stack for one seat. Flags present -> user-confirmed (1.0);
+    absent -> unknown (0.0). --layers-json replaces the built record."""
+    if getattr(args, "layers_json", None):
+        try:
+            parsed = json.loads(args.layers_json)
+        except ValueError as exc:
+            raise SystemExit(f"error: --layers-json is not JSON: {exc}")
+        if not isinstance(parsed, dict):
+            raise SystemExit("error: --layers-json must be a JSON object")
+        return parsed
+    values = {"harness": (args.harness, None),
+              "runtime": (getattr(args, "runtime", None),
+                          getattr(args, "runtime_version", None)),
+              "endpoint": (getattr(args, "endpoint", None), None),
+              "engine": (getattr(args, "engine", None),
+                         getattr(args, "engine_version", None)),
+              "model": (args.model, getattr(args, "model_version", None))}
+    layers = {}
+    for name in LAYER_NAMES:
+        value, version = values.get(name, (None, None))
+        if value:
+            extra = {}
+            if name == "endpoint" and "://" in str(value):
+                extra["protocol"] = urllib.parse.urlparse(str(value)).scheme or "http"
+            layers[name] = _layer(str(value), version or None, "user-confirmed", 1.0, **extra)
+        else:
+            layers[name] = _layer()
+    return layers
+
+
 def cmd_agent_add(args):
+    layers = _agent_layers_from_args(args)
     with db_conn(Path(args.db)) as conn:
         _require_table(conn, "agent_profile")
+        # Merge layers with any stored record: a flagless layer keeps the
+        # previous entry; a provided (user-confirmed) layer replaces it.
+        existing = conn.execute(
+            "SELECT layers_json FROM agent_profile WHERE seat_id = ?",
+            (args.seat_id,)).fetchone()
+        if existing and existing["layers_json"] not in ("", "{}"):
+            try:
+                stored = json.loads(existing["layers_json"])
+            except ValueError:
+                stored = {}
+            for name in LAYER_NAMES:
+                if layers.get(name, {}).get("provenance") == "unknown" \
+                        and name in stored:
+                    layers[name] = stored[name]
+        endpoint = layers.get("endpoint", {})
+        # Preserve-on-partial: omitted flags keep the stored value instead of
+        # blanking it (v5 overwrote unconditionally). Use NULLIF so only a
+        # provided value replaces; an explicit re-add with values still wins.
+        keep = ("COALESCE(NULLIF(excluded.{c}, ''), agent_profile.{c})")
         conn.execute(
             "INSERT INTO agent_profile (seat_id, display_name, role, harness, model,"
-            " soul_path, agents_path, status, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(seat_id) DO UPDATE SET display_name=excluded.display_name,"
-            " role=excluded.role, harness=excluded.harness, model=excluded.model,"
-            " soul_path=excluded.soul_path, agents_path=excluded.agents_path,"
+            " runtime, runtime_version, endpoint_url, endpoint_protocol, engine,"
+            " engine_version, layers_json, soul_path, agents_path, status, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(seat_id) DO UPDATE SET"
+            " display_name=" + keep.format(c="display_name") + ","
+            " role=" + keep.format(c="role") + ","
+            " harness=" + keep.format(c="harness") + ","
+            " model=" + keep.format(c="model") + ","
+            " runtime=" + keep.format(c="runtime") + ","
+            " runtime_version=" + keep.format(c="runtime_version") + ","
+            " endpoint_url=" + keep.format(c="endpoint_url") + ","
+            " endpoint_protocol=" + keep.format(c="endpoint_protocol") + ","
+            " engine=" + keep.format(c="engine") + ","
+            " engine_version=" + keep.format(c="engine_version") + ","
+            " soul_path=" + keep.format(c="soul_path") + ","
+            " agents_path=" + keep.format(c="agents_path") + ","
+            " layers_json=CASE WHEN excluded.layers_json != '{}'"
+            " THEN excluded.layers_json ELSE agent_profile.layers_json END,"
             " status=excluded.status, updated_at=excluded.updated_at",
             (args.seat_id, args.display_name or "", args.role or "",
-             args.harness or "", args.model or "", args.soul_path or "",
-             args.agents_path or "", args.status, now_sgt()))
+             args.harness or "", args.model or "",
+             getattr(args, "runtime", None) or "",
+             getattr(args, "runtime_version", None) or "",
+             getattr(args, "endpoint", None) or "",
+             endpoint.get("protocol") or "",
+             getattr(args, "engine", None) or "",
+             getattr(args, "engine_version", None) or "",
+             json.dumps(layers, ensure_ascii=False),
+             args.soul_path or "", args.agents_path or "", args.status, now_sgt()))
         conn.commit()
     print(f"agent {args.seat_id} saved")
 
@@ -499,19 +759,33 @@ def _kranial_version():
         return "unknown"
 
 
-def capture_stack(db=None, home=None, which=shutil.which) -> dict:
+def capture_stack(db=None, home=None, which=shutil.which, fetcher=None,
+                  basalt_config_path=None, env=None, overrides=None) -> dict:
     """Read-only probes only (reuses detect_stack); never installs anything.
-    Fields the probes cannot determine stay None; engine/harness fall back
-    to 'unknown' when their CLI is absent."""
+    Layered model: harness/runtime/endpoint/engine/model each carry
+    name/version + provenance + confidence. Overrides (CLI flags) become
+    user-confirmed layers at confidence 1.0 and win over probes."""
     db = Path(db) if db else default_db_path()
-    info = detect_stack(db=db, home=home, which=which)
+    info = detect_stack(db=db, home=home, which=which, fetcher=fetcher,
+                        basalt_config_path=basalt_config_path, env=env)
+    layers = {name: dict(layer) for name, layer in info["layers"].items()}
+    for layer_name, value in (overrides or {}).items():
+        if layer_name in layers and value:
+            extra = {}
+            if layer_name == "endpoint" and "://" in str(value):
+                extra["protocol"] = urllib.parse.urlparse(str(value)).scheme or "http"
+            layers[layer_name] = _layer(str(value), None, "user-confirmed", 1.0, **extra)
     gpu, vram = _gpu_probe(which)
-    engine_name, engine_version = _engine_probe(which)
     schema = None
     if db.exists():
         try:
-            with _ro_conn(db) as conn:
+            # `with` on a sqlite3.Connection commits, it does NOT close —
+            # close explicitly or the file handle leaks on Windows.
+            conn = _ro_conn(db)
+            try:
                 schema = user_version(conn)
+            finally:
+                conn.close()
         except SystemExit:
             schema = None
     config_text = "{}"
@@ -521,6 +795,10 @@ def capture_stack(db=None, home=None, which=shutil.which) -> dict:
             config_text = config_path.read_text(encoding="utf-8")
         except OSError:
             config_text = "{}"
+    engine = layers["engine"]
+    runtime = layers["runtime"]
+    endpoint = layers["endpoint"]
+    model = layers["model"]
     return {
         "captured_at": now_sgt(), "hostname": platform.node(),
         "os": f"{info['platform']} {info['platform_release']}",
@@ -529,28 +807,41 @@ def capture_stack(db=None, home=None, which=shutil.which) -> dict:
         "ram_bytes": _ram_bytes(), "gpu": gpu, "vram_bytes": vram,
         "python_version": info["python"],
         "kranial_version": _kranial_version(), "kranial_schema": schema,
-        "engine_name": engine_name, "engine_version": engine_version,
-        "engine_model": None, "harness_name": "kranial-cli",
-        "harness_version": _kranial_version(),
+        "engine_name": engine["name"], "engine_version": engine.get("version"),
+        "engine_model": model["name"] or None,
+        "harness_name": layers["harness"]["name"],
+        "harness_version": layers["harness"].get("version"),
+        "runtime_name": runtime["name"], "runtime_version": runtime.get("version"),
+        "endpoint_url": endpoint["name"],
+        "endpoint_protocol": endpoint.get("protocol") or "",
+        "model_name": model["name"],
+        "layers": layers, "probes": info["probes"],
         "config_json": config_text, "source": "cli:stack capture"}
 
 
 def cmd_stack_capture(args):
-    snap = capture_stack(db=args.db, home=args.home)
+    overrides = {k: getattr(args, k) for k in
+                 ("harness", "runtime", "endpoint", "engine", "model")}
+    snap = capture_stack(db=args.db, home=args.home, overrides=overrides)
     with db_conn(Path(args.db)) as conn:
         _require_table(conn, "stack_snapshot")
         cur = conn.execute(
             "INSERT INTO stack_snapshot (captured_at, hostname, os, cpu, ram_bytes,"
             " gpu, vram_bytes, python_version, kranial_version, kranial_schema,"
             " engine_name, engine_version, engine_model, harness_name,"
-            " harness_version, config_json, source)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " harness_version, runtime_name, runtime_version, endpoint_url,"
+            " endpoint_protocol, model_name, layers_json, config_json, source)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+            " ?, ?, ?)",
             (snap["captured_at"], snap["hostname"], snap["os"], snap["cpu"],
              snap["ram_bytes"], snap["gpu"], snap["vram_bytes"],
              snap["python_version"], snap["kranial_version"], snap["kranial_schema"],
              snap["engine_name"], snap["engine_version"], snap["engine_model"],
-             snap["harness_name"], snap["harness_version"], snap["config_json"],
-             snap["source"]))
+             snap["harness_name"], snap["harness_version"],
+             snap["runtime_name"], snap["runtime_version"],
+             snap["endpoint_url"], snap["endpoint_protocol"], snap["model_name"],
+             json.dumps(snap["layers"], ensure_ascii=False),
+             snap["config_json"], snap["source"]))
         conn.commit()
         snap["id"] = cur.lastrowid
     if args.json:
@@ -558,6 +849,11 @@ def cmd_stack_capture(args):
     else:
         print(f"stack snapshot {cur.lastrowid} captured at {snap['captured_at']} "
               f"({snap['hostname']} {snap['os']})")
+        for name in LAYER_NAMES:
+            layer = snap["layers"][name]
+            print(f"  {name}: {layer['name'] or 'unknown'}"
+                  f" version={layer['version'] or '-'}"
+                  f" provenance={layer['provenance']} confidence={layer['confidence']}")
 
 
 def cmd_stack_list(args):
@@ -570,8 +866,18 @@ def cmd_stack_list(args):
         print(json.dumps(rows, indent=2, ensure_ascii=False))
     else:
         for r in rows:
+            layers = {}
+            try:
+                layers = json.loads(r.get("layers_json") or "{}")
+            except ValueError:
+                pass
+            summary = " ".join(
+                f"{n}={layers.get(n, {}).get('name') or 'unknown'}"
+                f"({layers.get(n, {}).get('provenance', 'unknown')})"
+                for n in LAYER_NAMES)
             print(f"{r['id']}\t{r['captured_at']}\t{r['hostname']}\t{r['os']}\t"
-                  f"gpu={r['gpu'] or '-'}\tengine={r['engine_name']} {r['engine_version'] or '-'}"
+                  f"gpu={r['gpu'] or '-'}\trgb={_human_bytes(r['ram_bytes']) or '-'}/"
+                  f"{_human_bytes(r['vram_bytes']) or '-'}\t{summary}"
                   f"\tkranial={r['kranial_version']} schema={r['kranial_schema']}")
         if not rows:
             print("no stack snapshots recorded", file=sys.stderr)
@@ -766,15 +1072,17 @@ def _esc(value) -> str:
     return html.escape("" if value is None else str(value))
 
 
-def _table(headers, rows):
+def _table(headers, rows, min_width=900):
     if not rows:
         return '<p class="empty">None recorded.</p>'
     head = "".join(f"<th>{_esc(h)}</th>" for h in headers)
     body = "".join("<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in row) + "</tr>"
                    for row in rows)
     # Scroll container: wide tables scroll inside their own box instead of
-    # squeezing narrow columns (v1 wrapping defect).
-    return (f'<div class="tbl-scroll"><table><thead><tr>{head}</tr></thead>'
+    # squeezing narrow columns (v1 wrapping defect). Layered Agents rows
+    # need more room than the default, hence the min_width parameter.
+    return (f'<div class="tbl-scroll"><table style="min-width:{min_width}px">'
+            f"<thead><tr>{head}</tr></thead>"
             f"<tbody>{body}</tbody></table></div>")
 
 
@@ -800,27 +1108,59 @@ def _render_dashboard(data: dict) -> str:
                   r["at"], r["verbatim"]] for r in g["recent"]]
     stalled_rows = [[s["ticket_id"], "; ".join(s["reasons"])]
                     for s in data.get("stalled", [])]
+    def _profile_layer(p, name):
+        try:
+            return json.loads(p.get("layers_json") or "{}").get(name, {})
+        except ValueError:
+            return {}
+
     agent_rows = []
     for a in data.get("agents", []):
         p, lease, cp = a["profile"], a["active_lease"], a["latest_checkpoint"]
+        def _cell(col, layer_name, layer_key="name"):
+            layer = _profile_layer(p, layer_name)
+            if layer.get(layer_key):
+                prov = layer.get("provenance", "unknown")
+                return f"{layer[layer_key]} ({prov})"
+            return p.get(col) or "-"
         agent_rows.append([
-            p["seat_id"], p["display_name"], p["role"], p["harness"], p["model"],
+            p["seat_id"], p["display_name"], p["role"],
+            _cell("harness", "harness"),
+            _cell("runtime", "runtime"),
+            _cell("endpoint_url", "endpoint"),
+            _cell("engine", "engine"),
+            _cell("model", "model"),
             p["status"], lease["ticket_id"] if lease else "-",
             lease["expires_at"] if lease else "-",
             f"seq {cp['seq']} @ {cp['created_at']} ok={cp['sha256_ok']}"
             if cp else "-"])
     stack = data.get("stack_latest")
+    stack_layer_rows = []
     if stack:
+        try:
+            stack_layers = json.loads(stack.get("layers_json") or "{}")
+        except ValueError:
+            stack_layers = {}
+        for layer_name in LAYER_NAMES:
+            layer = stack_layers.get(layer_name, {})
+            stack_layer_rows.append([
+                layer_name, layer.get("name") or "unknown",
+                layer.get("version") or "-", layer.get("provenance", "unknown"),
+                layer.get("confidence", 0.0)])
         stack_rows = [
             ["captured_at", f"{stack['captured_at']} (age: {stack.get('captured_age') or 'unknown'})"],
             ["hostname", stack["hostname"]], ["os", stack["os"]],
-            ["cpu", stack["cpu"]], ["ram_bytes", stack["ram_bytes"]],
-            ["gpu", stack["gpu"]], ["vram_bytes", stack["vram_bytes"]],
+            ["cpu", stack["cpu"]],
+            ["ram", f"{_human_bytes(stack['ram_bytes']) or '-'}"
+                    f" ({stack['ram_bytes']})" if stack.get("ram_bytes") is not None else "-"],
+            ["gpu", stack["gpu"]],
+            ["vram", f"{_human_bytes(stack['vram_bytes']) or '-'}"
+                     f" ({stack['vram_bytes']})" if stack.get("vram_bytes") is not None else "-"],
             ["python_version", stack["python_version"]],
             ["kranial_version", stack["kranial_version"]],
             ["kranial_schema", stack["kranial_schema"]],
-            ["engine", f"{stack['engine_name']} {stack['engine_version'] or ''} (model: {stack['engine_model'] or '-'})"],
-            ["harness", f"{stack['harness_name']} {stack['harness_version'] or ''}"],
+            ["engine (legacy flat)", f"{stack['engine_name']} {stack['engine_version'] or ''}"],
+            ["harness (legacy flat)", f"{stack['harness_name']} {stack['harness_version'] or ''}"],
             ["source", stack["source"]]]
     else:
         stack_rows = []
@@ -857,12 +1197,18 @@ and claimed tickets with no checkpoint. {_esc(len(data.get('stalled', [])))} sta
 
 <h2>Agents</h2>
 <p>Profile registry joined to the active lease (holder = seat_id or display_name)
-and that ticket's latest checkpoint.</p>
-{_table(["Seat", "Display name", "Role", "Harness", "Model", "Status",
-         "Active ticket", "Lease expires", "Latest checkpoint"], agent_rows)}
+and that ticket's latest checkpoint. Stack columns show the v6 layered model
+(name with provenance in parentheses; 'unknown' when unconfirmed).</p>
+{_table(["Seat", "Display name", "Role", "Harness", "Runtime", "Endpoint",
+         "Engine", "Model", "Status",
+         "Active ticket", "Lease expires", "Latest checkpoint"], agent_rows,
+        min_width=1100)}
 
 <h2>Stack</h2>
 {"" if stack else '<p class="empty">not captured yet — run <code>python kranial.py stack capture</code>.</p>'}
+<h3>Layers (v6)</h3>
+{_table(["Layer", "Name", "Version", "Provenance", "Confidence"], stack_layer_rows) if stack else '<p class="empty">not captured yet</p>'}
+<h3>Capture details</h3>
 {_table(["Field", "Value"], stack_rows) if stack else ""}
 
 <h2>Tickets</h2>
@@ -1105,6 +1451,10 @@ def build_parser():
     a = ag_sub.add_parser("add"); a.set_defaults(fn=cmd_agent_add)
     a.add_argument("--seat-id", required=True); a.add_argument("--display-name")
     a.add_argument("--role"); a.add_argument("--harness"); a.add_argument("--model")
+    a.add_argument("--runtime"); a.add_argument("--runtime-version")
+    a.add_argument("--endpoint"); a.add_argument("--engine")
+    a.add_argument("--engine-version"); a.add_argument("--model-version")
+    a.add_argument("--layers-json")
     a.add_argument("--soul-path"); a.add_argument("--agents-path")
     a.add_argument("--status", default="ACTIVE",
                    choices=["ACTIVE", "IDLE", "PAUSED", "ARCHIVED"])
@@ -1117,6 +1467,9 @@ def build_parser():
     st_sub = st.add_subparsers(dest="stack_cmd", required=True)
     a = st_sub.add_parser("capture"); a.set_defaults(fn=cmd_stack_capture)
     a.add_argument("--json", action="store_true"); a.add_argument("--home")
+    a.add_argument("--harness"); a.add_argument("--runtime")
+    a.add_argument("--endpoint"); a.add_argument("--engine")
+    a.add_argument("--model")
     a = st_sub.add_parser("list"); a.set_defaults(fn=cmd_stack_list)
     a.add_argument("--json", action="store_true")
     a.add_argument("--limit", type=int, default=20)

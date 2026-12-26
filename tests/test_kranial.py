@@ -34,11 +34,11 @@ class KranialTests(unittest.TestCase):
                          " VALUES ('T-K1', '2026-12-26', 'Sherry')")
             conn.commit()
 
-    def test_migrate_idempotent_v5(self):
-        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5])
+    def test_migrate_idempotent_v6(self):
+        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6])
         self.assertEqual(k.migrate(self.db), [])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 5)
+            self.assertEqual(k.user_version(conn), 6)
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"lease", "checkpoint", "agent_profile", "stack_snapshot"} <= tables)
@@ -157,7 +157,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "ALBERT"))
-        self.assertEqual(self._uv(), 5)
+        self.assertEqual(self._uv(), 6)
         # Second run keeps config, no error; --force rewrites it.
         (self.home / "config.json").write_text("{}", encoding="utf-8")
         self.assertEqual(run_cli("setup", "--home", str(self.home), db=self.db).returncode, 0)
@@ -176,7 +176,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.db.parent / "backup").exists())
         res = run_cli("update", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._uv(), 5)
+        self.assertEqual(self._uv(), 6)
         backups = list((self.db.parent / "backup").iterdir())
         self.assertEqual(len(backups), 1)
         manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
@@ -199,7 +199,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         dest = next(out.iterdir())
         manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["user_version"], 5)
+        self.assertEqual(manifest["user_version"], 6)
         self.assertEqual(manifest["tables"]["ticket"], 1)
         import hashlib
         self.assertEqual(manifest["sha256"], hashlib.sha256(
@@ -256,7 +256,7 @@ class DashboardTests(unittest.TestCase):
         res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        self.assertEqual(data["user_version"], 5)
+        self.assertEqual(data["user_version"], 6)
         self.assertEqual(data["integrity"], "ok")
         self.assertEqual(data["table_counts"]["ticket"], 1)
         self.assertEqual(data["tickets"]["by_status"], [{"key": "OPEN", "count": 1}])
@@ -284,20 +284,32 @@ class DashboardV2Tests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _migrate_to_v4_only(self):
+    def _migrate_to_v5_only(self):
         with k.db_conn(self.db) as conn:
-            for v in (1, 2, 3, 4):
+            for v in (1, 2, 3, 4, 5):
                 conn.executescript((k.SQL_DIR /
                                     ("schema_v1.sql" if v == 1 else f"000{v}_"
                                      + {2: "fts5_rag", 3: "caretaker",
-                                        4: "leases_checkpoints"}[v] + ".sql")
+                                        4: "leases_checkpoints",
+                                        5: "agents_stack"}[v] + ".sql")
                                     ).read_text(encoding="utf-8"))
                 conn.commit()
-            conn.execute("PRAGMA user_version = 4")
+            conn.execute("PRAGMA user_version = 5")
 
-    def test_migration_v5_forward_only_from_v4(self):
-        self._migrate_to_v4_only()
-        self.assertEqual(k.migrate(self.db), [5])
+    def test_migration_v6_forward_only_from_v5(self):
+        self._migrate_to_v5_only()
+        self.assertEqual(k.migrate(self.db), [6])
+        with k.db_conn(self.db) as conn:
+            self.assertEqual(k.user_version(conn), 6)
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")]
+            self.assertTrue({"runtime", "endpoint_url", "engine", "layers_json"} <= set(cols))
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(stack_snapshot)")]
+            self.assertTrue({"runtime_name", "endpoint_url", "model_name", "layers_json"} <= set(cols))
+            conn.execute("INSERT INTO agent_profile (seat_id, display_name, updated_at)"
+                         " VALUES ('Legacy', 'Legacy', '2026-12-26T00:00:00+08:00')")
+            conn.commit()
+            self.assertEqual(conn.execute(
+                "SELECT layers_json FROM agent_profile WHERE seat_id='Legacy'").fetchone()[0], "{}")
         self.assertEqual(k.migrate(self.db), [])
         with k.db_conn(self.db) as conn:
             tables = {r[0] for r in conn.execute(
@@ -335,9 +347,12 @@ class DashboardV2Tests(unittest.TestCase):
         snap = json.loads(res.stdout)
         self.assertEqual(snap["id"], 1)
         self.assertTrue(snap["python_version"])
-        self.assertEqual(snap["kranial_schema"], 5)
+        self.assertEqual(snap["kranial_schema"], 6)
         self.assertEqual(snap["config_json"], "{}")
-        self.assertIn(snap["engine_name"], ("claude-code", "unknown"))
+        self.assertIn(snap["engine_name"], ("", "Basalt", "basalt"))
+        self.assertEqual(set(snap["layers"]), set(k.LAYER_NAMES))
+        if snap["layers"]["runtime"]["provenance"] == "detected":
+            self.assertNotEqual(snap["layers"]["engine"]["provenance"], "detected")
         rows = json.loads(run_cli("stack", "list", "--json", db=self.db).stdout)
         self.assertEqual(len(rows), 1)
         self.assertEqual(json.loads(run_cli("stack", "show", "--id", "1",
@@ -411,6 +426,118 @@ class DashboardV2Tests(unittest.TestCase):
         self.assertIsNotNone(data["stack_latest"]["captured_age"])
         self.assertEqual(data["stall_thresholds"],
                          {"heartbeat_minutes": 30, "age_hours": 24})
+
+
+class LayeredStackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_detect_never_infers_engine_from_runtime(self):
+        def no_probe(url):
+            return None
+        layers, probes = k._detect_layers(
+            which=lambda name: "/fake/claude" if name == "claude" else None,
+            fetcher=no_probe, env={}, basalt_config_path=Path(self.tmp.name) / "nope.json")
+        self.assertEqual(layers["runtime"]["name"], "claude-code")
+        self.assertEqual(layers["runtime"]["provenance"], "detected")
+        self.assertEqual(layers["engine"]["provenance"], "unknown")
+        self.assertEqual(layers["engine"]["name"], "")
+        self.assertEqual(layers["endpoint"]["provenance"], "unknown")
+        self.assertEqual(layers["model"]["provenance"], "unknown")
+
+    def test_probe_health_fills_endpoint_engine_model(self):
+        def fake_fetcher(url):
+            if url == "http://localhost:8080/health":
+                return {"status": 200, "body": {"status": "ok",
+                                                "service": "basalt",
+                                                "model": "muse-glimmer-1.5-30b-unbound"}}
+            return None
+        layers, probes = k._detect_layers(
+            which=lambda name: None, fetcher=fake_fetcher, env={},
+            basalt_config_path=Path(self.tmp.name) / "nope.json")
+        self.assertEqual((layers["endpoint"]["provenance"], layers["endpoint"]["name"]),
+                         ("probed", "http://localhost:8080"))
+        self.assertEqual((layers["engine"]["provenance"], layers["engine"]["name"]),
+                         ("probed", "basalt"))
+        self.assertEqual((layers["model"]["provenance"], layers["model"]["name"]),
+                         ("probed", "muse-glimmer-1.5-30b-unbound"))
+        self.assertEqual(layers["runtime"]["provenance"], "unknown")
+        self.assertEqual(layers["harness"]["provenance"], "unknown")
+
+    def test_basalt_config_fallback_and_env_names_only(self):
+        cfg = Path(self.tmp.name) / "basalt_config.json"
+        cfg.write_text(json.dumps({"server": {"port": 8080},
+                                   "models": [{"alias": "cfg-model"}]}),
+                       encoding="utf-8")
+        hints = k._read_basalt_config(cfg)
+        self.assertEqual((hints["server_port"], hints["first_model_alias"]),
+                         (8080, "cfg-model"))
+        layers, probes = k._detect_layers(
+            which=lambda name: None, fetcher=lambda url: None,
+            env={"ANTHROPIC_BASE_URL": "http://localhost:8080",
+                 "ANTHROPIC_API_KEY": "SECRET-SHOULD-NOT-APPEAR"},
+            basalt_config_path=cfg)
+        self.assertEqual((layers["endpoint"]["provenance"], layers["engine"]["name"]),
+                         ("config", "Basalt"))
+        self.assertEqual((layers["model"]["provenance"], layers["model"]["name"]),
+                         ("config", "cfg-model"))
+        self.assertNotIn("SECRET-SHOULD-NOT-APPEAR", json.dumps(layers + probes)
+                         if isinstance(layers, str) else json.dumps({"l": layers, "p": probes}))
+
+    def test_agent_add_layered_and_partial_preserve(self):
+        k.migrate(self.db)
+        res = run_cli("agent", "add", "--seat-id", "Albert",
+                      "--harness", "MausBot", "--runtime", "claude-code",
+                      "--endpoint", "http://localhost:8080", "--engine", "Basalt",
+                      "--model", "muse-glimmer-1.5-30b-unbound", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        show = json.loads(run_cli("agent", "show", "--seat-id", "Albert",
+                                  db=self.db).stdout)
+        self.assertEqual(show["endpoint_url"], "http://localhost:8080")
+        self.assertEqual(show["endpoint_protocol"], "http")
+        layers = json.loads(show["layers_json"])
+        self.assertEqual(layers["harness"]["provenance"], "user-confirmed")
+        self.assertEqual(layers["endpoint"]["protocol"], "http")
+        self.assertEqual(layers["engine"]["confidence"], 1.0)
+        # Partial re-add keeps harness/engine/model.
+        run_cli("agent", "add", "--seat-id", "Albert", "--runtime-version",
+                "2.1.358", db=self.db)
+        show = json.loads(run_cli("agent", "show", "--seat-id", "Albert",
+                                  db=self.db).stdout)
+        self.assertEqual(show["harness"], "MausBot")
+        self.assertEqual(show["runtime_version"], "2.1.358")
+
+    def test_capture_overrides_become_user_confirmed(self):
+        k.migrate(self.db)
+        snap = k.capture_stack(db=self.db, fetcher=lambda url: None, env={},
+                               basalt_config_path=Path(self.tmp.name) / "nope.json",
+                               overrides={"harness": "MausBot",
+                                          "model": "muse-glimmer-1.5-30b-unbound"})
+        self.assertEqual(snap["layers"]["harness"]["provenance"], "user-confirmed")
+        self.assertEqual(snap["layers"]["harness"]["confidence"], 1.0)
+        self.assertEqual(snap["model_name"], "muse-glimmer-1.5-30b-unbound")
+        self.assertEqual(snap["harness_name"], "MausBot")
+
+    def test_dashboard_layers_and_human_memory(self):
+        k.migrate(self.db)
+        run_cli("agent", "add", "--seat-id", "Sherry", "--harness", "MausBot",
+                "--runtime", "claude-code", "--endpoint", "http://localhost:8080",
+                "--engine", "Basalt", "--model", "muse-glimmer-1.5-30b-unbound",
+                db=self.db)
+        run_cli("stack", "capture", "--json", db=self.db)
+        out = Path(self.tmp.name) / "dash.html"
+        res = run_cli("dashboard", "--out", str(out), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        page = out.read_text(encoding="utf-8")
+        self.assertIn("Layers (v6)", page)
+        self.assertIn("user-confirmed", page)
+        self.assertIn("muse-glimmer-1.5-30b-unbound", page)
+        self.assertRegex(page, r"\d+\.\d+ (GiB|MiB|TiB)")
+        self.assertIn("min-width:1100px", page)
 
 
 if __name__ == "__main__":
