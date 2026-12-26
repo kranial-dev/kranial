@@ -1,283 +1,265 @@
-# kranial (alpha)
+# Kranial (alpha)
 
-Lease + checkpoint resume layer over the SQLite production ledger.
-Stdlib-only Python CLI; migrations v1–v6 in `migrations/` (v5 adds
-`agent_profile` + `stack_snapshot`; v6 adds the layered stack model — see
-"Agents & stack (v6)" below).
+> **Status: alpha. Community-supported. No support commitment and no SLA.**
+> Expect rough edges, breaking changes between alpha releases, and
+> features that are planned but not yet shipped. Issues and pull requests
+> are welcome; response times are best-effort.
 
-## Prerequisites
+Kranial is a **harness-agnostic layer** that any agent harness can plug
+into. It is not a harness, and it does not compete with harnesses — it
+sits underneath them and gives them shared, durable memory for work
+in progress:
 
-- **Python 3.10+** (tested on 3.15.2). No third-party dependencies and no
-  install step — the CLI uses only the Python standard library.
-- Run every command **from the repo root** (the folder containing
-  `kranial.py` and `migrations/`); the paths are relative.
-- `python` is the interpreter name used below (on some systems `python3`).
+- **Ledger / state** — a single SQLite database recording tickets,
+  leases, checkpoints, evidence, gates, and precedent decisions.
+- **Precedents** — full-text search (FTS5) over recorded episodes and
+  decisions, so past rulings can be found instead of re-argued.
+- **Gates** — named approval points recorded with inspector and
+  outcome, so "who approved this, and on what evidence?" is answerable
+  from the database, not from chat history.
+- **Deterministic pipelines** — leases with TTL/heartbeat, hash-verified
+  checkpoints, and resume from the last verified checkpoint in a new
+  process, with no paid services or embeddings required.
 
-## Fresh install
+Adoption is **additive**: enter anywhere on an existing stack. Keep your
+harness, runtime, endpoint, engine, and model; Kranial records them as
+separate layers (see "Agents & stack") and adds the ledger beside them.
+No existing tool needs to be replaced for Kranial to be useful.
 
-`setup` scaffolds the layout, fills unset defaults into
-`config.json`, and migrates. It is idempotent: a re-run preserves every
-set value and fills only keys that are missing (`--force` rewrites the
-whole config). `--dry-run` prints every directory, the config write and
-the migrate step before touching disk. `--no-migrate` scaffolds and
-writes config without touching an existing DB.
+## Quickstart
 
-```sh
-python kranial.py setup --dry-run          # plan only, touches nothing
-python kranial.py setup                    # scaffold + defaults + migrate
-python kranial.py setup --home D:\kranial-home --db D:\kranial\dev.sqlite
-python kranial.py setup --db D:\Kranial\data\transcendence.sqlite --no-migrate
-```
-
-Layout (home = `--home`, else `$KRANIAL_HOME`, else `~/.kranial` —
-Windows: `%USERPROFILE%\.kranial`):
-
-| Path | Purpose |
-| --- | --- |
-| `<home>/config.json` | Pointer + defaults (see below) |
-| `<home>/data/kranial.sqlite` | Fresh generic DB. Per-project DBs live as `<home>/data/<project>.sqlite` |
-| `<home>/shared/jobs/YYYY-MM-DD/<ticket>/` | Job folders (today's date dir is scaffolded) |
-| `<home>/backups/` | `update` backups |
-| `<home>/archives/` | `archive` exports |
-
-Fresh defaults are generic — no project names baked in. `config.json`
-is filled when unset: `db` (fresh `data/kranial.sqlite`, or the
-`--db`/env value), `data_dir`, `shared_dir`, `jobs_dir`, `backup_dir`,
-`archive_dir`, `default_holder` (the OS user), `lease_ttl_seconds`
-900, `heartbeat_threshold_minutes` 30, `age_threshold_hours` 24,
-`dashboard_out` (`<home>/dashboard.html`), `gate` ALBERT,
-`python_min` 3.10.
-
-**Adopting an existing DB:** point config at it instead of moving it —
-`--db D:\Kranial\data\transcendence.sqlite` (or `$TRANSCENDENCE_DB`).
-Setup never moves/renames the file; with `--no-migrate` it leaves the
-schema alone, otherwise only pending migrations are applied
-(forward-only, idempotent).
-
-## Guided setup recipes
-
-`setup --plan` (or `--dry-run`, which prints the scaffold plan first) detects
-hardware/OS, picks an engine from a decision table, and prints a gated install
-plan — prerequisite checks, per-step size/source/hash-or-digest pin/rollback,
-a VRAM-sized default model, harness/runtime wiring, seed profiles and a smoke
-ticket. **Plan mode touches nothing:** no directories, no downloads, no
-installs. Each step is gated until the previous one is confirmed; nothing runs
-on the user's machine without a gate. `--hardware-json FILE` overrides probing
-(`{"platform": ..., "gpus": [{"name": ..., "vram_bytes": ..., "driver": ...}]}`),
-`--json` prints machine-readable output, `--out FILE` writes the plan JSON to
-that one file (scratch only).
-
-| Hardware | Engine | Route |
-|---|---|---|
-| Windows/Linux NVIDIA Blackwell (RTX 50-series) | **Basalt** | Prebuilt release archive v0.11.0 (hash-pinned), driver R580+, CUDA 13 + cuBLAS, `uv` venv, `basalt doctor` |
-| Linux AMD RDNA3/4 (incl. Strix) | **Radiance** | Codeberg StillDeadcode/radiance 2.13.0, Docker `stilldeadcode/radiance` (digest-pinned), amdgpu + ROCm 10.1 check, compose `tp1`; source-build fallback (CMake/Ninja/ROCm) |
-| Windows AMD RDNA4 | **Brilliance** | adamczhang/Brilliance 2026.12.25 win64 zip (SHA256-pinned), Windows 11 + Adrenalin 26.11.2; R9700 supported, 9070/9060 XT **preview** (labelled, never the default); smoke profile MiniCPM5-2B (3.04 GiB) |
-
-Default model is sized to VRAM (≥20 GiB → Qwen3-32B Q4_K_M, ≥12 GiB →
-Qwen3-14B, ≥6 GiB → Qwen3-8B, else MiniCPM5-2B); Brilliance defaults to the
-pinned MiniCPM5-2B smoke profile until a larger model is proven.
-
-**Validation provenance is stated honestly:** this machine has no AMD GPU, so
-the Radiance and Brilliance recipes are marked
-*untested-on-AMD here — community evidence needed* in every plan and seed
-profile. Preview GPUs are labelled `preview` in the GPU-support check and
-never promoted to default.
+Prerequisites: **Python 3.10+** (tested on 3.15.x). No third-party
+dependencies and no install step — the CLI uses only the Python standard
+library. Run every command from the folder containing `kranial.py` and
+`migrations/`, because paths are relative. On some systems the
+interpreter is `python3` instead of `python`.
 
 ```sh
-python kranial.py setup --plan                 # detect + print plan, touches nothing
-python kranial.py setup --plan --json --out scratch/plan.json
-python kranial.py setup --dry-run              # scaffold plan + recipe plan
-python kranial.py setup                        # only this writes config + migrates
-```
+# 1. Plan first — hardware/stack detection, engine recommendation, and a
+#    gated install plan. Touches nothing: no directories, downloads, or installs.
+python kranial.py setup --plan
 
-## Database path
+# 2. Scaffold the home directory, write config defaults, and migrate.
+#    Idempotent; --dry-run prints the plan without writing anything.
+python kranial.py setup --dry-run
+python kranial.py setup
 
-`migrate` creates the DB if needed. Path resolution, first match wins:
+# 3. Inspect the resolved database
+python kranial.py status
 
-1. `--db <path>` on any command (global, before the subcommand).
-2. `$KRANIAL_DB`
-3. `$TRANSCENDENCE_DB` (adopt-existing override)
-4. `config.json` `"db"` (written by `setup`)
-5. `~/.kranial/data/kranial.sqlite` — on Windows this resolves to
-   `C:\Users\Admin\.kranial\data\kranial.sqlite` (user = current account).
+# 4. Create a ticket before claiming, checkpointing, gating, or adding evidence
+python kranial.py add-ticket --ticket T-EXAMPLE-1 --assignee alice
 
-Every setting resolves the same way — explicit CLI flag, then env var,
-then `config.json`, then the built-in default:
+# 5. Claim a lease (default TTL 900 s; override with --ttl-seconds)
+python kranial.py claim --ticket T-EXAMPLE-1 --holder alice
+python kranial.py heartbeat --ticket T-EXAMPLE-1 --holder alice
 
-| Setting | Env var | Config key | Default |
-| --- | --- | --- | --- |
-| Home | `KRANIAL_HOME` | — | `~/.kranial` |
-| DB | `KRANIAL_DB`, `TRANSCENDENCE_DB` | `db` | `<home>/data/kranial.sqlite` |
-| Default holder | `KRANIAL_DEFAULT_HOLDER` | `default_holder` | OS user |
-| Lease TTL (s) | `KRANIAL_LEASE_TTL_SECONDS` | `lease_ttl_seconds` | 900 |
-| Heartbeat stall (min) | `KRANIAL_HEARTBEAT_THRESHOLD_MINUTES` | `heartbeat_threshold_minutes` | 30 |
-| Age stall (h) | `KRANIAL_AGE_THRESHOLD_HOURS` | `age_threshold_hours` | 24 |
-| Dashboard out | `KRANIAL_DASHBOARD_OUT` | `dashboard_out` | `dashboard.html` (cwd) |
-| Backups | `KRANIAL_BACKUPS_DIR` | `backup_dir` | `<db-parent>/backup` |
-| Archives | `KRANIAL_ARCHIVES_DIR` | `archive_dir` | `<db-parent>/archives` |
-
-Example: `python kranial.py --db D:\kranial\dev.sqlite migrate`
-
-`python kranial.py status` prints the resolved path, `user_version`, and row
-counts. Always run `migrate` first; other commands fail with
-`error: table … missing — run migrate first` on a fresh DB.
-
-## Example flow
-
-```sh
-# 1. Create/upgrade the DB (idempotent; prints applied versions, e.g. [1, 2, 3, 4, 5, 6])
-python kranial.py migrate
-
-# 2. Create the ticket first — claim/checkpoint/resume/gate/evidence all
-#    fail with "error: unknown ticket … (add-ticket first)" until it exists.
-python kranial.py add-ticket --ticket T-KRANIAL-FIX1 --assignee Sherry
-# Optional: --created-date YYYY-MM-DD (default: today, SGT),
-#           --attempt v1|v2|v3|v4 (default v1), --status OPEN|PASS|FAIL|BLOCKED|HOLD
-
-# 3. Claim a lease (default TTL 900s; override with --ttl-seconds)
-python kranial.py claim --ticket T-KRANIAL-FIX1 --holder Sherry [--ttl-seconds 900]
-python kranial.py heartbeat --ticket T-KRANIAL-FIX1 --holder Sherry
-
-# 4. Checkpoint state — prints seq and the FULL 64-char sha256 of the
-#    canonical (sorted-key, compact) state JSON
-python kranial.py checkpoint --ticket T-KRANIAL-FIX1 --holder Sherry \
+# 6. Checkpoint state — prints the sequence number and the full 64-char
+#    SHA-256 of the canonical (sorted-key, compact) state JSON
+python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
   --state-json '{"step":"claimed","status":"in-progress"}'
 
-# 5. Resume in a new process: active lease + latest checkpoint, hash-verified
-python kranial.py resume --ticket T-KRANIAL-FIX1
+# 7. Resume in a new process: active lease + latest checkpoint, hash-verified
+python kranial.py resume --ticket T-EXAMPLE-1
 
-# 6. Record evidence and a gate decision
-python kranial.py evidence add --ticket T-KRANIAL-FIX1 --path report.md --kind report
-python kranial.py gate --ticket T-KRANIAL-FIX1 --gate ALBERT --inspector Albert --outcome APPROVED
+# 8. Record evidence and a gate decision (gate and inspector names are yours)
+python kranial.py evidence add --ticket T-EXAMPLE-1 --path report.md --kind report
+python kranial.py gate --ticket T-EXAMPLE-1 --gate REVIEW --inspector alice --outcome APPROVED
 
-# 7. Search seeded episodes/decisions (FTS5)
+# 9. Search recorded precedents
 python kranial.py precedents "lease"
 ```
 
 All subcommands: `python kranial.py --help` (and `--help` after any
-subcommand, e.g. `python kranial.py claim --help`) for extra flags
-(`--at`, `--state-file`, `--seq`, `--verbatim`, `--decision-md-anchor`, …).
+subcommand, e.g. `python kranial.py claim --help`).
 
-## Lifecycle
+> **No binary or registry package exists yet.** Kranial ships today as a
+> single-file Python CLI (`kranial.py`) plus SQL migrations. Clone the
+> repository and run it with Python. A packaged/registry release is
+> planned, not available.
+
+## What works in this alpha
+
+Verified against the current `main` branch (see "Evidence levels" below):
+
+- **SQLite ledger** — schema migrations v1–v6, applied forward-only and
+  idempotently by `migrate`. `status` reports the resolved DB path,
+  `user_version`, and row counts.
+- **Leases, checkpoints, resume** — `claim` / `heartbeat` / `checkpoint`
+  / `resume`, with lease TTL, stall thresholds, and full-hash checkpoint
+  verification. Resume reconstructs state from the DB file alone in a
+  new process.
+- **Detect / setup / update / archive lifecycle** — `detect` is a
+  read-only hardware/stack report; `setup` scaffolds the layout and
+  fills unset config defaults; `update` is gated and reversible
+  (backup with SHA-256 manifest before migrating, restore on failure,
+  `--rollback` to the latest backup); `archive` exports a verified
+  snapshot (manifest, byte copy of the DB, full schema dump, summary).
+- **Dashboard** — `dashboard` renders a self-contained static HTML page
+  (no external assets, no JS data fetches) with health, stalled work,
+  agents, stack, tickets, leases, and gates. Read-only: the DB is opened
+  `mode=ro` and never created or modified.
+- **Stack detection** — `detect` and `stack capture` probe the local
+  environment (endpoints, PATH binaries, config files) and record
+  harness / runtime / endpoint / engine / model as separate layers,
+  each with provenance (`detected`, `probed`, `config`,
+  `user-confirmed`, `unknown`) and a confidence score. Unprobed layers
+  stay `unknown` rather than guessed.
+- **Guided setup recipes** — `setup --plan` detects hardware, picks an
+  engine from a decision table (see below), and prints a gated,
+  step-by-step install plan with prerequisite checks, source and
+  hash/digest pins, rollback actions, a VRAM-sized default model, and a
+  smoke ticket. Plan mode writes nothing.
+
+### Planned, not yet available
+
+- Packaged binary / registry release.
+- A hosted or multi-user service of any kind.
+- ROCm / integrated-GPU acceleration for the AMD Linux engine
+  (see engine table — untested).
+- Larger-model proven profiles for the Windows AMD engine beyond the
+  pinned smoke model.
+
+If a feature is not listed under "What works", treat it as planned
+unless a dated note says otherwise.
+
+## Guided setup
 
 ```sh
-# Detect hardware/stack (read-only): Python, platform/arch, CPU count,
-# sqlite3 version, git path, resolved DB path + free disk. --json for machines.
-python kranial.py detect [--json] [--home DIR]
-
-# First run: scaffold ~/.kranial (data/, shared/jobs/<today>/, backups/,
-# archives/), write config.json defaults (generic data/kranial.sqlite,
-# holder = OS user, lease TTL 900s, stall thresholds 30m/24h, dashboard
-# out) and migrate. Idempotent — fills only unset defaults, --force
-# rewrites config, --dry-run prints the plan without writing anything,
-# --no-migrate adopts an existing DB without touching its schema.
-# With --db, that path wins (adopt e.g. D:\Kranial\data\transcendence.sqlite).
-python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run] [--no-migrate]
-
-# Update = migrate, gated and reversible: without --confirm it prints the
-# pending versions and exits 2, changing nothing. With --confirm it first
-# copies the DB to <db-parent>/backup/<timestamp>/ (with manifest.json:
-# sha256, bytes, user_version_before), applies migrations, then verifies
-# PRAGMA integrity_check. On any failure the pre-update file is restored.
-# --dry-run shows the plan; --rollback restores the latest backup.
-python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
-
-# Export a verified snapshot to <out>/kranial-archive-<timestamp>/:
-# manifest.json (sha256/bytes/user_version/row counts), a byte copy of the
-# DB, schema.sql (full dump), summary.json, README.txt restore notes, and
-# ticket.json when --ticket is given. --dry-run prints the plan only.
-python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
+python kranial.py setup --plan                 # detect + print plan, touches nothing
+python kranial.py setup --plan --json          # machine-readable plan
+python kranial.py setup --dry-run              # scaffold plan + recipe plan
+python kranial.py setup                        # only this writes config + migrates
 ```
 
-## Agents & stack (v6)
+`setup --plan` (and `--dry-run`, which prints the scaffold plan first):
+
+1. **Detects** hardware and OS — GPU vendor/model, VRAM, driver, and
+   relevant runtimes — or accepts an override with
+   `--hardware-json FILE` for reproducible plans.
+2. **Recommends an engine** from the decision table below, based on
+   vendor, GPU series, and OS.
+3. **Prints a gated install/update plan** first: prerequisite checks
+   with minimum versions, then per-step size, source, hash-or-digest
+   pin, and rollback. Steps are gated — each waits for confirmation of
+   the previous one, and nothing runs on the user's machine without a
+   gate. Install or update starts only after the plan is approved.
+4. **Sizes the default model to VRAM** (larger tiers use larger models;
+   unknown VRAM falls back to the smallest safe default), wires the
+   chosen harness/runtime/endpoint/engine/model, seeds profiles, and
+   ends with a smoke ticket to verify the install end to end.
+
+`update` follows the same discipline: without `--confirm` it prints
+pending migrations and exits without changing anything; with
+`--confirm` it backs up first, migrates, verifies with
+`PRAGMA integrity_check`, and restores the pre-update file on failure.
+
+## Inference engines
+
+Kranial does not bundle an inference engine. `setup --plan` recommends
+one of three local engines based on detected hardware. Evidence levels
+are stated per row and per path — an untested path is labelled
+untested, never presented as supported.
+
+| Engine | Best for | Platform / GPU fit | Evidence level | Provenance / source |
+| --- | --- | --- | --- | --- |
+| **Basalt** | NVIDIA GPUs, including Blackwell (RTX 50-series) | Windows / Linux, NVIDIA; CUDA 13 + cuBLAS, driver R580+; prebuilt release archive v0.11.0, hash-pinned | **Probed on NVIDIA hardware** (driver check via `nvidia-smi`); install steps gated, not auto-run | Kranial recipe `_recipe_basalt` in `kranial.py`; upstream release `basalt/basalt` v0.11.0 |
+| **Radiance** | AMD GPUs on Linux (RDNA3/4, incl. Strix) | Linux, AMD RDNA3/4; ROCm 10.1, Docker (`stilldeadcode/radiance:2.13.0`, digest-pinned) or source build | **CPU/host-backend smoke verified 2026-12-26** — tiny model (SmolLM2-135M-Instruct) served and generated in a container with no GPU visible (host backend, 126.7 tok/s decode). **ROCm / iGPU path untested** — no `/dev/kfd`, no ROCm/hip installed in the test environment | Kranial recipe `_recipe_radiance` in `kranial.py`; upstream `StillDeadcode/radiance` 2.13.0 (Codeberg); smoke run recorded 2026-12-26 |
+| **Brilliance** | AMD GPUs on Windows (RDNA4) | Windows 11, AMD RDNA4; Adrenalin 26.11.2; win64 zip 2026.12.25, SHA256-pinned; R9700 supported, 9070 / 9060 XT preview (labelled, never the default) | **Untested on AMD hardware** — recipe only; community evidence needed. Pinned smoke profile: MiniCPM5-2B (3.04 GiB) | Kranial recipe `_recipe_brilliance` in `kranial.py`; upstream `adamczhang/Brilliance` release 2026.12.25 |
+
+Notes:
+
+- Basalt also serves non-Blackwell NVIDIA cards; Blackwell-only kernels
+  fall back where needed.
+- Radiance's GPU (ROCm) route and any integrated-GPU route are
+  **untested** as of this draft. Do not assume acceleration until a
+  GPU-visible run is recorded.
+- Brilliance defaults to the pinned MiniCPM5-2B smoke profile until a
+  larger model is proven on that engine; VRAM tiers do not promote it.
+- Engine versions, pins, and sources are recorded in the plan Kranial
+  prints for your machine — re-run `setup --plan` rather than trusting
+  this table for exact pin values.
+
+## Database layout
+
+Path resolution, first match wins:
+
+1. `--db <path>` on any command (global, before the subcommand).
+2. `$KRANIAL_DB`
+3. `config.json` `"db"` (written by `setup`)
+4. `<home>/data/kranial.sqlite` — home is `--home`, else `$KRANIAL_HOME`,
+   else `~/.kranial`.
+
+Every other setting resolves the same way — explicit CLI flag, then
+environment variable, then `config.json`, then the built-in default.
+Fresh defaults are generic: no project or personal names are baked in.
+Setup writes `config.json` with defaults such as lease TTL 900 s,
+heartbeat/age stall thresholds (30 min / 24 h), and backup/archive
+directories under the DB parent.
+
+Adopting an existing database: point `--db` (or `$KRANIAL_DB`) at it.
+Setup never moves or renames the file; with `--no-migrate` it leaves
+the schema alone, otherwise only pending migrations are applied.
+
+## Agents & stack (schema v6)
 
 The stack is modelled as five **separate layers** — harness, runtime,
 endpoint, engine, model — each recorded with a name, optional version,
-provenance (`detected` | `probed` | `config` | `user-confirmed` |
-`unknown`) and confidence 0.0–1.0. Layers are never conflated: a runtime
-binary (e.g. the `claude` CLI found on PATH) is evidence for the runtime
-layer only and never implies an engine; unprobed layers stay `unknown`
-(0.0) rather than guessed. The authoritative record is `layers_json`
-(JSON keyed by layer) on `agent_profile` and `stack_snapshot`; flattened
-columns mirror it for SQL/dashboard use, and the legacy v5 fields
-(`harness`, `model`, `engine_name`, …) are kept.
+provenance, and confidence 0.0–1.0. Layers are never conflated: a
+runtime binary found on `PATH` is evidence for the runtime layer only
+and never implies an engine.
 
 ```sh
-# Seat registry: add upserts by --seat-id (display_name/role/harness/model/
-# soul_path/agents_path default to '', status defaults to ACTIVE, updated_at
-# stamped on every write). Layered fields: --runtime, --runtime-version,
-# --endpoint, --engine, --engine-version, --model-version, or replace the
-# whole record with --layers-json '{"harness": {"name": "MausBot", ...}}'.
-# Omitted layers are recorded as unknown; explicit --harness/--runtime/…
-# overrides become user-confirmed (confidence 1.0) while leaving other
-# layers untouched. list prints one line per seat (--json for rows, incl.
-# layers); show prints one profile as JSON.
-python kranial.py agent add --seat-id Sherry --display-name Sherry \
-  --role "Lead Systems & Engine Coder" --harness MausBot \
-  --runtime claude-code --endpoint http://localhost:8080 \
-  --engine Basalt --model muse-glimmer-1.5-30b-unbound
+python kranial.py agent add --seat-id alice --display-name "Alice Example" \
+  --role "Example role" --harness example-harness \
+  --runtime example-runtime --endpoint http://localhost:8080 \
+  --engine Basalt --model example-model
 python kranial.py agent list [--json]
-python kranial.py agent show --seat-id Sherry
+python kranial.py agent show --seat-id alice
 
-# detect: read-only layer detection. Probes localhost:8080 (and 127.0.0.1)
-# /health, /models, /v1/models (a healthy /health yields endpoint, engine
-# and model as probed; a non-JSON or auth-gated /models is reported in
-# probes only). Fallbacks read C:\basalt\basalt_config.json (override with
-# $KRANIAL_BASALT_CONFIG; key names only, never values/secrets) for engine
-# and first-model hints, and PATH binaries for runtime. Env names honoured:
-# $KRANIAL_BASALT_CONFIG, $KRANIAL_ENDPOINT (comma-separated candidates),
-# $KRANIAL_DB, $TRANSCENDENCE_DB. --json prints layers + probes.
-python kranial.py detect [--json] [--home DIR]
-
-# Stack capture: read-only probes only, reusing `detect` (plus human
-# RAM/VRAM, an optional nvidia-smi GPU probe, and a `claude --version`
-# probe — nothing is installed). --harness/--runtime/--endpoint/--engine/
-# --model overrides become user-confirmed layers. config_json is the
-# ~/.kranial/config.json text ('{}' when no config exists). Snapshots are
-# append-only; list is newest first, show takes --id.
-python kranial.py stack capture [--json] [--home DIR]
+python kranial.py detect [--json]
+python kranial.py stack capture [--json]
 python kranial.py stack list [--json] [--limit N]
 python kranial.py stack show --id 1
 ```
 
-Migration v6 is forward-only from v5: `migrate` applies `0006` only when
-`user_version < 6` (re-running applies nothing), adding the layer columns
-to `agent_profile` and `stack_snapshot`.
+Migration v6 is forward-only from v5: `migrate` applies it only when
+`user_version < 6`; re-running applies nothing.
 
-## Dashboard
+## Lifecycle commands
 
 ```sh
-# Render a self-contained static HTML page (no external assets, no JS data
-# fetches) with Health (integrity, user_version, pending migrations, table
-# counts), Stalled (expired lease, heartbeat age > threshold, OPEN/BLOCKED
-# age > threshold, claimed ticket with no checkpoint — each with reason +
-# age), Agents (profile registry joined to active lease + latest checkpoint),
-# Stack (latest snapshot + captured age, or an explicit "not captured yet"
-# state), Tickets (by status/assignee, recent), Leases (active/expired,
-# recent, latest checkpoint per ticket) and Gates (by gate/outcome, recent
-# decisions). Wide tables scroll inside their own container on narrow
-# viewports instead of squeezing columns. Read-only: the DB is opened
-# mode=ro and never created or modified. --out resolves --out >
-# $KRANIAL_DASHBOARD_OUT > config dashboard_out (setup writes
-# <home>/dashboard.html) > dashboard.html in the current directory;
-# --json also prints the same data as JSON;
-# --limit caps recent rows (20). Stall thresholds are configurable:
-# --heartbeat-threshold-minutes (default 30), --age-threshold-hours
-# (default 24; created_date is date-only, taken as 00:00 SGT), and --now
-# pins 'now' for reproducible renders.
-python kranial.py --db D:\Kranial\data\transcendence.sqlite dashboard \
-  --out D:\Agents\Shared\jobs\2026-12-26\T-KRANIAL-DASHBOARD-V2\dashboard.html
-python kranial.py dashboard --json --limit 10
+python kranial.py detect [--json] [--home DIR]          # read-only hardware/stack report
+python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run] [--no-migrate]
+python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
+python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
+python kranial.py dashboard [--out FILE] [--json] [--limit N]
 ```
 
-Note: as of T-KRANIAL-STACK-V2 the live DB `D:\Kranial\data\transcendence.sqlite`
-is still at schema v4 — the v5 and v6 migrations are forward-only and have
-not been applied to it yet; the dashboard renders against it read-only
-(Agents/Stack sections show empty / "not captured yet", pending migrations
-lists 5 and 6). The dashboard also shows a Layers (v6) table with
-provenance/confidence and human-readable RAM/VRAM; the Agents table scrolls
-inside its own container at min-width 1100px so layered rows don't wrap.
+## Development
 
-Tests: `python -m unittest discover -s tests` (from repo root).
+```sh
+python -m unittest discover -s tests   # from the repo root
+```
 
-**Alpha status:** skeleton only — Albert merge/publish gate pending. No registry publish.
+## License
+
+Kranial is licensed under the [Apache License, Version 2.0](LICENSE).
+See the `LICENSE` file for the full text, and `NOTICE` for attribution information. Copyright 2026 Reworked Pte Ltd.
+
+## Evidence levels
+
+How the claims in this draft are backed:
+
+- **Verified by test** — covered by the automated test suite
+  (`python -m unittest discover -s tests`, 36 tests passing at time of
+  writing).
+- **Verified by run** — exercised end to end on a scratch database or
+  in a container, with output recorded (e.g. the Radiance host-backend
+  smoke, 2026-12-26; lifecycle detect/setup/update/archive smoke).
+- **Recipe only** — the plan is implemented and printed by
+  `setup --plan`, but no install has been run on that hardware yet
+  (Brilliance; Radiance ROCm/iGPU path).
+- **Planned** — intended, not implemented. Labelled as such above.
+
+*Describes the current alpha on the `main` branch; behaviour may change before a tagged release.*
