@@ -327,10 +327,26 @@ shape, never scope, method, or acceptance.
 ```sh
 python kranial.py detect [--json] [--home DIR]          # read-only hardware/stack report
 python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run] [--no-migrate]
+                        [--gatekeeper NAME]   # asks on a tty; default HUMAN
 python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
 python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
 python kranial.py dashboard [--out FILE] [--json] [--limit N]
+python kranial.py gatekeeper show
+python kranial.py gatekeeper rename --name NAME        # on the fly, history unchanged
+python kranial.py gate --ticket T-XXX --gate HUMAN --outcome APPROVED
+                        # --inspector omitted: uses the configured gatekeeper name
 ```
+
+**Gatekeeper name (schema v7):** the final-gate person name is stored in
+the DB (`gatekeeper_profile`, singleton, default `HUMAN`) and mirrored in
+`config.json` as `gatekeeper_name`. `setup` asks for it on a tty
+(`--gatekeeper NAME` / non-interactive default `HUMAN`). `gatekeeper
+rename` updates the profile on the fly — existing `ticket_gate` history
+and in-flight ticket rows are never rewritten. `gate --gate HUMAN`
+without `--inspector` stores the configured name (DB profile >
+`$KRANIAL_GATEKEEPER` > config > `HUMAN`); an explicit `--inspector`
+always wins. Migration v7 also admits `REJECTED`/`BLOCKED` gate outcomes
+and free-form inspector names, copying history verbatim.
 
 ## Development
 
@@ -338,7 +354,7 @@ python kranial.py dashboard [--out FILE] [--json] [--limit N]
 python -m unittest discover -s tests   # from the repo root
 ```
 
-## Dogfood lifecycle (Phase 0, T-KRANIAL-DOGFOOD-PHASE0)
+## Production lifecycle (Phase 0, T-KRANIAL-DOGFOOD-PHASE0)
 
 - **Pinned invocation:** `python <kranial.py> --db <home>/data/kranial.sqlite <command> …`
   where `<kranial.py>` is this repo's root `kranial.py` on `main`
@@ -352,7 +368,7 @@ python -m unittest discover -s tests   # from the repo root
 - **`checkpoint --require-lease`** rejects a checkpoint from a non-holder or
   an expired lease (without the flag, holder discipline is by convention).
 - **`release --ticket --holder`** frees the lease for re-claim; **`close`**
-  is the atomic end of the dogfood design §2.6 (final checkpoint +
+  is the atomic end of the production design §2.6 (final checkpoint +
   status/gate/closed_date + lease release).
 - **Path proposal (for human/lead, not yet applied):** promote to
   `tools/script/kranial.py` + `tools/script/migrations/` in

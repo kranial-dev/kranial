@@ -19,7 +19,12 @@ else $KRANIAL_PROJECT_DB (adopt an existing DB, e.g.
     python kranial.py checkpoint --ticket T-XXX --holder alice --state-json '{...}' [--require-lease]
     python kranial.py resume --ticket T-XXX
     python kranial.py evidence add --ticket T-XXX --path <p> --kind report
-    python kranial.py gate --ticket T-XXX --gate HUMAN --inspector human --outcome APPROVED
+    python kranial.py gate --ticket T-XXX --gate HUMAN --outcome APPROVED
+        # --inspector omitted on HUMAN gates: uses the configured gatekeeper
+        # name (gatekeeper_profile > $KRANIAL_GATEKEEPER > config
+        # gatekeeper_name > HUMAN); explicit --inspector always wins.
+    python kranial.py gatekeeper show
+    python kranial.py gatekeeper rename --name <name>  # on the fly, history unchanged
     python kranial.py precedents "<fts5 query>"
     python kranial.py detect [--json]
     python kranial.py setup [--home DIR] [--force] [--dry-run]
@@ -47,8 +52,12 @@ v6 adds the layered stack model (harness, runtime, endpoint, engine, model;
 each name/version + provenance + confidence) to agent_profile and
 stack_snapshot. Detection never infers an engine from a runtime binary:
 unprobed layers stay 'unknown'.
+v7 adds gatekeeper_profile (singleton: the configured final-gate person
+name, default 'HUMAN') and relaxes ticket_gate: outcome gains REJECTED /
+BLOCKED, inspector is free-form so `gate` can store the configured name.
+History rows are copied verbatim; ticket rows are untouched.
 
-Migrations live in migrations/ (v1..v6), applied forward-only and
+Migrations live in migrations/ (v1..v7), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 
@@ -77,7 +86,8 @@ MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
               (3, SQL_DIR / "0003_caretaker.sql"),
               (4, SQL_DIR / "0004_leases_checkpoints.sql"),
               (5, SQL_DIR / "0005_agents_stack.sql"),
-              (6, SQL_DIR / "0006_layered_stack.sql")]
+              (6, SQL_DIR / "0006_layered_stack.sql"),
+              (7, SQL_DIR / "0007_gatekeeper_profile.sql")]
 SGT = timezone(timedelta(hours=8))
 
 LAYER_NAMES = ("harness", "runtime", "endpoint", "engine", "model")
@@ -231,6 +241,7 @@ def default_config(home: Path, db: Path) -> dict:
         "age_threshold_hours": 24,
         "dashboard_out": str(home / "dashboard.html"),
         "gate": "HUMAN",
+        "gatekeeper_name": "HUMAN",
         "python_min": "3.10",
     }
 
@@ -873,6 +884,101 @@ def _load_hardware_json(path):
     return data
 
 
+# ---------------------------------------------------------------- gatekeeper
+# The final-gate person name lives in DB (gatekeeper_profile, v7) and is
+# mirrored in config.json as "gatekeeper_name". Renaming is on the fly:
+# one profile row + optional config mirror — ticket_gate history and
+# in-flight ticket rows are never rewritten by a rename.
+
+DEFAULT_GATEKEEPER = "HUMAN"
+
+
+def _gatekeeper_from_db(conn):
+    """Stored gatekeeper name from gatekeeper_profile, or None (pre-v7 /
+    unmigrated DB / empty table)."""
+    if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='gatekeeper_profile'").fetchone():
+        return None
+    row = conn.execute(
+        "SELECT name FROM gatekeeper_profile WHERE id = 1").fetchone()
+    return row[0] if row and row[0] else None
+
+
+def _store_gatekeeper_profile(conn, name):
+    """Upsert the singleton profile row (id=1)."""
+    conn.execute(
+        "INSERT INTO gatekeeper_profile (id, name, updated_at) VALUES (1, ?, ?)"
+        " ON CONFLICT(id) DO UPDATE SET name = excluded.name,"
+        " updated_at = excluded.updated_at",
+        (name, now_sgt()))
+    conn.commit()
+
+
+def resolve_gatekeeper_name(explicit=None, conn=None, config=None, env=None):
+    """Precedence: explicit > $KRANIAL_GATEKEEPER > DB gatekeeper_profile >
+    config gatekeeper_name > 'HUMAN'. Empty strings count as unset."""
+    env = os.environ if env is None else env
+    for value in (explicit, env.get("KRANIAL_GATEKEEPER"),
+                  _gatekeeper_from_db(conn) if conn is not None else None,
+                  (config or {}).get("gatekeeper_name")):
+        if value and str(value).strip():
+            return str(value).strip()
+    return DEFAULT_GATEKEEPER
+
+
+def _ask_gatekeeper_name(input_fn=input, isatty=None):
+    """Interactive setup prompt; default HUMAN on empty input. Only called
+    when stdin is a tty and no --gatekeeper flag was given."""
+    if isatty is None:
+        isatty = sys.stdin.isatty()
+    if not isatty:
+        return DEFAULT_GATEKEEPER
+    try:
+        answer = input_fn(f"Gatekeeper name [{DEFAULT_GATEKEEPER}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    return answer or DEFAULT_GATEKEEPER
+
+
+def cmd_gatekeeper_show(args):
+    db = _resolve_db(args)
+    with db_conn(db) as conn:
+        stored = _gatekeeper_from_db(conn)
+    config = _config_for_args(args)
+    print(f"gatekeeper: {resolve_gatekeeper_name(conn=None, config=config)}"
+          + (f" (db: {stored})" if stored else " (db: not set — run migrate)"))
+
+
+def cmd_gatekeeper_rename(args):
+    name = (args.name or "").strip()
+    if not name:
+        raise SystemExit("error: --name must be a non-empty gatekeeper name")
+    db = _resolve_db(args)
+    with db_conn(db) as conn:
+        if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='gatekeeper_profile'").fetchone():
+            raise SystemExit("error: gatekeeper_profile missing — run migrate first")
+        _store_gatekeeper_profile(conn, name)
+    # Mirror into config.json when one exists (DB stays the authority for
+    # `gate`; the mirror keeps fresh `setup` / status views consistent).
+    home = _config_home(getattr(args, "home", None))
+    config_path = home / "config.json"
+    if config_path.exists():
+        try:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                cfg["gatekeeper_name"] = name
+                config_path.write_text(json.dumps(cfg, indent=2) + "\n",
+                                       encoding="utf-8")
+                print(f"gatekeeper renamed to {name} (db + {config_path})")
+                return
+        except (OSError, ValueError):
+            pass
+    print(f"gatekeeper renamed to {name} (db; no config.json to mirror)")
+
+
 def cmd_setup(args):
     if getattr(args, "plan", False):
         raw = _load_hardware_json(args.hardware_json) if getattr(
@@ -895,6 +1001,16 @@ def cmd_setup(args):
     config_path = home / "config.json"
     existing = load_config(home) if config_path.exists() else {}
     defaults = default_config(home, db)
+    # Gatekeeper name: --gatekeeper wins; otherwise ask on a tty (default
+    # HUMAN); non-interactive runs keep an existing config value or the
+    # HUMAN default — never block on stdin.
+    gatekeeper_flag = (getattr(args, "gatekeeper", None) or "").strip()
+    if gatekeeper_flag:
+        chosen_gatekeeper = gatekeeper_flag
+    elif args.dry_run:
+        chosen_gatekeeper = None
+    else:
+        chosen_gatekeeper = _ask_gatekeeper_name()
     if args.force or not existing:
         merged = defaults
         action = "write" if not existing else "rewrite (--force)"
@@ -903,6 +1019,8 @@ def cmd_setup(args):
         merged = {**defaults, **existing}
         merged["db"] = str(db)
         action = "fill missing defaults"
+    if chosen_gatekeeper:
+        merged["gatekeeper_name"] = chosen_gatekeeper
     filled = [k for k, v in defaults.items()
               if k not in existing and merged.get(k) == v] if not args.force else []
     if args.dry_run:
@@ -911,6 +1029,10 @@ def cmd_setup(args):
                   + (" (exists)" if path.exists() else ""))
         print(f"would {action} config: {config_path} (db={db})"
               + (f" — fill: {', '.join(filled)}" if filled else ""))
+        print(f"would ask gatekeeper name [{DEFAULT_GATEKEEPER}]"
+              f" (or --gatekeeper NAME)"
+              + (f" — given: {chosen_gatekeeper}"
+                 if chosen_gatekeeper else ""))
         print(f"would migrate db: {db} (adopted, no move)"
               if db.exists() else f"would migrate db: {db} (new)")
         print("\n" + _render_plan(build_recipe_plan()))
@@ -929,10 +1051,25 @@ def cmd_setup(args):
     else:
         print(f"config exists, all defaults set: {config_path}")
     if args.no_migrate:
-        print(f"setup ok: home={home} db={db} (no-migrate; adopted as-is)")
+        print(f"setup ok: home={home} db={db} (no-migrate; adopted as-is)"
+              + (f"; gatekeeper_name={merged['gatekeeper_name']} in config only"
+                 if chosen_gatekeeper else ""))
         return
     applied = migrate(db)
-    print(f"setup ok: db={db} migrated={applied if applied else 'already up to date'}")
+    if chosen_gatekeeper:
+        # v7+ DB: store the asked/given name in the DB profile too, so
+        # `gate` uses it without a config lookup. Pre-v7/no table: config
+        # alone carries it until `migrate` runs.
+        try:
+            with db_conn(db) as conn:
+                if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='gatekeeper_profile'").fetchone():
+                    _store_gatekeeper_profile(conn, chosen_gatekeeper)
+        except sqlite3.Error:
+            pass
+    print(f"setup ok: db={db} migrated={applied if applied else 'already up to date'}"
+          + (f"; gatekeeper={chosen_gatekeeper}" if chosen_gatekeeper else ""))
 
 
 def _pending_migrations(conn) -> list[int]:
@@ -1024,7 +1161,7 @@ def cmd_update(args):
 _KNOWN_TABLES = ("schema_migrations", "ticket", "ticket_gate", "evidence",
                  "pr_link", "cost_event", "job_folder", "retention_event",
                  "export_jsonl", "lease", "checkpoint", "episode", "decision",
-                 "agent_profile", "stack_snapshot")
+                 "agent_profile", "stack_snapshot", "gatekeeper_profile")
 
 
 def _table_counts(conn) -> dict[str, int]:
@@ -1123,7 +1260,7 @@ def cmd_status(args):
         print(f"db: {db}")
         print(f"user_version: {user_version(conn)}")
         for table in ("ticket", "lease", "checkpoint", "evidence", "ticket_gate",
-                      "agent_profile", "stack_snapshot"):
+                      "agent_profile", "stack_snapshot", "gatekeeper_profile"):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                             (table,)).fetchone():
                 print(f"  {table}: {conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]} rows")
@@ -2053,13 +2190,25 @@ def cmd_evidence_add(args):
 def cmd_gate(args):
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
+        inspector = (getattr(args, "inspector", None) or "").strip()
+        if not inspector:
+            if args.gate == "HUMAN":
+                # Configured gatekeeper name: DB profile > env > config >
+                # HUMAN (explicit --inspector above always wins).
+                inspector = resolve_gatekeeper_name(
+                    conn=conn, config=_config_for_args(args))
+            else:
+                # Non-HUMAN gates keep the historical lowercase labels.
+                inspector = {"REVIEWER": "reviewer", "LEAD": "lead"}.get(
+                    args.gate, "human")
         conn.execute(
             "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
             " decision_md_anchor) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (args.ticket, args.gate, args.inspector, args.outcome,
+            (args.ticket, args.gate, inspector, args.outcome,
              args.at or now_sgt(), args.verbatim, args.decision_md_anchor))
         conn.commit()
-    print(f"gate {args.outcome} recorded for {args.ticket}")
+    print(f"gate {args.outcome} recorded for {args.ticket} "
+          f"(gate={args.gate} inspector={inspector})")
 
 
 def _fts_query(query: str) -> str:
@@ -2936,6 +3085,9 @@ def build_parser():
     a.add_argument("--json", action="store_true")
     a.add_argument("--hardware-json", help="hardware override JSON (gpus list)")
     a.add_argument("--out", help="with --plan: write plan JSON to this path only")
+    a.add_argument("--gatekeeper",
+                   help="final-gate person name stored in config + DB "
+                        "profile (default: ask on a tty, else HUMAN)")
 
     a = sub.add_parser("update"); a.set_defaults(fn=cmd_update)
     a.add_argument("--confirm", action="store_true")
@@ -3044,8 +3196,18 @@ def build_parser():
 
     a = sub.add_parser("gate"); a.set_defaults(fn=cmd_gate)
     a.add_argument("--ticket", required=True); a.add_argument("--gate", required=True)
-    a.add_argument("--inspector", required=True); a.add_argument("--outcome", required=True)
+    a.add_argument("--inspector",
+                   help="defaults on HUMAN gates to the configured gatekeeper "
+                        "name; REVIEWER/LEAD default to reviewer/lead")
+    a.add_argument("--outcome", required=True)
     a.add_argument("--at"); a.add_argument("--verbatim"); a.add_argument("--decision-md-anchor")
+
+    gk = sub.add_parser("gatekeeper")
+    gk_sub = gk.add_subparsers(dest="gk_cmd", required=True)
+    a = gk_sub.add_parser("show"); a.set_defaults(fn=cmd_gatekeeper_show)
+    a.add_argument("--home")
+    a = gk_sub.add_parser("rename"); a.set_defaults(fn=cmd_gatekeeper_rename)
+    a.add_argument("--name", required=True); a.add_argument("--home")
 
     a = sub.add_parser("precedents"); a.set_defaults(fn=cmd_precedents)
     a.add_argument("query"); a.add_argument("--kind", default="all",

@@ -35,14 +35,15 @@ class KranialTests(unittest.TestCase):
                          " VALUES ('T-K1', '2026-12-26', 'alice')")
             conn.commit()
 
-    def test_migrate_idempotent_v6(self):
-        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6])
+    def test_migrate_idempotent_v7(self):
+        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6, 7])
         self.assertEqual(k.migrate(self.db), [])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 6)
+            self.assertEqual(k.user_version(conn), 7)
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertTrue({"lease", "checkpoint", "agent_profile", "stack_snapshot"} <= tables)
+            self.assertTrue({"lease", "checkpoint", "agent_profile", "stack_snapshot",
+                             "gatekeeper_profile"} <= tables)
 
     def test_compaction_resume_fidelity(self):
         """Checkpoint state survives a simulated compaction: new process,
@@ -178,7 +179,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "HUMAN"))
-        self.assertEqual(self._uv(), 6)
+        self.assertEqual(self._uv(), 7)
         # Second run fills only unset defaults and preserves set values;
         # --force rewrites the whole config.
         (self.home / "config.json").write_text(
@@ -201,7 +202,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.db.parent / "backup").exists())
         res = run_cli("update", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._uv(), 6)
+        self.assertEqual(self._uv(), 7)
         backups = list((self.db.parent / "backup").iterdir())
         self.assertEqual(len(backups), 1)
         manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
@@ -224,7 +225,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         dest = next(out.iterdir())
         manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["user_version"], 6)
+        self.assertEqual(manifest["user_version"], 7)
         self.assertEqual(manifest["tables"]["ticket"], 1)
         import hashlib
         self.assertEqual(manifest["sha256"], hashlib.sha256(
@@ -281,7 +282,7 @@ class DashboardTests(unittest.TestCase):
         res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        self.assertEqual(data["user_version"], 6)
+        self.assertEqual(data["user_version"], 7)
         self.assertEqual(data["integrity"], "ok")
         self.assertEqual(data["table_counts"]["ticket"], 1)
         self.assertEqual(data["tickets"]["by_status"], [{"key": "OPEN", "count": 1}])
@@ -323,9 +324,9 @@ class DashboardV2Tests(unittest.TestCase):
 
     def test_migration_v6_forward_only_from_v5(self):
         self._migrate_to_v5_only()
-        self.assertEqual(k.migrate(self.db), [6])
+        self.assertEqual(k.migrate(self.db), [6, 7])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 6)
+            self.assertEqual(k.user_version(conn), 7)
             cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")]
             self.assertTrue({"runtime", "endpoint_url", "engine", "layers_json"} <= set(cols))
             cols = [r[1] for r in conn.execute("PRAGMA table_info(stack_snapshot)")]
@@ -372,7 +373,7 @@ class DashboardV2Tests(unittest.TestCase):
         snap = json.loads(res.stdout)
         self.assertEqual(snap["id"], 1)
         self.assertTrue(snap["python_version"])
-        self.assertEqual(snap["kranial_schema"], 6)
+        self.assertEqual(snap["kranial_schema"], 7)
         self.assertEqual(snap["config_json"], "{}")
         self.assertIn(snap["engine_name"], ("", "Basalt", "basalt"))
         self.assertEqual(set(snap["layers"]), set(k.LAYER_NAMES))
@@ -634,13 +635,14 @@ class DefaultsTests(unittest.TestCase):
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["db"], str(db))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["heartbeat_threshold_minutes"],
-                          cfg["age_threshold_hours"], cfg["gate"]),
-                         (900, 30, 24, "HUMAN"))
+                          cfg["age_threshold_hours"], cfg["gate"],
+                          cfg["gatekeeper_name"]),
+                         (900, 30, 24, "HUMAN", "HUMAN"))
         self.assertTrue(cfg["default_holder"])
         self.assertIn("dashboard.html", cfg["dashboard_out"])
         self.assertNotIn("demo-project", json.dumps(cfg).lower())
         with k.db_conn(db) as conn:
-            self.assertEqual(k.user_version(conn), 6)
+            self.assertEqual(k.user_version(conn), 7)
         # Idempotent re-run: config values preserved.
         (self.home / "config.json").write_text(
             json.dumps({**cfg, "lease_ttl_seconds": 42}), encoding="utf-8")
@@ -665,7 +667,7 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(adopted.exists())
         with k.db_conn(adopted) as conn:
-            self.assertEqual(k.user_version(conn), 6)
+            self.assertEqual(k.user_version(conn), 7)
 
     def test_claim_uses_config_ttl_and_holder(self):
         db = self.home / "data" / "kranial.sqlite"
@@ -758,6 +760,137 @@ class Phase0Tests(unittest.TestCase):
                 " ORDER BY seq DESC LIMIT 1").fetchone()[0]
             self.assertEqual(json.loads(last)["stage"], "done")
         self.assertEqual(self._claim().returncode, 0)
+
+
+class GatekeeperProfileTests(unittest.TestCase):
+    """T-KRANIAL-GATEKEEPER-PROFILE: v7 gatekeeper_profile, rename on the
+    fly, setup asks/default HUMAN, gate uses configured name. Scratch DB
+    only — never the live DB."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "scratch.sqlite"
+        self.home = self.root / "home"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _gate_rows(self):
+        with k.db_conn(self.db) as conn:
+            return [tuple(r) for r in conn.execute(
+                "SELECT id, ticket_id, gate, inspector, outcome, at, verbatim,"
+                " decision_md_anchor FROM ticket_gate ORDER BY id")]
+
+    def _seed_v6(self):
+        """Build a v6 DB by hand (migrations 1..6) with history rows that
+        v7 must preserve verbatim."""
+        for version, path in k.MIGRATIONS[:6]:
+            with k.db_conn(self.db) as conn:
+                conn.executescript(path.read_text(encoding="utf-8"))
+                conn.execute("INSERT OR IGNORE INTO schema_migrations"
+                             " (version, applied_at) VALUES (?, ?)",
+                             (version, "2026-12-26T00:00:00+08:00"))
+                conn.execute(f"PRAGMA user_version = {version}")
+                conn.commit()
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket (id, created_date, assignee, "
+                         "attempt, status, gate) VALUES"
+                         " ('T-HIST', '2026-12-20', 'alice', 'v1', 'PASS', 'HUMAN')")
+            conn.execute("INSERT INTO ticket (id, created_date, assignee, "
+                         "attempt, status, gate) VALUES"
+                         " ('T-FLIGHT', '2026-12-26', 'alice', 'v1', 'OPEN', 'HUMAN')")
+            conn.execute("INSERT INTO ticket_gate (ticket_id, gate, inspector,"
+                         " outcome, at, verbatim) VALUES"
+                         " ('T-HIST', 'HUMAN', 'human', 'APPROVED',"
+                         "  '2026-12-20T10:00:00+08:00', 'approved as written')")
+            conn.commit()
+
+    def test_v7_migration_preserves_history_and_inflight(self):
+        self._seed_v6()
+        before = self._gate_rows()
+        self.assertEqual(k.migrate(self.db), [7])
+        with k.db_conn(self.db) as conn:
+            self.assertEqual(k.user_version(conn), 7)
+            self.assertEqual(conn.execute(
+                "SELECT name FROM gatekeeper_profile WHERE id = 1"
+            ).fetchone()[0], "HUMAN")
+            tickets = {r[0]: tuple(r[1:]) for r in conn.execute(
+                "SELECT id, status, gate, attempt FROM ticket")}
+            self.assertEqual(tickets["T-FLIGHT"], ("OPEN", "HUMAN", "v1"))
+            self.assertEqual(tickets["T-HIST"], ("PASS", "HUMAN", "v1"))
+        self.assertEqual(self._gate_rows(), before,
+                         "v7 rebuild must copy ticket_gate rows verbatim")
+        # New outcomes + free-form inspector accepted after v7.
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket_gate (ticket_id, gate, inspector,"
+                         " outcome, at) VALUES ('T-FLIGHT', 'HUMAN', 'Ada',"
+                         " 'REJECTED', '2026-12-26T22:00:00+08:00')")
+            conn.execute("INSERT INTO ticket_gate (ticket_id, gate, inspector,"
+                         " outcome, at) VALUES ('T-FLIGHT', 'HUMAN', 'Ada',"
+                         " 'BLOCKED', '2026-12-26T22:01:00+08:00')")
+            conn.commit()
+        self.assertEqual(k.migrate(self.db), [], "v7 idempotent")
+
+    def test_gate_uses_configured_name_and_rename_on_fly(self):
+        k.migrate(self.db)
+        run_cli("add-ticket", "--ticket", "T-GK", "--assignee", "alice",
+                db=self.db)
+        # Default HUMAN when nothing configured beyond the v7 seed.
+        self.assertEqual(run_cli("gate", "--ticket", "T-GK", "--gate", "HUMAN",
+                                 "--outcome", "APPROVED", db=self.db).returncode, 0)
+        self.assertEqual(self._gate_rows()[-1][3], "HUMAN")
+        # Rename on the fly: one profile row, no migration, history intact.
+        res = run_cli("gatekeeper", "rename", "--name", "Ada", "--home",
+                      str(self.home), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with k.db_conn(self.db) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT name FROM gatekeeper_profile WHERE id = 1"
+            ).fetchone()[0], "Ada")
+        self.assertEqual(self._gate_rows()[-1][3], "HUMAN",
+                         "rename must not rewrite history")
+        self.assertEqual(run_cli("gate", "--ticket", "T-GK", "--gate", "HUMAN",
+                                 "--outcome", "APPROVED", db=self.db).returncode, 0)
+        self.assertEqual(self._gate_rows()[-1][3], "Ada")
+        # Explicit --inspector still wins over the configured name.
+        self.assertEqual(run_cli("gate", "--ticket", "T-GK", "--gate", "HUMAN",
+                                 "--inspector", "human", "--outcome", "APPROVED",
+                                 db=self.db).returncode, 0)
+        self.assertEqual(self._gate_rows()[-1][3], "human")
+        # Non-HUMAN gates keep historical lowercase defaults.
+        self.assertEqual(run_cli("gate", "--ticket", "T-GK", "--gate", "REVIEWER",
+                                 "--outcome", "REJECTED", db=self.db).returncode, 0)
+        self.assertEqual(self._gate_rows()[-1][3], "reviewer")
+
+    def test_setup_gatekeeper_flag_stores_config_and_db(self):
+        res = run_cli("setup", "--home", str(self.home), "--gatekeeper", "Ada",
+                      db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["gatekeeper_name"], "Ada")
+        with k.db_conn(self.db) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT name FROM gatekeeper_profile WHERE id = 1"
+            ).fetchone()[0], "Ada")
+        # Dry-run asks (never writes), non-tty default is HUMAN.
+        home2 = self.root / "home2"
+        res = run_cli("setup", "--home", str(home2), "--dry-run",
+                      db=self.root / "other.sqlite")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("would ask gatekeeper name [HUMAN]", res.stdout)
+        self.assertFalse(home2.exists())
+        res = run_cli("setup", "--home", str(home2), db=self.root / "other.sqlite")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = json.loads((home2 / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["gatekeeper_name"], "HUMAN")
+
+    def test_ask_gatekeeper_default_human(self):
+        self.assertEqual(k._ask_gatekeeper_name(input_fn=lambda prompt: "",
+                                                isatty=True), "HUMAN")
+        self.assertEqual(k._ask_gatekeeper_name(input_fn=lambda prompt: "  Ada  ",
+                                                isatty=True), "Ada")
+        self.assertEqual(k._ask_gatekeeper_name(isatty=False), "HUMAN")
 
 
 if __name__ == "__main__":

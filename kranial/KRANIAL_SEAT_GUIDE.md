@@ -1,4 +1,4 @@
-# KRANIAL_SEAT_GUIDE.md — Seat lifecycle procedure (dogfood)
+# KRANIAL_SEAT_GUIDE.md — Seat lifecycle procedure (production)
 
 **Audience:** production worker seats (alice, art-worker, audio-worker, writer,
 designer, qa-worker). Orchestrator never claims; lead claims only when taking
@@ -132,6 +132,11 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite gate \
 ```
 
 One row per gate passed, in order. Worker self-QA is evidence, not a gate.
+On `HUMAN` gates `--inspector` is optional: omitted, it stores the
+configured gatekeeper name (`gatekeeper_profile`, set by `setup`
+asks/default HUMAN or `gatekeeper rename` on the fly; v7). Explicit
+`--inspector` always wins; existing gate rows are history and are never
+rewritten by a rename.
 REVIEWER first (inspection); HUMAN last where AGENTS.md §0 reserves it (canon,
 method, visual approval, batch, promotion, spending, merge); LEAD only for
 method sign-off / before-v4. `--verbatim` is mandatory for HUMAN outcomes —
