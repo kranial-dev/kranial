@@ -1,4 +1,4 @@
--- Transcendence caretaker layer — schema v3 (T-CARETAKER-1, 2026-12-24).
+-- Kranial caretaker layer — schema v3 (T-CARETAKER-1, 2026-12-24).
 -- Forward-only, applied by tools/script/sqlite_ledger.py migrate after v2.
 -- Idempotent: IF NOT EXISTS throughout. The CLI sets PRAGMA user_version
 -- after executescript; the trailing pragma below matches that (v2 precedent).
@@ -7,7 +7,7 @@
 -- table / `decision_fts`. add-decision / precedents / seed-rag are untouched.
 -- caretaker_runs records one measure|inventory|drift|seed pass; child rows
 -- hang off run_id (ON DELETE RESTRICT) so a run cannot vanish under its rows.
--- Nothing here deletes or moves files: classification is a proposal for Albert.
+-- Nothing here deletes or moves files: classification is a proposal for human.
 
 PRAGMA foreign_keys = ON;
 

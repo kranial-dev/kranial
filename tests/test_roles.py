@@ -24,16 +24,16 @@ def run_cli(*argv, db):
 
 
 GOOD_TICKET = """\
-[T-EXAMPLE-1] [Assignee: Sherry]
+[T-EXAMPLE-1] [Assignee: alice]
 - Attempt: v1 initial
-- Working folder: D:\\Agents\\Shared\\jobs\\2026-12-26\\T-EXAMPLE-1\\
+- Working folder: shared\\jobs\\2026-12-26\\T-EXAMPLE-1\\
 - Inputs: src/example.py
 - Deliverable: src/example.py (updated)
 - Constraints: stdlib only, one deliverable
 - Prior failures: none
 - Must remain unchanged: none
 - Acceptance Check: python -m unittest discover -s tests
-- Gate: return to Mica inspection
+- Gate: return to reviewer inspection
 """
 
 
@@ -87,7 +87,7 @@ class RolesTests(unittest.TestCase):
         res = run_cli("roles", "show", "--role", "inspector", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("Inspector:", res.stdout)
-        self.assertIn("MICA", res.stdout)
+        self.assertIn("REVIEWER", res.stdout)
 
     # -- novice ---------------------------------------------------------
     def test_novice_single_model_gate_separation(self):
@@ -104,20 +104,20 @@ class RolesTests(unittest.TestCase):
 
     # -- veteran --------------------------------------------------------
     def test_veteran_detect_proposes_and_reports_gaps(self):
-        self._add_agent("Mica", role="QA gate", model="m2")
-        self._add_agent("Sherry", role="", model="m1")
-        self._add_agent("Carrie", role="decomposer", model="m3")
+        self._add_agent("reviewer", role="QA gate", model="m2")
+        self._add_agent("alice", role="", model="m1")
+        self._add_agent("lead", role="decomposer", model="m3")
         prop = k.veteran_proposal([
-            {"seat_id": "Mica", "display_name": "Mica", "role": "QA gate",
+            {"seat_id": "reviewer", "display_name": "reviewer", "role": "QA gate",
              "model": "m2"},
-            {"seat_id": "Sherry", "display_name": "Sherry", "role": "",
+            {"seat_id": "alice", "display_name": "alice", "role": "",
              "model": "m1"},
-            {"seat_id": "Carrie", "display_name": "Carrie",
+            {"seat_id": "lead", "display_name": "lead",
              "role": "decomposer", "model": "m3"},
         ])
         by_seat = {p["seat_id"]: p["proposed_role"] for p in prop["proposal"]}
-        self.assertEqual(by_seat, {"Mica": "inspector", "Sherry": "worker",
-                                   "Carrie": "decomposer"})
+        self.assertEqual(by_seat, {"reviewer": "inspector", "alice": "worker",
+                                   "lead": "decomposer"})
         self.assertIn("gatekeeper", prop["gaps"])
         self.assertTrue(prop["multi_seat"] and prop["router_optional"])
         res = run_cli("roles", "topology", "--mode", "veteran", "--json",
@@ -128,9 +128,9 @@ class RolesTests(unittest.TestCase):
                           for p in data["proposal"]}, by_seat)
 
     def test_apply_is_gated_dry_run_default_and_confirm_writes(self):
-        self._add_agent("Sherry", role="worker")
+        self._add_agent("alice", role="worker")
         mapping = Path(self.tmp.name) / "mapping.json"
-        mapping.write_text(json.dumps({"Sherry": "inspector"}),
+        mapping.write_text(json.dumps({"alice": "inspector"}),
                            encoding="utf-8")
         # Default and --dry-run write nothing.
         for extra in ([], ["--dry-run"]):
@@ -138,17 +138,17 @@ class RolesTests(unittest.TestCase):
                           *extra, db=self.db)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("worker -> inspector", res.stdout)
-            self.assertEqual(self._stored_role("Sherry"), "worker")
+            self.assertEqual(self._stored_role("alice"), "worker")
         res = run_cli("roles", "apply", "--mapping-json", str(mapping),
                       "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._stored_role("Sherry"), "inspector")
+        self.assertEqual(self._stored_role("alice"), "inspector")
         # Both flags together and unknown seats/roles are rejected.
         self.assertNotEqual(run_cli(
             "roles", "apply", "--mapping-json", str(mapping),
             "--dry-run", "--confirm", db=self.db).returncode, 0)
         bad = Path(self.tmp.name) / "bad.json"
-        bad.write_text(json.dumps({"Sherry": "wizard"}), encoding="utf-8")
+        bad.write_text(json.dumps({"alice": "wizard"}), encoding="utf-8")
         self.assertNotEqual(run_cli("roles", "apply", "--mapping-json",
                                     str(bad), "--confirm",
                                     db=self.db).returncode, 0)
@@ -257,7 +257,7 @@ class PresetsTests(RolesTests):
         self.assertEqual(seat_roles[:3], ["decomposer", "worker",
                                           "inspector"])
         self.assertEqual(seat_roles[3], "gatekeeper")
-        self.assertTrue(any("MICA first" in g for g in
+        self.assertTrue(any("REVIEWER first" in g for g in
                             data["gate_policy"]))
         self.assertIn("Qwen3-14B", data["hardware_model"]["model"])
         self.assertEqual(data["upgrade"]["to"], "large")
@@ -297,7 +297,7 @@ class PresetsTests(RolesTests):
         self.assertIn("Seats / roles", res.stdout)
         self.assertIn("Upgrade -> large", res.stdout)
         # custom reads the DB like veteran, plus the preset block
-        self._add_agent("Sherry", role="worker", model="m1")
+        self._add_agent("alice", role="worker", model="m1")
         res = run_cli("roles", "topology", "--mode", "custom", "--json",
                       db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)

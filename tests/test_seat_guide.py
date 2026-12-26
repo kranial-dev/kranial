@@ -34,7 +34,7 @@ class SeatGuideTests(unittest.TestCase):
             "resume --ticket",
         ):
             self.assertIn(cmd, GUIDE, cmd)
-        self.assertIn("--db D:\\Kranial\\data\\transcendence.sqlite", GUIDE)
+        self.assertIn("--db <home>/data/kranial.sqlite", GUIDE)
         self.assertIn("900", GUIDE)
 
     def test_checkpoint_minimum_fields(self):

@@ -3,7 +3,7 @@
 -- throughout. The CLI sets PRAGMA user_version after executescript; the
 -- trailing pragma below matches that (v4 precedent).
 --
--- agent_profile: one row per seat (seat_id is the stable key, e.g. 'Sherry').
+-- agent_profile: one row per seat (seat_id is the stable key, e.g. 'alice').
 --   display_name/role/harness/model/soul_path/agents_path default to '' when
 --   unset; status defaults to 'ACTIVE'. updated_at is SGT ISO on every write.
 -- stack_snapshot: append-only capture of the machine/stack at a point in

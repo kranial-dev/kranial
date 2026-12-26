@@ -1,4 +1,4 @@
--- Transcendence RAG layer — schema v2 (T-RAG-FTS, 2026-12-24).
+-- Kranial RAG layer — schema v2 (T-RAG-FTS, 2026-12-24).
 -- FTS5 (external-content) indexes over `episode` and `decision`, kept in sync
 -- by triggers. Applied by tools/script/sqlite_ledger.py migrate after v1.
 -- Idempotent: IF NOT EXISTS throughout; safe to re-run on an already-v2 DB

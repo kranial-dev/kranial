@@ -192,7 +192,7 @@ untested, never presented as supported.
 | Engine | Best for | Platform / GPU fit | Evidence level | Provenance / source |
 | --- | --- | --- | --- | --- |
 | **Basalt** | NVIDIA GPUs, including Blackwell (RTX 50-series) | Windows / Linux, NVIDIA; CUDA 13 + cuBLAS, driver R580+; prebuilt release archive v0.11.0, hash-pinned | **Probed on NVIDIA hardware** (driver check via `nvidia-smi`); install steps gated, not auto-run | Kranial recipe `_recipe_basalt` in `kranial.py`; upstream release `basalt/basalt` v0.11.0 |
-| **Radiance** | AMD GPUs on Linux (RDNA3/4, incl. Strix) | Linux, AMD RDNA3/4; ROCm 10.1, Docker (`stilldeadcode/radiance:2.13.0`, digest-pinned) or source build | **GPU validated 2026-12-26** — wife laptop Acer Swift 7840U/780M gfx1103 CachyOS Docker MiniCPM5-2B IQ8R loaded 2.1s 2.97GiB decode 22.75 tok/s prompt 199.7 TTFT 106ms. Earlier CPU/host-backend smoke also verified 2026-12-26 (SmolLM2-135M-Instruct, host backend, 126.7 tok/s decode, no GPU visible) | Kranial recipe `_recipe_radiance` in `kranial.py`; upstream `StillDeadcode/radiance` 2.13.0 (Codeberg); GPU validation recorded 2026-12-26 |
+| **Radiance** | AMD GPUs on Linux (RDNA3/4, incl. Strix) | Linux, AMD RDNA3/4; ROCm 10.1, Docker (`stilldeadcode/radiance:2.13.0`, digest-pinned) or source build | **GPU validated 2026-12-26** — laptop Acer Swift 7840U/780M gfx1103 CachyOS Docker MiniCPM5-2B IQ8R loaded 2.1s 2.97GiB decode 22.75 tok/s prompt 199.7 TTFT 106ms. Earlier CPU/host-backend smoke also verified 2026-12-26 (SmolLM2-135M-Instruct, host backend, 126.7 tok/s decode, no GPU visible) | Kranial recipe `_recipe_radiance` in `kranial.py`; upstream `StillDeadcode/radiance` 2.13.0 (Codeberg); GPU validation recorded 2026-12-26 |
 | **Brilliance** | AMD GPUs on Windows (RDNA4) | Windows 11, AMD RDNA4; Adrenalin 26.11.2; win64 zip 2026.12.25, SHA256-pinned; R9700 supported, 9070 / 9060 XT preview (labelled, never the default) | **Untested on AMD hardware** — recipe only; community evidence needed. Pinned smoke profile: MiniCPM5-2B (3.04 GiB) | Kranial recipe `_recipe_brilliance` in `kranial.py`; upstream `adamczhang/Brilliance` release 2026.12.25 |
 
 Notes:
@@ -290,7 +290,7 @@ python kranial.py roles topology --mode novice   # 5. re-read the plan
 python kranial.py ticket schema
 python kranial.py ticket lint --file ticket.txt
 # 7. add-ticket -> claim -> checkpoint --require-lease -> evidence add
-#    -> gate MICA -> stop at the human final gate
+#    -> gate REVIEWER -> stop at the human final gate
 ```
 
 ### Veteran — detect, propose, diff, gated apply
@@ -303,7 +303,7 @@ python kranial.py roles apply --mapping-json mapping.json --confirm  # writes ro
 
 The proposal maps existing `agent_profile` seats heuristically
 (role already naming a contract stands; `decomp*`/`orchestrat*` →
-decomposer, `inspect*`/`qa` → inspector, `gate*`/`albert` →
+decomposer, `inspect*`/`qa` → inspector, `gate*`/`human` →
 gatekeeper, `rout*` → router, else worker); uncovered roles are
 gaps, never phantom seats. Default and `--dry-run` write nothing;
 `--confirm` writes exactly the printed diff. Multi-seat and router
@@ -340,10 +340,10 @@ python -m unittest discover -s tests   # from the repo root
 
 ## Dogfood lifecycle (Phase 0, T-KRANIAL-DOGFOOD-PHASE0)
 
-- **Pinned invocation:** `python <kranial.py> --db D:\Kranial\data\transcendence.sqlite <command> …`
+- **Pinned invocation:** `python <kranial.py> --db <home>/data/kranial.sqlite <command> …`
   where `<kranial.py>` is this repo's root `kranial.py` on `main`
   (currently checked out at
-  `D:\Agents\Shared\jobs\2026-12-26\T-KRANIAL-LIFECYCLE\kranial\kranial.py`).
+  `<home>/shared/jobs/2026-12-26/<ticket>/kranial.py`).
   Tickets pin this exact path (AGENTS.md §3.1). Note: `connect()` opens the
   DB read-write (WAL) — for read-only inspection of the live DB use
   `mode=ro&immutable=1` via sqlite3 directly.
@@ -354,9 +354,9 @@ python -m unittest discover -s tests   # from the repo root
 - **`release --ticket --holder`** frees the lease for re-claim; **`close`**
   is the atomic end of the dogfood design §2.6 (final checkpoint +
   status/gate/closed_date + lease release).
-- **Path proposal (for Albert/Carrie, not yet applied):** promote to
+- **Path proposal (for human/lead, not yet applied):** promote to
   `tools/script/kranial.py` + `tools/script/migrations/` in
-  `github.com/Alauzhen/transcendence` so dogfood tickets pin one stable
+  `github.com/kranial-dev/kranial` so dogfood tickets pin one stable
   committed path instead of a job-folder checkout. `SQL_DIR` is already
   `Path(__file__).parent / "migrations"`, so the move is a relocation only.
   Until then, tickets pin the exact job-folder path above.

@@ -1,10 +1,10 @@
--- Transcendence production ledger — schema v1 (T-SQLITE-SCHEMA, 2026-12-24).
--- Per Carrie's plan: PLAN.md §3.
+-- Kranial production ledger — schema v1 (T-SQLITE-SCHEMA, 2026-12-24).
+-- Per lead's plan: PLAN.md §3.
 -- DB-first, RAG-second. Files stay files: evidence stores path+size+sha256, never blobs.
 -- No paid-cloud / USD columns anywhere (PLAN §3.5, §7).
 --
 -- Apply to a file DB (WAL takes effect on file DBs; harmless no-op on :memory:):
---   sqlite3 transcendence.sqlite < tools/sql/schema_v1.sql
+--   sqlite3 kranial.sqlite < tools/sql/schema_v1.sql
 -- Standalone acceptance:
 --   sqlite3 :memory: < tools/sql/schema_v1.sql   then   PRAGMA user_version;  -- 1
 -- The CLI (tools/script/sqlite_ledger.py migrate) applies this file when
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS ticket (
     status         TEXT NOT NULL DEFAULT 'OPEN'
                    CHECK (status IN ('OPEN', 'PASS', 'FAIL', 'BLOCKED', 'HOLD')),
     gate           TEXT NOT NULL DEFAULT 'NONE'
-                   CHECK (gate IN ('MICA', 'CARRIE', 'ALBERT', 'NONE')),
+                   CHECK (gate IN ('REVIEWER', 'LEAD', 'HUMAN', 'NONE')),
     summary        TEXT NOT NULL DEFAULT '',
     working_folder TEXT NOT NULL DEFAULT '',
     must_remain    TEXT NOT NULL DEFAULT '',
@@ -41,8 +41,8 @@ CREATE TABLE IF NOT EXISTS ticket (
 CREATE TABLE IF NOT EXISTS ticket_gate (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id        TEXT NOT NULL REFERENCES ticket(id) ON DELETE CASCADE,
-    gate             TEXT NOT NULL CHECK (gate IN ('MICA', 'CARRIE', 'ALBERT', 'NONE')),
-    inspector        TEXT NOT NULL CHECK (inspector IN ('Mica', 'Carrie', 'Albert')),
+    gate             TEXT NOT NULL CHECK (gate IN ('REVIEWER', 'LEAD', 'HUMAN', 'NONE')),
+    inspector        TEXT NOT NULL CHECK (inspector IN ('reviewer', 'lead', 'human')),
     outcome          TEXT NOT NULL CHECK (outcome IN ('PASS', 'FAIL', 'STOP', 'APPROVED')),
     at               TEXT NOT NULL,  -- ISO datetime, SGT
     verbatim         TEXT,
@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS retention_event (
                    CHECK (action IN ('INVENTORY', 'ARCHIVE_MOVE', 'DELETE_PROPOSE',
                                      'DELETE_APPROVED', 'DELETE_DONE', 'HOLD')),
     at             TEXT NOT NULL,
-    albert_approved INTEGER NOT NULL DEFAULT 0 CHECK (albert_approved IN (0, 1)),
+    human_approved INTEGER NOT NULL DEFAULT 0 CHECK (human_approved IN (0, 1)),
     notes          TEXT NOT NULL DEFAULT ''
 );
 

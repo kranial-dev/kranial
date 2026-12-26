@@ -19,10 +19,10 @@ produced evidence never records the gate that accepts it**, and the
 
 | Role | Optional | One line | Gate recorded |
 | --- | --- | --- | --- |
-| `decomposer` | no | Splits intent into self-contained, one-deliverable atomic tickets. | none (MICA checks ticket completeness) |
-| `worker` | no | Executes exactly one ticket as written; returns evidence, not approval. | none — MICA first, then the ticket's named gate |
-| `inspector` | no | Independently checks actual files/hashes/diffs/tests against the ticket. | `MICA` |
-| `gatekeeper` | no | Final, human gate: canon, method, visual approval, batch, promotion, spending, merge. | `ALBERT` (word-for-word `--verbatim`); `CARRIE` only for method sign-off / before-v4 |
+| `decomposer` | no | Splits intent into self-contained, one-deliverable atomic tickets. | none (REVIEWER checks ticket completeness) |
+| `worker` | no | Executes exactly one ticket as written; returns evidence, not approval. | none — REVIEWER first, then the ticket's named gate |
+| `inspector` | no | Independently checks actual files/hashes/diffs/tests against the ticket. | `REVIEWER` |
+| `gatekeeper` | no | Final, human gate: canon, method, visual approval, batch, promotion, spending, merge. | `HUMAN` (word-for-word `--verbatim`); `LEAD` only for method sign-off / before-v4 |
 | `router` | **yes** | Hands a ticket verbatim to exactly one named worker; returns the result faithfully. | none — routing is not a gate |
 
 Full contracts (does / does-not / inputs / outputs / lifecycle steps /
@@ -65,7 +65,7 @@ python kranial.py roles topology --mode novice
 python kranial.py ticket schema > ticket.txt   # fill in the fields
 python kranial.py ticket lint --file ticket.txt
 # 7. Run it: add-ticket -> claim -> checkpoint --require-lease (before
-#    every long step / compaction) -> evidence add -> gate MICA ->
+#    every long step / compaction) -> evidence add -> gate REVIEWER ->
 #    stop at the human final gate.
 ```
 
@@ -114,9 +114,9 @@ gate that accepts it.
   human's instructions, not the seat's. Plus the Kranial seat
   pointer above all of them.
 - **Gate policy:** worker pass produces evidence only, never a gate;
-  inspector pass records MICA first (same-model self-checking is
-  evidence, not a gate); human ALBERT final, word-for-word
-  `--verbatim`; CARRIE only before v4. Stop at the named gate.
+  inspector pass records REVIEWER first (same-model self-checking is
+  evidence, not a gate); HUMAN final, word-for-word
+  `--verbatim`; LEAD only before v4. Stop at the named gate.
 - **Hardware/model:** any single GPU, including <6 GiB / unknown
   VRAM. One model only — the VRAM-tier default for the probed GPU.
   One job at a time; generation keeps the single-runner VRAM
@@ -138,10 +138,10 @@ gate that accepts it.
 - **Soul blocks:** `decomposer`, `worker`, `inspector` per seat;
   `router` only if that seat exists; `gatekeeper` to the human only.
 - **Gate policy:** gate separation by seat — the producing worker
-  never records the accepting gate. MICA first by the inspector
+  never records the accepting gate. REVIEWER first by the inspector
   from actual files/hashes/diffs (REJECTED names the exact failed
-  check; ≤3 surgical retries); CARRIE method sign-off before v4;
-  ALBERT final for canon, method, visual approval, batch,
+  check; ≤3 surgical retries); LEAD method sign-off before v4;
+  HUMAN final for canon, method, visual approval, batch,
   promotion, spending, merge. Router records no gate.
 - **Hardware/model:** `setup --plan` first. 12 GiB+ preferred so
   the decomposer/inspector tier fits with sequential worker
@@ -169,9 +169,9 @@ gate that accepts it.
   `inspector` (every inspector seat), `router` if added,
   `gatekeeper` to the human only.
 - **Gate policy:** gate separation by seat *and* by evidence —
-  an inspector never checks a lane it worked. MICA first on every
+  an inspector never checks a lane it worked. REVIEWER first on every
   ticket from actual files/hashes/diffs; same-model checker bots
-  are evidence, not gates. CARRIE before v4; ALBERT final,
+  are evidence, not gates. LEAD before v4; HUMAN final,
   human, word-for-word. Parallelism is ticket-scoped: distinct
   tickets, distinct job folders/files, one claim per ticket;
   generation stays behind a single runner with VRAM hand-off —
@@ -214,7 +214,7 @@ python kranial.py roles topology --mode veteran [--json]   # read-only
 
 The proposal maps each seat by heuristic (a stored role already naming
 a contract stands; `decomp*`/`orchestrat*` → decomposer,
-`inspect*`/`qa` → inspector, `gate*`/`albert` → gatekeeper,
+`inspect*`/`qa` → inspector, `gate*`/`human` → gatekeeper,
 `rout*` → router, otherwise → worker). Roles no seat covers are
 reported as **gaps** — a seat is never created for a role, and the
 router stays optional. A seat whose stored role is free text keeps
@@ -223,7 +223,7 @@ its model; only the role column is proposed for change.
 Apply is gated — default (and `--dry-run`) prints the diff only:
 
 ```sh
-# mapping.json: {"Sherry": "inspector"} or [{"seat_id": "Sherry", "role": "inspector"}]
+# mapping.json: {"alice": "inspector"} or [{"seat_id": "alice", "role": "inspector"}]
 python kranial.py roles apply --mapping-json mapping.json          # diff only
 python kranial.py roles apply --mapping-json mapping.json --dry-run
 python kranial.py roles apply --mapping-json mapping.json --confirm  # writes roles

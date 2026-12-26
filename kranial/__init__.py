@@ -6,28 +6,28 @@ Stdlib only. Fresh-install layout (all overridable, see README
 config.json pointer at the home root, DB at data/kranial.sqlite
 (per-project data/<project>.sqlite), shared/jobs/YYYY-MM-DD/<ticket>/,
 backups/ and archives/. DB path resolution: --db, else $KRANIAL_DB,
-else $TRANSCENDENCE_DB (adopt an existing DB, e.g.
-D:\\Kranial\\data\\transcendence.sqlite), else config "db", else
-<home>/data/kranial.sqlite. No Transcendence-specific fresh defaults.
+else $KRANIAL_PROJECT_DB (adopt an existing DB, e.g.
+<home>/data/kranial.sqlite), else config "db", else
+<home>/data/kranial.sqlite. No Kranial-specific fresh defaults.
 
     python kranial.py migrate
-    python kranial.py add-ticket --ticket T-XXX --assignee Sherry
-    python kranial.py claim --ticket T-XXX --holder Sherry
-    python kranial.py heartbeat --ticket T-XXX --holder Sherry
-    python kranial.py release --ticket T-XXX --holder Sherry
-    python kranial.py close --ticket T-XXX --holder Sherry --outcome PASS
-    python kranial.py checkpoint --ticket T-XXX --holder Sherry --state-json '{...}' [--require-lease]
+    python kranial.py add-ticket --ticket T-XXX --assignee alice
+    python kranial.py claim --ticket T-XXX --holder alice
+    python kranial.py heartbeat --ticket T-XXX --holder alice
+    python kranial.py release --ticket T-XXX --holder alice
+    python kranial.py close --ticket T-XXX --holder alice --outcome PASS
+    python kranial.py checkpoint --ticket T-XXX --holder alice --state-json '{...}' [--require-lease]
     python kranial.py resume --ticket T-XXX
     python kranial.py evidence add --ticket T-XXX --path <p> --kind report
-    python kranial.py gate --ticket T-XXX --gate ALBERT --inspector Albert --outcome APPROVED
+    python kranial.py gate --ticket T-XXX --gate HUMAN --inspector human --outcome APPROVED
     python kranial.py precedents "<fts5 query>"
     python kranial.py detect [--json]
     python kranial.py setup [--home DIR] [--force] [--dry-run]
     python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
     python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run]
-    python kranial.py agent add --seat-id Sherry [--display-name ...] [--role ...]
+    python kranial.py agent add --seat-id alice [--display-name ...] [--role ...]
     python kranial.py agent list [--json]
-    python kranial.py agent show --seat-id Sherry
+    python kranial.py agent show --seat-id alice
     python kranial.py stack capture [--json] [--home DIR]
     python kranial.py stack list [--json] [--limit N]
     python kranial.py stack show --id N
@@ -90,9 +90,9 @@ PROBE_TIMEOUT_SECONDS = 2.0
 
 def default_db_path() -> Path:
     """Fresh-install DB: generic data/kranial.sqlite under the home.
-    $TRANSCENDENCE_DB is kept only as an adopt-existing override."""
+    $KRANIAL_PROJECT_DB is kept only as an adopt-existing override."""
     return Path(os.environ.get("KRANIAL_DB")
-                or os.environ.get("TRANSCENDENCE_DB")
+                or os.environ.get("KRANIAL_PROJECT_DB")
                 or Path.home() / ".kranial" / "data" / "kranial.sqlite")
 
 
@@ -214,7 +214,7 @@ def load_config(home=None, env=None) -> dict:
 def default_config(home: Path, db: Path) -> dict:
     """Generic fresh-install defaults. No project-specific paths: the DB
     is <home>/data/kranial.sqlite unless --db/env/config adopts another
-    (e.g. D:\\Kranial\\data\\transcendence.sqlite via $TRANSCENDENCE_DB)."""
+    (e.g. <home>/data/kranial.sqlite via $KRANIAL_PROJECT_DB)."""
     home = Path(home)
     return {
         "version": 1,
@@ -230,7 +230,7 @@ def default_config(home: Path, db: Path) -> dict:
         "heartbeat_threshold_minutes": 30,
         "age_threshold_hours": 24,
         "dashboard_out": str(home / "dashboard.html"),
-        "gate": "ALBERT",
+        "gate": "HUMAN",
         "python_min": "3.10",
     }
 
@@ -259,16 +259,16 @@ def _config_for_args(args) -> dict:
 
 
 def _resolve_db(args) -> Path:
-    """DB resolution: --db > $KRANIAL_DB > $TRANSCENDENCE_DB > config "db"
+    """DB resolution: --db > $KRANIAL_DB > $KRANIAL_PROJECT_DB > config "db"
     > <home>/data/kranial.sqlite (fresh, generic)."""
     home = _config_home(getattr(args, "home", None))
     value = resolve_setting("db", explicit=getattr(args, "db", None),
                             env_name="KRANIAL_DB", config={})
     if value:
         return Path(value)
-    # $TRANSCENDENCE_DB kept as adopt-existing override only.
-    if os.environ.get("TRANSCENDENCE_DB"):
-        return Path(os.environ["TRANSCENDENCE_DB"])
+    # $KRANIAL_PROJECT_DB kept as adopt-existing override only.
+    if os.environ.get("KRANIAL_PROJECT_DB"):
+        return Path(os.environ["KRANIAL_PROJECT_DB"])
     value = load_config(home).get("db")
     return Path(value) if value else home / "data" / "kranial.sqlite"
 
@@ -2119,7 +2119,7 @@ ROLE_CONTRACTS = {
                      "Approve its own decomposition at a gate it also passes"],
         "inputs": ["Producer intent / approved method and canon"],
         "outputs": ["Atomic ticket (AGENTS.md section 5 format)"],
-        "gates": ["MICA inspection of ticket completeness before dispatch"],
+        "gates": ["REVIEWER inspection of ticket completeness before dispatch"],
         "lifecycle": ["ticket schema", "ticket lint --file <ticket>"],
         "soul_block": (
             "Decomposer: split intent into one-deliverable tickets in the "
@@ -2143,7 +2143,7 @@ ROLE_CONTRACTS = {
         "inputs": ["One self-contained ticket naming exact paths"],
         "outputs": ["Deliverable + evidence rows (bytes/sha256 computed "
                     "by the CLI)"],
-        "gates": ["None recorded by the worker — MICA first, then the "
+        "gates": ["None recorded by the worker — REVIEWER first, then the "
                   "ticket's named gate"],
         "lifecycle": ["add-ticket -> claim -> checkpoint --require-lease "
                       "-> evidence add -> stop at named gate"],
@@ -2162,7 +2162,7 @@ ROLE_CONTRACTS = {
                    "claims and self-QA are evidence, not approval.",
         "does": ["Verify the evidence named by the ticket, not the "
                  "worker's summary of it",
-                 "Record the MICA gate row with the exact failed check "
+                 "Record the REVIEWER gate row with the exact failed check "
                  "when rejecting",
                  "Dispatch at most the ticketed surgical retries (default "
                  "3 after the initial attempt) with what must stay unchanged"],
@@ -2170,14 +2170,14 @@ ROLE_CONTRACTS = {
                      "Approve on a checker of the same model as the worker "
                      "without independent value"],
         "inputs": ["Ticket, evidence paths, acceptance check"],
-        "outputs": ["Gate row (MICA) + defect list with reproduction steps"],
-        "gates": ["MICA (first gate on every ticket)"],
+        "outputs": ["Gate row (REVIEWER) + defect list with reproduction steps"],
+        "gates": ["REVIEWER (first gate on every ticket)"],
         "lifecycle": ["resume -> verify outputs_so_far hashes -> gate "
-                      "--gate MICA"],
+                      "--gate REVIEWER"],
         "soul_block": (
             "Inspector: verify the actual files, hashes, diffs, tests, "
             "and captures named by the ticket — a worker's claim is not "
-            "evidence. Record the MICA gate first; REJECTED names the "
+            "evidence. Record the REVIEWER gate first; REJECTED names the "
             "exact failed check. Never fix inside an inspection; ticket "
             "fixes to the named worker."),
     },
@@ -2187,7 +2187,7 @@ ROLE_CONTRACTS = {
                    "approval, batch, promotion, spending, merge. The "
                    "human final gate is never self-recorded by a seat.",
         "does": ["Decide the named final gate from inspected evidence",
-                 "Record the ALBERT gate row with the decision verbatim "
+                 "Record the HUMAN gate row with the decision verbatim "
                  "(word-for-word, dated)",
                  "Hold batch/promotion/wiring until the gate passes"],
         "does_not": ["Produce work, inspect its own work, or be replaced "
@@ -2195,15 +2195,15 @@ ROLE_CONTRACTS = {
                      "Approve by chat alone — a decision that exists only "
                      "in a chat thread did not happen"],
         "inputs": ["Inspected evidence + gate rows so far"],
-        "outputs": ["Gate row (ALBERT) with --verbatim decision"],
-        "gates": ["ALBERT (last, where reserved); CARRIE only for method "
+        "outputs": ["Gate row (HUMAN) with --verbatim decision"],
+        "gates": ["HUMAN (last, where reserved); LEAD only for method "
                   "sign-off / before-v4"],
-        "lifecycle": ["gate --gate ALBERT --verbatim \"<decision>\""],
+        "lifecycle": ["gate --gate HUMAN --verbatim \"<decision>\""],
         "soul_block": (
             "Gatekeeper (human final gate): canon, method, visual "
             "approval, batch, promotion, spending, and merge are yours "
             "alone. Decide only from inspected evidence; record the "
-            "ALBERT gate row with the decision word-for-word. Nothing "
+            "HUMAN gate row with the decision word-for-word. Nothing "
             "promotes, batches, or merges before your gate passes."),
     },
     "router": {
@@ -2290,8 +2290,8 @@ def novice_topology():
         "gate_separation": [
             "Worker pass produces evidence only; it never records a gate.",
             "Inspector pass re-checks the actual files/hashes and records "
-            "the MICA gate — a different pass, even on the same model.",
-            "Human final gate (ALBERT) is a person; no seat self-approves.",
+            "the REVIEWER gate — a different pass, even on the same model.",
+            "Human final gate (HUMAN) is a person; no seat self-approves.",
             "Same-model self-checking is evidence, not a gate.",
         ],
         "human_final_gate": True,
@@ -2311,7 +2311,7 @@ def novice_topology():
             "6. Write the first ticket from `ticket schema`; run "
             "`ticket lint --file <ticket>` until ok:true",
             "7. add-ticket -> claim -> checkpoint --require-lease -> "
-            "evidence add -> gate MICA -> stop at the human final gate",
+            "evidence add -> gate REVIEWER -> stop at the human final gate",
         ],
         "license": "Apache-2.0 (see LICENSE / NOTICE)",
     }
@@ -2363,7 +2363,7 @@ PRESETS = {
                       "gate."},
             {"seat_id": "(human person)", "role": "gatekeeper",
              "model_tier": "none",
-             "notes": "Final gate is a person, not a seat — ALBERT, "
+             "notes": "Final gate is a person, not a seat — HUMAN, "
                       "word-for-word --verbatim."},
         ],
         "soul_blocks": ["worker", "decomposer", "inspector",
@@ -2372,10 +2372,10 @@ PRESETS = {
         "gate_policy": [
             "Worker pass produces evidence only; it never records a gate.",
             "Inspector pass re-checks actual files/hashes from disk and "
-            "records MICA first — a different pass even on the same model; "
+            "records REVIEWER first — a different pass even on the same model; "
             "same-model self-checking is evidence, not a gate.",
-            "Human final gate (ALBERT) is a person; no seat self-approves. "
-            "CARRIE method sign-off only before a v4 attempt.",
+            "Human final gate (HUMAN) is a person; no seat self-approves. "
+            "LEAD method sign-off only before a v4 attempt.",
             "Stop at the named gate; one deliverable per ticket.",
         ],
         "hardware_model": {
@@ -2401,7 +2401,7 @@ PRESETS = {
             "5. python kranial.py roles topology --mode solo",
             "6. First ticket: ticket schema -> ticket lint until ok:true, "
             "then claim -> checkpoint --require-lease -> evidence add -> "
-            "MICA gate -> stop at the human final gate",
+            "REVIEWER gate -> stop at the human final gate",
         ],
         "upgrade": {"to": "small", "how": "Keep the solo seat as `worker`; "
                     "`agent add` a decomposer (strongest model) and an "
@@ -2421,7 +2421,7 @@ PRESETS = {
                     "it only when a verbatim pass-through with no "
                     "judgement is genuinely needed.",
         "seats_roles": [
-            {"seat_id": "<lead, e.g. Carrie>", "role": "decomposer",
+            {"seat_id": "<lead, e.g. lead>", "role": "decomposer",
              "model_tier": "strongest (12-20 GiB: Qwen3-14B; >=20 GiB: "
                            "Qwen3-32B)",
              "notes": "Decomposes intent into atomic tickets, signs off "
@@ -2431,15 +2431,15 @@ PRESETS = {
                            "loaded sequentially",
              "notes": "Exactly one ticket at a time; evidence, not "
                       "approval."},
-            {"seat_id": "<inspector, e.g. Mica>", "role": "inspector",
+            {"seat_id": "<inspector, e.g. reviewer>", "role": "inspector",
              "model_tier": "different or stronger than the worker's "
                            "preferred; same model only with independent "
                            "evidence re-read",
-             "notes": "Records MICA first on every ticket; never fixes "
+             "notes": "Records REVIEWER first on every ticket; never fixes "
                       "inside an inspection."},
             {"seat_id": "(human person)", "role": "gatekeeper",
              "model_tier": "none",
-             "notes": "Final gate is a person — ALBERT, word-for-word."},
+             "notes": "Final gate is a person — HUMAN, word-for-word."},
         ],
         "soul_blocks": ["decomposer", "worker", "inspector",
                         "router (only if the router seat is added)",
@@ -2447,10 +2447,10 @@ PRESETS = {
         "gate_policy": [
             "Gate separation by seat: the producing worker never records "
             "the gate that accepts its evidence.",
-            "MICA first — recorded by the inspector seat from actual "
+            "REVIEWER first — recorded by the inspector seat from actual "
             "files/hashes/diffs, not the worker's summary; REJECTED names "
             "the exact failed check (<=3 surgical retries).",
-            "CARRIE method sign-off before any v4 attempt; ALBERT final "
+            "LEAD method sign-off before any v4 attempt; HUMAN final "
             "for canon, method, visual approval, batch, promotion, "
             "spending, merge. Human final gate is never self-recorded.",
             "Router, when present, records no gate — routing is not a "
@@ -2482,7 +2482,7 @@ PRESETS = {
             "before the first ticket)",
             "5. First ticket: ticket schema -> ticket lint until "
             "ok:true; run claim -> checkpoint --require-lease -> "
-            "evidence add -> MICA (inspector) -> stop at ALBERT",
+            "evidence add -> REVIEWER (inspector) -> stop at HUMAN",
         ],
         "upgrade": {"to": "large", "how": "Keep all three seats and their "
                     "roles. Add a router seat (optional) and one "
@@ -2506,7 +2506,7 @@ PRESETS = {
                     "specialisation lives in the seat_id and its ticket "
                     "recipe, not in new roles.",
         "seats_roles": [
-            {"seat_id": "<lead, e.g. Carrie>", "role": "decomposer",
+            {"seat_id": "<lead, e.g. lead>", "role": "decomposer",
              "model_tier": "strongest (>=20 GiB: Qwen3-32B Q4_K_M)",
              "notes": "Decomposition, method sign-off before v4, final "
                       "QA coordination. No bulk production work."},
@@ -2521,9 +2521,9 @@ PRESETS = {
              "notes": "One lane, one ticket at a time; parallel lanes "
                       "only on distinct tickets, files, and VRAM "
                       "budgets."},
-            {"seat_id": "<inspector, e.g. Mica>", "role": "inspector",
+            {"seat_id": "<inspector, e.g. reviewer>", "role": "inspector",
              "model_tier": "different or stronger than each lane's worker",
-             "notes": "Records MICA first; never inspects its own lane's "
+             "notes": "Records REVIEWER first; never inspects its own lane's "
                       "output if it also works a lane."},
             {"seat_id": "<inspector-2, when lanes run concurrently>",
              "role": "inspector", "model_tier": "different or stronger "
@@ -2532,7 +2532,7 @@ PRESETS = {
                       "the producer of the evidence it accepts."},
             {"seat_id": "(human person)", "role": "gatekeeper",
              "model_tier": "none",
-             "notes": "Final gate is a person — ALBERT, word-for-word."},
+             "notes": "Final gate is a person — HUMAN, word-for-word."},
         ],
         "soul_blocks": ["decomposer", "router (if the seat is added)",
                         "worker (paste into every worker lane seat)",
@@ -2542,10 +2542,10 @@ PRESETS = {
             "Gate separation by seat and by evidence: the worker who "
             "produced evidence never records the gate that accepts it; "
             "an inspector never checks a lane it worked.",
-            "MICA first on every ticket, from actual files/hashes/diffs; "
+            "REVIEWER first on every ticket, from actual files/hashes/diffs; "
             "checker bots on the same model as the lane worker are "
             "evidence, not gates.",
-            "CARRIE method sign-off before any v4 attempt; ALBERT final "
+            "LEAD method sign-off before any v4 attempt; HUMAN final "
             "for canon, method, visual approval, batch, promotion, "
             "spending, merge — human final gate, never self-recorded.",
             "Parallelism is ticket-scoped: distinct tickets, distinct "
@@ -2582,7 +2582,7 @@ PRESETS = {
             "4. python kranial.py roles topology --mode large",
             "5. First tickets: one per lane, ticket lint until "
             "ok:true; claim -> checkpoint --require-lease -> evidence "
-            "add -> MICA (non-producer inspector) -> stop at ALBERT",
+            "add -> REVIEWER (non-producer inspector) -> stop at HUMAN",
         ],
         "upgrade": {"to": "custom", "how": "Freeze the large topology "
                     "and remap freely: `roles topology --mode custom` "
@@ -2609,7 +2609,7 @@ PRESETS = {
              "model_tier": "unchanged — only the role column is proposed",
              "notes": "A stored role already naming a contract stands; "
                       "decomp*/orchestrat* -> decomposer, inspect*/qa -> "
-                      "inspector, gate*/albert -> gatekeeper, rout* -> "
+                      "inspector, gate*/human -> gatekeeper, rout* -> "
                       "router, otherwise worker."},
             {"seat_id": "(human person)", "role": "gatekeeper",
              "model_tier": "none",
@@ -2621,8 +2621,8 @@ PRESETS = {
                         "mapped)"],
         "gate_policy": [
             "Same structural gates as every preset: producer never "
-            "records the accepting gate; MICA first; CARRIE before v4; "
-            "human ALBERT final, word-for-word.",
+            "records the accepting gate; REVIEWER first; LEAD before v4; "
+            "human HUMAN final, word-for-word.",
             "Apply is gated: default / --dry-run prints the diff only; "
             "--confirm writes; --dry-run with --confirm is an error. "
             "The diff you confirm is the diff that is written, and the "
@@ -2688,11 +2688,11 @@ def _propose_role(row):
     if current.lower() in ROLE_CONTRACTS:
         return current.lower()
     hay = f"{current} {row.get('display_name') or ''}".lower()
-    if any(k in hay for k in ("decomp", "orchestrat", "carrie")):
+    if any(k in hay for k in ("decomp", "orchestrat", "lead")):
         return "decomposer"
     if any(k in hay for k in ("inspect", "qa", "check")):
         return "inspector"
-    if any(k in hay for k in ("gate", "albert", "human")):
+    if any(k in hay for k in ("gate", "human", "human")):
         return "gatekeeper"
     if "rout" in hay:
         return "router"
@@ -2874,17 +2874,17 @@ def cmd_roles_apply(args):
 
 def cmd_ticket_schema(args):
     template = ["[T-XXX] [Assignee: <seat>]",
-                "- Attempt: <v1 initial | v2/v3 Mica correction retry | "
-                "v4 after Carrie method sign-off>",
-                "- Working folder: <D:\\Agents\\Shared\\jobs\\YYYY-MM-DD\\<ticket-id>\\>",
+                "- Attempt: <v1 initial | v2/v3 reviewer correction retry | "
+                "v4 after lead method sign-off>",
+                "- Working folder: <shared/jobs/YYYY-MM-DD/<ticket-id>/>",
                 "- Inputs: <exact paths>",
                 "- Deliverable: <exact file path(s)>",
                 "- Constraints: <schema, method, scope rules>",
                 "- Prior failures: <none, or exact failure modes + evidence paths>",
                 "- Must remain unchanged: <approved parts, or none>",
                 "- Acceptance Check: <exact CLI command or evidence>",
-                "- Gate: <return to Mica inspection | Albert gate | "
-                "Carrie method sign-off | stop>"]
+                "- Gate: <return to reviewer inspection | human gate | "
+                "lead method sign-off | stop>"]
     data = {"fields": [label for label, _ in TICKET_FIELDS],
             "template": "\n".join(template)}
     if args.json:
@@ -2917,7 +2917,7 @@ def cmd_ticket_lint(args):
 def build_parser():
     p = argparse.ArgumentParser(description="kranial alpha CLI")
     p.add_argument("--db", default=None,
-                   help="DB path (--db > $KRANIAL_DB > $TRANSCENDENCE_DB > config db "
+                   help="DB path (--db > $KRANIAL_DB > $KRANIAL_PROJECT_DB > config db "
                         "> <home>/data/kranial.sqlite)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
