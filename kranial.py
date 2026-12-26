@@ -14,7 +14,9 @@ D:\\Kranial\\data\\transcendence.sqlite), else config "db", else
     python kranial.py add-ticket --ticket T-XXX --assignee Sherry
     python kranial.py claim --ticket T-XXX --holder Sherry
     python kranial.py heartbeat --ticket T-XXX --holder Sherry
-    python kranial.py checkpoint --ticket T-XXX --holder Sherry --state-json '{...}'
+    python kranial.py release --ticket T-XXX --holder Sherry
+    python kranial.py close --ticket T-XXX --holder Sherry --outcome PASS
+    python kranial.py checkpoint --ticket T-XXX --holder Sherry --state-json '{...}' [--require-lease]
     python kranial.py resume --ticket T-XXX
     python kranial.py evidence add --ticket T-XXX --path <p> --kind report
     python kranial.py gate --ticket T-XXX --gate ALBERT --inspector Albert --outcome APPROVED
@@ -1814,15 +1816,32 @@ def cmd_dashboard(args):
 
 
 def cmd_add_ticket(args):
+    # Single row per ticket id (design §2.1): re-registration updates the
+    # attempt progression in place — never a second row, never a duplicate
+    # error. created_date/assignee of the first registration stand; an
+    # explicit --attempt advances the row, an explicit --status updates it.
     with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "ticket")
         if conn.execute("SELECT 1 FROM ticket WHERE id = ?", (args.ticket,)).fetchone():
-            raise SystemExit(f"error: ticket already exists {args.ticket!r}")
+            sets, params = [], []
+            if args.attempt is not None:
+                sets.append("attempt = ?"); params.append(args.attempt)
+            if args.status is not None:
+                sets.append("status = ?"); params.append(args.status)
+            if sets:
+                conn.execute(f"UPDATE ticket SET {', '.join(sets)} WHERE id = ?",
+                             (*params, args.ticket))
+                conn.commit()
+                print(f"updated ticket {args.ticket} (single row): "
+                      f"{', '.join(f'{s.split(' = ')[0]}={v}' for s, v in zip(sets, params))}")
+            else:
+                print(f"ticket {args.ticket} already exists (single row, unchanged)")
+            return
         conn.execute(
             "INSERT INTO ticket (id, created_date, assignee, attempt, status)"
             " VALUES (?, ?, ?, ?, ?)",
             (args.ticket, args.created_date or now_sgt()[:10],
-             args.assignee, args.attempt, args.status))
+             args.assignee, args.attempt or "v1", args.status or "OPEN"))
         conn.commit()
     print(f"added ticket {args.ticket} for {args.assignee}")
 
@@ -1878,6 +1897,80 @@ def cmd_heartbeat(args):
     print(f"heartbeat {args.ticket} for {args.holder} until {expires}")
 
 
+def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None):
+    """Insert one canonical, hashed checkpoint row; returns (seq, digest)."""
+    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if seq is None:
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM checkpoint WHERE ticket_id = ?",
+            (ticket_id,)).fetchone()[0]
+    conn.execute(
+        "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (ticket_id, holder, seq, canonical, digest, now_sgt()))
+    return seq, digest
+
+
+def cmd_release(args):
+    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    with db_conn(_resolve_db(args)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "lease")
+        cur = _active_lease(conn, args.ticket)
+        if not cur or cur["holder"] != args.holder:
+            raise SystemExit(f"error: {args.ticket} not leased by {args.holder}")
+        conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                     (_fmt_iso(at), cur["id"]))
+        conn.commit()
+    print(f"released {args.ticket} by {args.holder} at {_fmt_iso(at)}")
+
+
+def cmd_close(args):
+    """Atomic close (design §2.6): final 'done' checkpoint + ticket status/
+    gate/closed_date update + lease release, in one transaction.
+    Guards: holder must hold an unexpired lease, a checkpoint must already
+    exist, and at least one gate row must be recorded."""
+    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    with db_conn(_resolve_db(args)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "lease")
+        _require_table(conn, "checkpoint")
+        cur = _active_lease(conn, args.ticket)
+        if not cur or cur["holder"] != args.holder:
+            raise SystemExit(f"error: {args.ticket} not leased by {args.holder}")
+        if datetime.fromisoformat(cur["expires_at"]) <= at:
+            raise SystemExit(f"error: lease for {args.ticket} expired at {cur['expires_at']}")
+        if not conn.execute("SELECT 1 FROM checkpoint WHERE ticket_id = ?",
+                            (args.ticket,)).fetchone():
+            raise SystemExit(f"error: {args.ticket} has no checkpoint — checkpoint first")
+        last_gate = conn.execute(
+            "SELECT gate FROM ticket_gate WHERE ticket_id = ? ORDER BY id DESC LIMIT 1",
+            (args.ticket,)).fetchone()
+        if not last_gate:
+            raise SystemExit(f"error: {args.ticket} has no gate row — record a gate first")
+        if bool(args.state_file) == bool(args.state_json):
+            state = {"stage": "done", "outcome": args.outcome, "holder": args.holder}
+        else:
+            raw = (Path(args.state_file).read_text(encoding="utf-8")
+                   if args.state_file else args.state_json)
+            try:
+                state = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"error: state is not JSON: {exc}")
+            state.setdefault("stage", "done")
+            state.setdefault("outcome", args.outcome)
+        seq, digest = _write_checkpoint(conn, args.ticket, args.holder, state)
+        conn.execute(
+            "UPDATE ticket SET status = ?, gate = ?, closed_date = ? WHERE id = ?",
+            (args.outcome, last_gate["gate"], _fmt_iso(at)[:10], args.ticket))
+        conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                     (_fmt_iso(at), cur["id"]))
+        conn.commit()
+    print(f"closed {args.ticket} outcome={args.outcome} gate={last_gate['gate']} "
+          f"checkpoint seq={seq} sha256={digest} lease released")
+
+
 def cmd_checkpoint(args):
     if bool(args.state_file) == bool(args.state_json):
         raise SystemExit("error: exactly one of --state-file / --state-json is required")
@@ -1887,20 +1980,21 @@ def cmd_checkpoint(args):
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"error: state is not JSON: {exc}")
-    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
-        seq = args.seq
-        if seq is None:
-            seq = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM checkpoint WHERE ticket_id = ?",
-                (args.ticket,)).fetchone()[0]
-        conn.execute(
-            "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (args.ticket, args.holder, seq, canonical, digest, now_sgt()))
+        if args.require_lease:
+            _require_table(conn, "lease")
+            cur = _active_lease(conn, args.ticket)
+            if not cur or cur["holder"] != args.holder:
+                raise SystemExit(
+                    f"error: --require-lease: {args.ticket} not leased by {args.holder}")
+            if datetime.fromisoformat(cur["expires_at"]) <= datetime.now(SGT):
+                raise SystemExit(
+                    f"error: --require-lease: lease for {args.ticket} "
+                    f"expired at {cur['expires_at']}")
+        seq, digest = _write_checkpoint(conn, args.ticket, args.holder, parsed,
+                                        seq=args.seq)
         conn.commit()
     print(f"checkpoint seq={seq} for {args.ticket} sha256={digest}")
 
@@ -1926,16 +2020,30 @@ def cmd_resume(args):
 
 
 def cmd_evidence_add(args):
+    # bytes/sha256 are computed from the file itself (design §2.4); caller-
+    # supplied values, when given, are validated against the computed ones.
+    path = Path(args.path)
+    if not path.is_file():
+        raise SystemExit(f"error: evidence path is not a file: {args.path}")
+    computed_bytes = path.stat().st_size
+    computed_sha = _sha256_file(path)
+    if args.bytes is not None and args.bytes != computed_bytes:
+        raise SystemExit(
+            f"error: --bytes {args.bytes} != computed {computed_bytes} for {args.path}")
+    if args.sha256 is not None and args.sha256.lower() != computed_sha:
+        raise SystemExit(
+            f"error: --sha256 {args.sha256} != computed {computed_sha} for {args.path}")
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         conn.execute(
             "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256, width, height,"
             " opaque, bbox, in_repo, committed_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (args.ticket, args.path, args.kind, args.bytes, args.sha256,
+            (args.ticket, args.path, args.kind, computed_bytes, computed_sha,
              args.width, args.height, args.opaque, args.bbox,
              1 if args.in_repo else 0, args.committed_sha))
         conn.commit()
-    print(f"evidence recorded for {args.ticket}: {args.path}")
+    print(f"evidence recorded for {args.ticket}: {args.path} "
+          f"bytes={computed_bytes} sha256={computed_sha}")
 
 
 def cmd_gate(args):
@@ -2063,9 +2171,11 @@ def build_parser():
     a = sub.add_parser("add-ticket"); a.set_defaults(fn=cmd_add_ticket)
     a.add_argument("--ticket", required=True); a.add_argument("--assignee", required=True)
     a.add_argument("--created-date", help="YYYY-MM-DD (default: today, SGT)")
-    a.add_argument("--attempt", default="v1", choices=["v1", "v2", "v3", "v4"])
-    a.add_argument("--status", default="OPEN",
-                   choices=["OPEN", "PASS", "FAIL", "BLOCKED", "HOLD"])
+    a.add_argument("--attempt", choices=["v1", "v2", "v3", "v4"],
+                   help="new ticket: default v1; re-registration: advance the single row")
+    a.add_argument("--status",
+                   choices=["OPEN", "PASS", "FAIL", "BLOCKED", "HOLD"],
+                   help="new ticket: default OPEN; re-registration: update the single row")
 
     a = sub.add_parser("claim"); a.set_defaults(fn=cmd_claim)
     a.add_argument("--ticket", required=True)
@@ -2083,9 +2193,19 @@ def build_parser():
                    help="default: $KRANIAL_LEASE_TTL_SECONDS > config > 900")
     a.add_argument("--at")
 
+    a = sub.add_parser("release"); a.set_defaults(fn=cmd_release)
+    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--at")
+
+    a = sub.add_parser("close"); a.set_defaults(fn=cmd_close)
+    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--outcome", required=True, choices=["PASS", "FAIL", "BLOCKED"])
+    a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--at")
+
     a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
     a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--seq", type=int)
+    a.add_argument("--require-lease", action="store_true")
 
     a = sub.add_parser("resume"); a.set_defaults(fn=cmd_resume)
     a.add_argument("--ticket", required=True)

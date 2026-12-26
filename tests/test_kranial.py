@@ -84,12 +84,18 @@ class KranialTests(unittest.TestCase):
                       "--created-date", "2026-12-26", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("added ticket T-K2", res.stdout)
-        self.assertNotEqual(run_cli("add-ticket", "--ticket", "T-K2",
-                                    "--assignee", "Sherry", db=self.db).returncode, 0)
+        # Single row per id: re-registration advances attempt in place.
+        res = run_cli("add-ticket", "--ticket", "T-K2", "--assignee", "Sherry",
+                      "--attempt", "v2", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("single row", res.stdout)
+        with k.db_conn(self.db) as conn:
+            rows = conn.execute("SELECT attempt FROM ticket WHERE id = 'T-K2'").fetchall()
+        self.assertEqual([(r[0],) for r in rows], [("v2",)])
         with k.db_conn(self.db) as conn:
             row = conn.execute("SELECT assignee, attempt, status FROM ticket"
                                " WHERE id = 'T-K2'").fetchone()
-        self.assertEqual(tuple(row), ("Sherry", "v1", "OPEN"))
+        self.assertEqual(tuple(row), ("Sherry", "v2", "OPEN"))
         self.assertEqual(run_cli("claim", "--ticket", "T-K2", "--holder", "Sherry",
                                  db=self.db).returncode, 0)
         state = {"step": 1, "status": "claimed"}
@@ -103,11 +109,25 @@ class KranialTests(unittest.TestCase):
         self.assertEqual(m.group(1), expected)
 
     def test_evidence_add_gate_precedents(self):
+        import hashlib
         k.migrate(self.db)
         self._seed_ticket()
-        self.assertEqual(run_cli("evidence", "add", "--ticket", "T-K1",
-                                 "--path", "report.md", "--kind", "report",
-                                 db=self.db).returncode, 0)
+        evidence_file = Path(self.tmp.name) / "report.md"
+        evidence_file.write_bytes(b"evidence bytes\n")
+        self.assertNotEqual(run_cli("evidence", "add", "--ticket", "T-K1",
+                                    "--path", str(Path(self.tmp.name) / "missing.md"),
+                                    "--kind", "report", db=self.db).returncode, 0)
+        res = run_cli("evidence", "add", "--ticket", "T-K1",
+                      "--path", str(evidence_file), "--kind", "report", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with k.db_conn(self.db) as conn:
+            row = conn.execute("SELECT bytes, sha256 FROM evidence"
+                               " WHERE ticket_id = 'T-K1'").fetchone()
+        self.assertEqual(tuple(row), (evidence_file.stat().st_size,
+                                      hashlib.sha256(b"evidence bytes\n").hexdigest()))
+        self.assertNotEqual(run_cli("evidence", "add", "--ticket", "T-K1",
+                                    "--path", str(evidence_file), "--kind", "report",
+                                    "--bytes", "999", db=self.db).returncode, 0)
         self.assertEqual(run_cli("gate", "--ticket", "T-K1", "--gate", "ALBERT",
                                  "--inspector", "Albert", "--outcome", "APPROVED",
                                  db=self.db).returncode, 0)
@@ -666,6 +686,78 @@ class DefaultsTests(unittest.TestCase):
             lease = conn.execute("SELECT * FROM lease").fetchone()
         self.assertEqual(lease["holder"], "CfgHolder")
         self.assertEqual(lease["expires_at"], "2026-12-26T13:00:00+08:00")
+
+
+class Phase0Tests(unittest.TestCase):
+    """T-KRANIAL-DOGFOOD-PHASE0: release / close / --require-lease."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket (id, created_date, assignee)"
+                         " VALUES ('T-P0', '2026-12-26', 'Sherry')")
+            conn.commit()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _claim(self, holder="Sherry"):
+        return run_cli("claim", "--ticket", "T-P0", "--holder", holder, db=self.db)
+
+    def _checkpoint(self, *extra):
+        return run_cli("checkpoint", "--ticket", "T-P0", "--holder", "Sherry",
+                       "--state-json", '{"stage": "work"}', *extra, db=self.db)
+
+    def test_release_holder_only(self):
+        self.assertEqual(self._claim().returncode, 0)
+        self.assertNotEqual(run_cli("release", "--ticket", "T-P0",
+                                    "--holder", "Carrie", db=self.db).returncode, 0)
+        self.assertEqual(run_cli("release", "--ticket", "T-P0",
+                                 "--holder", "Sherry", db=self.db).returncode, 0)
+        with k.db_conn(self.db) as conn:
+            self.assertIsNotNone(conn.execute(
+                "SELECT released_at FROM lease WHERE ticket_id = 'T-P0'").fetchone()[0])
+        self.assertEqual(self._claim("Carrie").returncode, 0)
+
+    def test_checkpoint_require_lease(self):
+        self.assertNotEqual(self._checkpoint("--require-lease").returncode, 0)
+        self.assertEqual(self._claim().returncode, 0)
+        self.assertNotEqual(run_cli("checkpoint", "--ticket", "T-P0", "--holder", "Carrie",
+                                    "--state-json", '{"stage": "x"}', "--require-lease",
+                                    db=self.db).returncode, 0)
+        self.assertEqual(self._checkpoint("--require-lease").returncode, 0)
+        self.assertEqual(run_cli("checkpoint", "--ticket", "T-P0", "--holder", "Carrie",
+                                 "--state-json", '{"stage": "x"}',
+                                 db=self.db).returncode, 0)
+
+    def test_close_guards_and_atomic(self):
+        self.assertEqual(self._claim().returncode, 0)
+        self.assertNotEqual(run_cli("close", "--ticket", "T-P0", "--holder", "Sherry",
+                                    "--outcome", "PASS", db=self.db).returncode, 0)
+        self.assertEqual(self._checkpoint().returncode, 0)
+        self.assertNotEqual(run_cli("close", "--ticket", "T-P0", "--holder", "Sherry",
+                                    "--outcome", "PASS", db=self.db).returncode, 0)
+        self.assertEqual(run_cli("gate", "--ticket", "T-P0", "--gate", "ALBERT",
+                                 "--inspector", "Albert", "--outcome", "APPROVED",
+                                 db=self.db).returncode, 0)
+        res = run_cli("close", "--ticket", "T-P0", "--holder", "Sherry",
+                      "--outcome", "PASS", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with k.db_conn(self.db) as conn:
+            row = conn.execute("SELECT status, gate, closed_date FROM ticket"
+                               " WHERE id = 'T-P0'").fetchone()
+            self.assertEqual(tuple(row)[:2], ("PASS", "ALBERT"))
+            self.assertTrue(row[2])
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM lease WHERE ticket_id = 'T-P0'"
+                " AND released_at IS NULL").fetchone()[0], 0)
+            last = conn.execute(
+                "SELECT state_json FROM checkpoint WHERE ticket_id = 'T-P0'"
+                " ORDER BY seq DESC LIMIT 1").fetchone()[0]
+            self.assertEqual(json.loads(last)["stage"], "done")
+        self.assertEqual(self._claim().returncode, 0)
 
 
 if __name__ == "__main__":

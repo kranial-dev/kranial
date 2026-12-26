@@ -63,10 +63,21 @@ python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
 python kranial.py resume --ticket T-EXAMPLE-1
 
 # 8. Record evidence and a gate decision (gate and inspector names are yours)
+#    evidence add computes bytes/sha256 from the file itself and fails on a
+#    missing path; caller-supplied --bytes/--sha256 are validated, not trusted.
 python kranial.py evidence add --ticket T-EXAMPLE-1 --path report.md --kind report
 python kranial.py gate --ticket T-EXAMPLE-1 --gate REVIEW --inspector alice --outcome APPROVED
 
-# 9. Search recorded precedents
+# 9. Release the lease early, or close atomically once gated:
+#    close writes a final stage:"done" checkpoint, sets ticket
+#    status/gate/closed_date from the latest gate row, and releases the
+#    lease — guarded on holding an unexpired lease, a prior checkpoint,
+#    and at least one gate row. checkpoint --require-lease rejects
+#    non-holder / expired-lease checkpoints.
+python kranial.py release --ticket T-EXAMPLE-1 --holder alice
+python kranial.py close --ticket T-EXAMPLE-1 --holder alice --outcome PASS
+
+# 10. Search recorded precedents
 python kranial.py precedents "lease"
 ```
 
@@ -241,6 +252,29 @@ python kranial.py dashboard [--out FILE] [--json] [--limit N]
 ```sh
 python -m unittest discover -s tests   # from the repo root
 ```
+
+## Dogfood lifecycle (Phase 0, T-KRANIAL-DOGFOOD-PHASE0)
+
+- **Pinned invocation:** `python <kranial.py> --db D:\Kranial\data\transcendence.sqlite <command> …`
+  where `<kranial.py>` is this repo's root `kranial.py` on `main`
+  (currently checked out at
+  `D:\Agents\Shared\jobs\2026-12-26\T-KRANIAL-LIFECYCLE\kranial\kranial.py`).
+  Tickets pin this exact path (AGENTS.md §3.1). Note: `connect()` opens the
+  DB read-write (WAL) — for read-only inspection of the live DB use
+  `mode=ro&immutable=1` via sqlite3 directly.
+- **Single row per ticket id:** `add-ticket` on an existing id advances
+  `attempt` (and `status`, if given) in place; it never inserts a second row.
+- **`checkpoint --require-lease`** rejects a checkpoint from a non-holder or
+  an expired lease (without the flag, holder discipline is by convention).
+- **`release --ticket --holder`** frees the lease for re-claim; **`close`**
+  is the atomic end of the dogfood design §2.6 (final checkpoint +
+  status/gate/closed_date + lease release).
+- **Path proposal (for Albert/Carrie, not yet applied):** promote to
+  `tools/script/kranial.py` + `tools/script/migrations/` in
+  `github.com/Alauzhen/transcendence` so dogfood tickets pin one stable
+  committed path instead of a job-folder checkout. `SQL_DIR` is already
+  `Path(__file__).parent / "migrations"`, so the move is a relocation only.
+  Until then, tickets pin the exact job-folder path above.
 
 ## License
 
