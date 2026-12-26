@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """kranial — alpha CLI: leases, checkpoints, resume over the SQLite ledger.
 
-Stdlib only. DB path: --db, else $KRANIAL_DB, else $TRANSCENDENCE_DB,
-else ~/.kranial/transcendence.sqlite. No other defaults are assumed.
+Stdlib only. Fresh-install layout (all overridable, see README
+"Fresh install"): home ~/.kranial (Windows: %USERPROFILE%\\.kranial),
+config.json pointer at the home root, DB at data/kranial.sqlite
+(per-project data/<project>.sqlite), shared/jobs/YYYY-MM-DD/<ticket>/,
+backups/ and archives/. DB path resolution: --db, else $KRANIAL_DB,
+else $TRANSCENDENCE_DB (adopt an existing DB, e.g.
+D:\\Kranial\\data\\transcendence.sqlite), else config "db", else
+<home>/data/kranial.sqlite. No Transcendence-specific fresh defaults.
 
     python kranial.py migrate
     python kranial.py add-ticket --ticket T-XXX --assignee Sherry
@@ -41,6 +47,7 @@ idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 
 import argparse
+import getpass
 import hashlib
 import html
 import json
@@ -75,9 +82,11 @@ PROBE_TIMEOUT_SECONDS = 2.0
 
 
 def default_db_path() -> Path:
+    """Fresh-install DB: generic data/kranial.sqlite under the home.
+    $TRANSCENDENCE_DB is kept only as an adopt-existing override."""
     return Path(os.environ.get("KRANIAL_DB")
                 or os.environ.get("TRANSCENDENCE_DB")
-                or Path.home() / ".kranial" / "transcendence.sqlite")
+                or Path.home() / ".kranial" / "data" / "kranial.sqlite")
 
 
 def now_sgt() -> str:
@@ -142,16 +151,119 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _config_home(home) -> Path:
-    return Path(home) if home else Path.home() / ".kranial"
+def _config_home(home=None, env=None) -> Path:
+    """Home resolution: CLI --home > $KRANIAL_HOME > ~/.kranial
+    (Windows: %USERPROFILE%\\.kranial)."""
+    env = os.environ if env is None else env
+    return Path(home) if home else Path(env.get("KRANIAL_HOME")
+                                        or Path.home() / ".kranial")
 
 
-def default_config(db: Path) -> dict:
-    return {"version": 1, "db": str(db),
-            "lease_ttl_seconds": 900,
-            "backup_dir": str(db.parent / "backup"),
-            "archive_dir": str(db.parent / "archives"),
-            "gate": "ALBERT", "python_min": "3.10"}
+def project_db_path(home, project: str) -> Path:
+    """Per-project DB under <home>/data/<project>.sqlite. Project names
+    are reduced to a single safe path segment."""
+    if Path(project).name != project or project in ("", ".", ".."):
+        raise ValueError(f"invalid project name: {project!r}")
+    name = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in project).strip("-_.")
+    if not name:
+        raise ValueError(f"invalid project name: {project!r}")
+    return _config_home(home) / "data" / f"{name}.sqlite"
+
+
+def _default_holder() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:
+        return os.environ.get("USER") or os.environ.get("USERNAME") or "unknown"
+
+
+def layout_dirs(home: Path, db: Path) -> dict[str, Path]:
+    """Directories a fresh install scaffolds. The DB's parent (data/ for
+    the default, or an adopted DB's own folder) is included so setup can
+    create it without moving anything."""
+    home = Path(home)
+    shared = home / "shared"
+    return {
+        "home": home,
+        "data": Path(db).parent,
+        "shared": shared,
+        "jobs": shared / "jobs",
+        "jobs_today": shared / "jobs" / now_sgt()[:10],
+        "backups": home / "backups",
+        "archives": home / "archives",
+    }
+
+
+def load_config(home=None, env=None) -> dict:
+    """<home>/config.json as a dict; {} when absent or unparseable."""
+    path = _config_home(home, env) / "config.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def default_config(home: Path, db: Path) -> dict:
+    """Generic fresh-install defaults. No project-specific paths: the DB
+    is <home>/data/kranial.sqlite unless --db/env/config adopts another
+    (e.g. D:\\Kranial\\data\\transcendence.sqlite via $TRANSCENDENCE_DB)."""
+    home = Path(home)
+    return {
+        "version": 1,
+        "home": str(home),
+        "db": str(db),
+        "data_dir": str(Path(db).parent),
+        "shared_dir": str(home / "shared"),
+        "jobs_dir": str(home / "shared" / "jobs"),
+        "backup_dir": str(home / "backups"),
+        "archive_dir": str(home / "archives"),
+        "default_holder": _default_holder(),
+        "lease_ttl_seconds": 900,
+        "heartbeat_threshold_minutes": 30,
+        "age_threshold_hours": 24,
+        "dashboard_out": str(home / "dashboard.html"),
+        "gate": "ALBERT",
+        "python_min": "3.10",
+    }
+
+
+def resolve_setting(name, explicit=None, env_name=None, config=None, default=None,
+                    env=None, cast=None):
+    """Precedence: explicit CLI arg > env var > config key > built-in default.
+    Empty strings count as unset; cast failures fall through to the next source."""
+    env = os.environ if env is None else env
+    for value in (explicit,
+                  env.get(env_name) if env_name else None,
+                  (config or {}).get(name)):
+        if value is None or value == "":
+            continue
+        if cast is not None:
+            try:
+                return cast(value)
+            except (TypeError, ValueError):
+                continue
+        return value
+    return default
+
+
+def _config_for_args(args) -> dict:
+    return load_config(getattr(args, "home", None))
+
+
+def _resolve_db(args) -> Path:
+    """DB resolution: --db > $KRANIAL_DB > $TRANSCENDENCE_DB > config "db"
+    > <home>/data/kranial.sqlite (fresh, generic)."""
+    home = _config_home(getattr(args, "home", None))
+    value = resolve_setting("db", explicit=getattr(args, "db", None),
+                            env_name="KRANIAL_DB", config={})
+    if value:
+        return Path(value)
+    # $TRANSCENDENCE_DB kept as adopt-existing override only.
+    if os.environ.get("TRANSCENDENCE_DB"):
+        return Path(os.environ["TRANSCENDENCE_DB"])
+    value = load_config(home).get("db")
+    return Path(value) if value else home / "data" / "kranial.sqlite"
 
 
 def detect_stack(db=None, home=None, which=shutil.which, fetcher=None,
@@ -345,7 +457,7 @@ def _detect_layers(which=shutil.which, fetcher=_probe_http, env=None,
 
 
 def cmd_detect(args):
-    info = detect_stack(db=args.db, home=args.home)
+    info = detect_stack(db=_resolve_db(args), home=args.home)
     if args.json:
         print(json.dumps(info, indent=2))
     else:
@@ -367,20 +479,48 @@ def cmd_detect(args):
 
 def cmd_setup(args):
     home = _config_home(args.home)
-    db = Path(args.db) if args.db != str(default_db_path()) else home / "transcendence.sqlite"
-    if args.dry_run:
-        print(f"would create dir: {home}")
-        print(f"would write config: {home / 'config.json'} (defaults, db={db})")
-        print(f"would migrate db: {db}")
-        return
-    home.mkdir(parents=True, exist_ok=True)
+    # --db / env / existing config all win over the fresh generic default;
+    # setup never moves or renames an existing (adopted) DB.
+    db = _resolve_db(args)
+    dirs = layout_dirs(home, db)
     config_path = home / "config.json"
-    if config_path.exists() and not args.force:
-        print(f"config exists (use --force to overwrite): {config_path}")
+    existing = load_config(home) if config_path.exists() else {}
+    defaults = default_config(home, db)
+    if args.force or not existing:
+        merged = defaults
+        action = "write" if not existing else "rewrite (--force)"
     else:
-        config_path.write_text(json.dumps(default_config(db), indent=2) + "\n",
+        # Idempotent: preserve every set key, fill only unset defaults.
+        merged = {**defaults, **existing}
+        merged["db"] = str(db)
+        action = "fill missing defaults"
+    filled = [k for k, v in defaults.items()
+              if k not in existing and merged.get(k) == v] if not args.force else []
+    if args.dry_run:
+        for key, path in dirs.items():
+            print(f"would create dir: {path} [{key}]"
+                  + (" (exists)" if path.exists() else ""))
+        print(f"would {action} config: {config_path} (db={db})"
+              + (f" — fill: {', '.join(filled)}" if filled else ""))
+        print(f"would migrate db: {db} (adopted, no move)"
+              if db.exists() else f"would migrate db: {db} (new)")
+        return
+    for path in dirs.values():
+        path.mkdir(parents=True, exist_ok=True)
+    if args.force or not config_path.exists():
+        config_path.write_text(json.dumps(merged, indent=2) + "\n",
                                encoding="utf-8")
         print(f"wrote config: {config_path}")
+    elif filled:
+        config_path.write_text(json.dumps(merged, indent=2) + "\n",
+                               encoding="utf-8")
+        print(f"config updated (filled unset defaults: {', '.join(filled)}): "
+              f"{config_path}")
+    else:
+        print(f"config exists, all defaults set: {config_path}")
+    if args.no_migrate:
+        print(f"setup ok: home={home} db={db} (no-migrate; adopted as-is)")
+        return
     applied = migrate(db)
     print(f"setup ok: db={db} migrated={applied if applied else 'already up to date'}")
 
@@ -427,8 +567,10 @@ def _integrity(db: Path) -> tuple[bool, int]:
 
 
 def cmd_update(args):
-    db = Path(args.db)
-    backup_dir = Path(args.backup_dir) if args.backup_dir else db.parent / "backup"
+    db = _resolve_db(args)
+    backup_dir = Path(resolve_setting(
+        "backup_dir", explicit=args.backup_dir, env_name="KRANIAL_BACKUPS_DIR",
+        config=_config_for_args(args), default=str(db.parent / "backup")))
     if args.rollback:
         backup = _latest_backup(backup_dir)
         if backup is None:
@@ -483,10 +625,12 @@ def _table_counts(conn) -> dict[str, int]:
 
 
 def cmd_archive(args):
-    db = Path(args.db)
+    db = _resolve_db(args)
     if not db.exists():
         raise SystemExit(f"error: db missing: {db} — run setup/migrate first")
-    out_root = Path(args.out) if args.out else db.parent / "archives"
+    out_root = Path(resolve_setting(
+        "archive_dir", explicit=args.out, env_name="KRANIAL_ARCHIVES_DIR",
+        config=_config_for_args(args), default=str(db.parent / "archives")))
     dest = out_root / f"kranial-archive-{_stamp()}"
     if args.dry_run:
         print(f"would export {db} to {dest} (manifest, db copy, schema.sql, summary.json"
@@ -556,12 +700,12 @@ def _active_lease(conn, ticket_id):
 
 
 def cmd_migrate(args):
-    applied = migrate(Path(args.db))
+    applied = migrate(_resolve_db(args))
     print(f"migrated: {applied}" if applied else "already up to date")
 
 
 def cmd_status(args):
-    db = Path(args.db)
+    db = _resolve_db(args)
     if not db.exists():
         print(f"db: {db} (missing — run migrate)")
         return
@@ -610,7 +754,7 @@ def _agent_layers_from_args(args) -> dict:
 
 def cmd_agent_add(args):
     layers = _agent_layers_from_args(args)
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "agent_profile")
         # Merge layers with any stored record: a flagless layer keeps the
         # previous entry; a provided (user-confirmed) layer replaces it.
@@ -672,7 +816,7 @@ def _agent_rows(conn):
 
 
 def cmd_agent_list(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "agent_profile")
         rows = _agent_rows(conn)
     if args.json:
@@ -686,7 +830,7 @@ def cmd_agent_list(args):
 
 
 def cmd_agent_show(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "agent_profile")
         row = conn.execute("SELECT * FROM agent_profile WHERE seat_id = ?",
                            (args.seat_id,)).fetchone()
@@ -822,8 +966,8 @@ def capture_stack(db=None, home=None, which=shutil.which, fetcher=None,
 def cmd_stack_capture(args):
     overrides = {k: getattr(args, k) for k in
                  ("harness", "runtime", "endpoint", "engine", "model")}
-    snap = capture_stack(db=args.db, home=args.home, overrides=overrides)
-    with db_conn(Path(args.db)) as conn:
+    snap = capture_stack(db=_resolve_db(args), home=args.home, overrides=overrides)
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "stack_snapshot")
         cur = conn.execute(
             "INSERT INTO stack_snapshot (captured_at, hostname, os, cpu, ram_bytes,"
@@ -857,7 +1001,7 @@ def cmd_stack_capture(args):
 
 
 def cmd_stack_list(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "stack_snapshot")
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM stack_snapshot ORDER BY id DESC LIMIT ?",
@@ -884,7 +1028,7 @@ def cmd_stack_list(args):
 
 
 def cmd_stack_show(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "stack_snapshot")
         row = conn.execute("SELECT * FROM stack_snapshot WHERE id = ?",
                            (args.id,)).fetchone()
@@ -1240,12 +1384,23 @@ and that ticket's latest checkpoint. Stack columns show the v6 layered model
 
 
 def cmd_dashboard(args):
-    db = Path(args.db)
-    data = _dashboard_data(db, limit=args.limit,
-                           heartbeat_threshold_minutes=args.heartbeat_threshold_minutes,
-                           age_threshold_hours=args.age_threshold_hours,
-                           now_iso=args.now)
-    out = Path(args.out)
+    db = _resolve_db(args)
+    config = _config_for_args(args)
+    data = _dashboard_data(
+        db, limit=args.limit,
+        heartbeat_threshold_minutes=resolve_setting(
+            "heartbeat_threshold_minutes",
+            explicit=args.heartbeat_threshold_minutes,
+            env_name="KRANIAL_HEARTBEAT_THRESHOLD_MINUTES", config=config,
+            default=30, cast=int),
+        age_threshold_hours=resolve_setting(
+            "age_threshold_hours", explicit=args.age_threshold_hours,
+            env_name="KRANIAL_AGE_THRESHOLD_HOURS", config=config,
+            default=24, cast=int),
+        now_iso=args.now)
+    out = Path(resolve_setting("dashboard_out", explicit=args.out,
+                               env_name="KRANIAL_DASHBOARD_OUT", config=config,
+                               default="dashboard.html"))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(_render_dashboard(data), encoding="utf-8")
     if args.json:
@@ -1255,7 +1410,7 @@ def cmd_dashboard(args):
 
 
 def cmd_add_ticket(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "ticket")
         if conn.execute("SELECT 1 FROM ticket WHERE id = ?", (args.ticket,)).fetchone():
             raise SystemExit(f"error: ticket already exists {args.ticket!r}")
@@ -1270,12 +1425,18 @@ def cmd_add_ticket(args):
 
 def cmd_claim(args):
     at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
-    expires = _fmt_iso(at + timedelta(seconds=args.ttl_seconds))
-    with db_conn(Path(args.db)) as conn:
+    holder = args.holder or resolve_setting(
+        "default_holder", env_name="KRANIAL_DEFAULT_HOLDER",
+        config=_config_for_args(args), default=_default_holder())
+    ttl = resolve_setting("lease_ttl_seconds", explicit=args.ttl_seconds,
+                          env_name="KRANIAL_LEASE_TTL_SECONDS",
+                          config=_config_for_args(args), default=900, cast=int)
+    expires = _fmt_iso(at + timedelta(seconds=ttl))
+    with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "lease")
         cur = _active_lease(conn, args.ticket)
-        if cur and datetime.fromisoformat(cur["expires_at"]) > at and cur["holder"] != args.holder:
+        if cur and datetime.fromisoformat(cur["expires_at"]) > at and cur["holder"] != holder:
             raise SystemExit(
                 f"error: {args.ticket} leased by {cur['holder']} until {cur['expires_at']}")
         if cur:
@@ -1284,14 +1445,21 @@ def cmd_claim(args):
         conn.execute(
             "INSERT INTO lease (ticket_id, holder, acquired_at, heartbeat_at, expires_at)"
             " VALUES (?, ?, ?, ?, ?)",
-            (args.ticket, args.holder, _fmt_iso(at), _fmt_iso(at), expires))
+            (args.ticket, holder, _fmt_iso(at), _fmt_iso(at), expires))
         conn.commit()
-    print(f"claimed {args.ticket} for {args.holder} until {expires}")
+    print(f"claimed {args.ticket} for {holder} until {expires}")
 
 
 def cmd_heartbeat(args):
     at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
-    with db_conn(Path(args.db)) as conn:
+    args.holder = args.holder or resolve_setting(
+        "default_holder", env_name="KRANIAL_DEFAULT_HOLDER",
+        config=_config_for_args(args), default=_default_holder())
+    args.ttl_seconds = resolve_setting(
+        "lease_ttl_seconds", explicit=args.ttl_seconds,
+        env_name="KRANIAL_LEASE_TTL_SECONDS", config=_config_for_args(args),
+        default=900, cast=int)
+    with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "lease")
         cur = _active_lease(conn, args.ticket)
@@ -1317,7 +1485,7 @@ def cmd_checkpoint(args):
         raise SystemExit(f"error: state is not JSON: {exc}")
     canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
         seq = args.seq
@@ -1334,7 +1502,7 @@ def cmd_checkpoint(args):
 
 
 def cmd_resume(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
         lease = _active_lease(conn, args.ticket)
@@ -1354,7 +1522,7 @@ def cmd_resume(args):
 
 
 def cmd_evidence_add(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         conn.execute(
             "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256, width, height,"
@@ -1367,7 +1535,7 @@ def cmd_evidence_add(args):
 
 
 def cmd_gate(args):
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         conn.execute(
             "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
@@ -1388,7 +1556,7 @@ def _fts_query(query: str) -> str:
 def cmd_precedents(args):
     kinds = ("episode", "decision") if args.kind == "all" else (args.kind,)
     hits = []
-    with db_conn(Path(args.db)) as conn:
+    with db_conn(_resolve_db(args)) as conn:
         for kind in kinds:
             if kind == "episode":
                 q = ("SELECT e.id, e.date, e.title, e.source, e.ticket_id,"
@@ -1414,7 +1582,9 @@ def cmd_precedents(args):
 
 def build_parser():
     p = argparse.ArgumentParser(description="kranial alpha CLI")
-    p.add_argument("--db", default=str(default_db_path()), help="DB path (default: %(default)s)")
+    p.add_argument("--db", default=None,
+                   help="DB path (--db > $KRANIAL_DB > $TRANSCENDENCE_DB > config db "
+                        "> <home>/data/kranial.sqlite)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("migrate").set_defaults(fn=cmd_migrate)
@@ -1426,6 +1596,7 @@ def build_parser():
     a = sub.add_parser("setup"); a.set_defaults(fn=cmd_setup)
     a.add_argument("--home"); a.add_argument("--force", action="store_true")
     a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--no-migrate", action="store_true")
 
     a = sub.add_parser("update"); a.set_defaults(fn=cmd_update)
     a.add_argument("--confirm", action="store_true")
@@ -1439,11 +1610,15 @@ def build_parser():
     a.add_argument("--force", action="store_true")
 
     a = sub.add_parser("dashboard"); a.set_defaults(fn=cmd_dashboard)
-    a.add_argument("--out", default="dashboard.html")
+    a.add_argument("--out", default=None,
+                   help="output HTML (default: $KRANIAL_DASHBOARD_OUT > config "
+                        "dashboard_out > dashboard.html in cwd)")
     a.add_argument("--json", action="store_true")
     a.add_argument("--limit", type=int, default=20)
-    a.add_argument("--heartbeat-threshold-minutes", type=int, default=30)
-    a.add_argument("--age-threshold-hours", type=int, default=24)
+    a.add_argument("--heartbeat-threshold-minutes", type=int, default=None,
+                   help="default: $KRANIAL_HEARTBEAT_THRESHOLD_MINUTES > config > 30")
+    a.add_argument("--age-threshold-hours", type=int, default=None,
+                   help="default: $KRANIAL_AGE_THRESHOLD_HOURS > config > 24")
     a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
 
     ag = sub.add_parser("agent")
@@ -1484,12 +1659,20 @@ def build_parser():
                    choices=["OPEN", "PASS", "FAIL", "BLOCKED", "HOLD"])
 
     a = sub.add_parser("claim"); a.set_defaults(fn=cmd_claim)
-    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
-    a.add_argument("--ttl-seconds", type=int, default=900); a.add_argument("--at")
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
+                                    "default_holder > OS user")
+    a.add_argument("--ttl-seconds", type=int, default=None,
+                   help="default: $KRANIAL_LEASE_TTL_SECONDS > config > 900")
+    a.add_argument("--at")
 
     a = sub.add_parser("heartbeat"); a.set_defaults(fn=cmd_heartbeat)
-    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
-    a.add_argument("--ttl-seconds", type=int, default=900); a.add_argument("--at")
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
+                                    "default_holder > OS user")
+    a.add_argument("--ttl-seconds", type=int, default=None,
+                   help="default: $KRANIAL_LEASE_TTL_SECONDS > config > 900")
+    a.add_argument("--at")
 
     a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
     a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)

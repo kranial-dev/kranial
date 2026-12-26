@@ -4,6 +4,7 @@
 Run: python -m unittest discover -s tests (from repo root)
 """
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -158,13 +159,17 @@ class LifecycleTests(unittest.TestCase):
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "ALBERT"))
         self.assertEqual(self._uv(), 6)
-        # Second run keeps config, no error; --force rewrites it.
-        (self.home / "config.json").write_text("{}", encoding="utf-8")
+        # Second run fills only unset defaults and preserves set values;
+        # --force rewrites the whole config.
+        (self.home / "config.json").write_text(
+            json.dumps({"lease_ttl_seconds": 123}), encoding="utf-8")
         self.assertEqual(run_cli("setup", "--home", str(self.home), db=self.db).returncode, 0)
-        self.assertEqual((self.home / "config.json").read_text(encoding="utf-8"), "{}")
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (123, "ALBERT"))
         self.assertEqual(run_cli("setup", "--home", str(self.home), "--force",
                                  db=self.db).returncode, 0)
-        self.assertNotEqual((self.home / "config.json").read_text(encoding="utf-8"), "{}")
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["lease_ttl_seconds"], 900)
 
     def test_update_gated_backup_rollback(self):
         self._migrate_v1_only()
@@ -538,6 +543,129 @@ class LayeredStackTests(unittest.TestCase):
         self.assertIn("muse-glimmer-1.5-30b-unbound", page)
         self.assertRegex(page, r"\d+\.\d+ (GiB|MiB|TiB)")
         self.assertIn("min-width:1100px", page)
+
+
+class DefaultsTests(unittest.TestCase):
+    """T-KRANIAL-DEFAULTS: generic fresh layout, config/env/CLI precedence,
+    adopt-existing DB without move or forced migration."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "scratch-home"
+        self._saved_env = {k: os.environ.get(k) for k in
+                           ("KRANIAL_HOME", "KRANIAL_DB", "TRANSCENDENCE_DB",
+                            "KRANIAL_LEASE_TTL_SECONDS", "KRANIAL_DEFAULT_HOLDER")}
+        for k in self._saved_env:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_fresh_default_db_is_generic(self):
+        db = k.default_db_path()
+        self.assertEqual(db.parts[-2:], ("data", "kranial.sqlite"))
+        self.assertNotIn("transcendence", str(db))
+
+    def test_project_db_path_per_project(self):
+        self.assertEqual(k.project_db_path(self.home, "Transcendence"),
+                         self.home / "data" / "Transcendence.sqlite")
+        with self.assertRaises(ValueError):
+            k.project_db_path(self.home, "../evil")
+
+    def test_resolve_setting_precedence(self):
+        env = {"KRANIAL_LEASE_TTL_SECONDS": "111"}
+        cfg = {"lease_ttl_seconds": 222}
+        self.assertEqual(k.resolve_setting(
+            "lease_ttl_seconds", explicit=333, env_name="KRANIAL_LEASE_TTL_SECONDS",
+            config=cfg, default=900, cast=int, env=env), 333)
+        self.assertEqual(k.resolve_setting(
+            "lease_ttl_seconds", env_name="KRANIAL_LEASE_TTL_SECONDS",
+            config=cfg, default=900, cast=int, env=env), 111)
+        self.assertEqual(k.resolve_setting(
+            "lease_ttl_seconds", env_name="KRANIAL_LEASE_TTL_SECONDS",
+            config=cfg, default=900, cast=int, env={}), 222)
+        self.assertEqual(k.resolve_setting(
+            "lease_ttl_seconds", env_name="KRANIAL_LEASE_TTL_SECONDS",
+            config={}, default=900, cast=int, env={}), 900)
+        self.assertEqual(k.resolve_setting(
+            "lease_ttl_seconds", env_name="KRANIAL_LEASE_TTL_SECONDS",
+            config=cfg, default=900, cast=int, env={"KRANIAL_LEASE_TTL_SECONDS": "x"}), 222)
+
+    def test_setup_fresh_layout_dry_run_then_real(self):
+        db = self.home / "data" / "kranial.sqlite"
+        res = run_cli("setup", "--home", str(self.home), "--dry-run", db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.home.exists(), "dry-run must touch nothing")
+        for needle in ("would create dir", "config.json", "would migrate db",
+                       "kranial.sqlite"):
+            self.assertIn(needle, res.stdout)
+        res = run_cli("setup", "--home", str(self.home), db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for sub in ("data", "shared", "shared/jobs", "backups", "archives"):
+            self.assertTrue((self.home / sub).is_dir(), sub)
+        self.assertTrue(any((self.home / "shared" / "jobs").iterdir()),
+                        "today's jobs date dir scaffolded")
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["db"], str(db))
+        self.assertEqual((cfg["lease_ttl_seconds"], cfg["heartbeat_threshold_minutes"],
+                          cfg["age_threshold_hours"], cfg["gate"]),
+                         (900, 30, 24, "ALBERT"))
+        self.assertTrue(cfg["default_holder"])
+        self.assertIn("dashboard.html", cfg["dashboard_out"])
+        self.assertNotIn("transcendence", json.dumps(cfg).lower())
+        with k.db_conn(db) as conn:
+            self.assertEqual(k.user_version(conn), 6)
+        # Idempotent re-run: config values preserved.
+        (self.home / "config.json").write_text(
+            json.dumps({**cfg, "lease_ttl_seconds": 42}), encoding="utf-8")
+        self.assertEqual(run_cli("setup", "--home", str(self.home), db=db).returncode, 0)
+        self.assertEqual(json.loads((self.home / "config.json").read_text(
+            encoding="utf-8"))["lease_ttl_seconds"], 42)
+
+    def test_setup_adopt_existing_no_move_no_migrate(self):
+        adopted = self.root / "Kranial" / "data" / "transcendence.sqlite"
+        with k.db_conn(adopted) as conn:
+            conn.executescript((k.SQL_DIR / "schema_v1.sql").read_text(encoding="utf-8"))
+            conn.commit()
+        res = run_cli("setup", "--home", str(self.home), "--no-migrate", db=adopted)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(adopted.exists())
+        with k.db_conn(adopted) as conn:
+            self.assertEqual(k.user_version(conn), 1)
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["db"], str(adopted))
+        # A later plain setup migrates forward-only, still no move.
+        res = run_cli("setup", "--home", str(self.home), db=adopted)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(adopted.exists())
+        with k.db_conn(adopted) as conn:
+            self.assertEqual(k.user_version(conn), 6)
+
+    def test_claim_uses_config_ttl_and_holder(self):
+        db = self.home / "data" / "kranial.sqlite"
+        self.assertEqual(run_cli("setup", "--home", str(self.home), db=db).returncode, 0)
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        cfg["lease_ttl_seconds"] = 3600
+        cfg["default_holder"] = "CfgHolder"
+        (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        run_cli("add-ticket", "--ticket", "T-CFG", "--assignee", "CfgHolder", db=db)
+        # --home is global only on some subcommands; config is found via
+        # $KRANIAL_HOME here, exactly as a real install would resolve it.
+        os.environ["KRANIAL_HOME"] = str(self.home)
+        res = run_cli("claim", "--ticket", "T-CFG",
+                      "--at", "2026-12-26T12:00:00+08:00", db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CfgHolder", res.stdout)
+        with k.db_conn(db) as conn:
+            lease = conn.execute("SELECT * FROM lease").fetchone()
+        self.assertEqual(lease["holder"], "CfgHolder")
+        self.assertEqual(lease["expires_at"], "2026-12-26T13:00:00+08:00")
 
 
 if __name__ == "__main__":

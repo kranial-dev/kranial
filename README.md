@@ -13,15 +13,72 @@ Stdlib-only Python CLI; migrations v1–v6 in `migrations/` (v5 adds
   `kranial.py` and `migrations/`); the paths are relative.
 - `python` is the interpreter name used below (on some systems `python3`).
 
+## Fresh install
+
+`setup` scaffolds the layout, fills unset defaults into
+`config.json`, and migrates. It is idempotent: a re-run preserves every
+set value and fills only keys that are missing (`--force` rewrites the
+whole config). `--dry-run` prints every directory, the config write and
+the migrate step before touching disk. `--no-migrate` scaffolds and
+writes config without touching an existing DB.
+
+```sh
+python kranial.py setup --dry-run          # plan only, touches nothing
+python kranial.py setup                    # scaffold + defaults + migrate
+python kranial.py setup --home D:\kranial-home --db D:\kranial\dev.sqlite
+python kranial.py setup --db D:\Kranial\data\transcendence.sqlite --no-migrate
+```
+
+Layout (home = `--home`, else `$KRANIAL_HOME`, else `~/.kranial` —
+Windows: `%USERPROFILE%\.kranial`):
+
+| Path | Purpose |
+| --- | --- |
+| `<home>/config.json` | Pointer + defaults (see below) |
+| `<home>/data/kranial.sqlite` | Fresh generic DB. Per-project DBs live as `<home>/data/<project>.sqlite` |
+| `<home>/shared/jobs/YYYY-MM-DD/<ticket>/` | Job folders (today's date dir is scaffolded) |
+| `<home>/backups/` | `update` backups |
+| `<home>/archives/` | `archive` exports |
+
+Fresh defaults are generic — no project names baked in. `config.json`
+is filled when unset: `db` (fresh `data/kranial.sqlite`, or the
+`--db`/env value), `data_dir`, `shared_dir`, `jobs_dir`, `backup_dir`,
+`archive_dir`, `default_holder` (the OS user), `lease_ttl_seconds`
+900, `heartbeat_threshold_minutes` 30, `age_threshold_hours` 24,
+`dashboard_out` (`<home>/dashboard.html`), `gate` ALBERT,
+`python_min` 3.10.
+
+**Adopting an existing DB:** point config at it instead of moving it —
+`--db D:\Kranial\data\transcendence.sqlite` (or `$TRANSCENDENCE_DB`).
+Setup never moves/renames the file; with `--no-migrate` it leaves the
+schema alone, otherwise only pending migrations are applied
+(forward-only, idempotent).
+
 ## Database path
 
 `migrate` creates the DB if needed. Path resolution, first match wins:
 
 1. `--db <path>` on any command (global, before the subcommand).
 2. `$KRANIAL_DB`
-3. `$TRANSCENDENCE_DB`
-4. `~/.kranial/transcendence.sqlite` — on Windows this resolves to
-   `C:\Users\Admin\.kranial\transcendence.sqlite` (user = the current account).
+3. `$TRANSCENDENCE_DB` (adopt-existing override)
+4. `config.json` `"db"` (written by `setup`)
+5. `~/.kranial/data/kranial.sqlite` — on Windows this resolves to
+   `C:\Users\Admin\.kranial\data\kranial.sqlite` (user = current account).
+
+Every setting resolves the same way — explicit CLI flag, then env var,
+then `config.json`, then the built-in default:
+
+| Setting | Env var | Config key | Default |
+| --- | --- | --- | --- |
+| Home | `KRANIAL_HOME` | — | `~/.kranial` |
+| DB | `KRANIAL_DB`, `TRANSCENDENCE_DB` | `db` | `<home>/data/kranial.sqlite` |
+| Default holder | `KRANIAL_DEFAULT_HOLDER` | `default_holder` | OS user |
+| Lease TTL (s) | `KRANIAL_LEASE_TTL_SECONDS` | `lease_ttl_seconds` | 900 |
+| Heartbeat stall (min) | `KRANIAL_HEARTBEAT_THRESHOLD_MINUTES` | `heartbeat_threshold_minutes` | 30 |
+| Age stall (h) | `KRANIAL_AGE_THRESHOLD_HOURS` | `age_threshold_hours` | 24 |
+| Dashboard out | `KRANIAL_DASHBOARD_OUT` | `dashboard_out` | `dashboard.html` (cwd) |
+| Backups | `KRANIAL_BACKUPS_DIR` | `backup_dir` | `<db-parent>/backup` |
+| Archives | `KRANIAL_ARCHIVES_DIR` | `archive_dir` | `<db-parent>/archives` |
 
 Example: `python kranial.py --db D:\kranial\dev.sqlite migrate`
 
@@ -72,12 +129,14 @@ subcommand, e.g. `python kranial.py claim --help`) for extra flags
 # sqlite3 version, git path, resolved DB path + free disk. --json for machines.
 python kranial.py detect [--json] [--home DIR]
 
-# First run: create the home dir (~/.kranial by default), write config.json
-# defaults (lease TTL 900s, gate ALBERT, backup/archive dirs under the DB
-# parent) and migrate. Idempotent; --force rewrites config, --dry-run prints
-# the plan without writing anything. With --db, that path wins; otherwise
-# setup uses <home>/transcendence.sqlite.
-python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run]
+# First run: scaffold ~/.kranial (data/, shared/jobs/<today>/, backups/,
+# archives/), write config.json defaults (generic data/kranial.sqlite,
+# holder = OS user, lease TTL 900s, stall thresholds 30m/24h, dashboard
+# out) and migrate. Idempotent — fills only unset defaults, --force
+# rewrites config, --dry-run prints the plan without writing anything,
+# --no-migrate adopts an existing DB without touching its schema.
+# With --db, that path wins (adopt e.g. D:\Kranial\data\transcendence.sqlite).
+python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run] [--no-migrate]
 
 # Update = migrate, gated and reversible: without --confirm it prints the
 # pending versions and exits 2, changing nothing. With --confirm it first
@@ -162,8 +221,10 @@ to `agent_profile` and `stack_snapshot`.
 # recent, latest checkpoint per ticket) and Gates (by gate/outcome, recent
 # decisions). Wide tables scroll inside their own container on narrow
 # viewports instead of squeezing columns. Read-only: the DB is opened
-# mode=ro and never created or modified. --out defaults to dashboard.html
-# in the current directory; --json also prints the same data as JSON;
+# mode=ro and never created or modified. --out resolves --out >
+# $KRANIAL_DASHBOARD_OUT > config dashboard_out (setup writes
+# <home>/dashboard.html) > dashboard.html in the current directory;
+# --json also prints the same data as JSON;
 # --limit caps recent rows (20). Stall thresholds are configurable:
 # --heartbeat-threshold-minutes (default 30), --age-threshold-hours
 # (default 24; created_date is date-only, taken as 00:00 SGT), and --now
