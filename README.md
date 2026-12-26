@@ -63,6 +63,35 @@ All subcommands: `python kranial.py --help` (and `--help` after any
 subcommand, e.g. `python kranial.py claim --help`) for extra flags
 (`--at`, `--state-file`, `--seq`, `--verbatim`, `--decision-md-anchor`, …).
 
+## Lifecycle
+
+```sh
+# Detect hardware/stack (read-only): Python, platform/arch, CPU count,
+# sqlite3 version, git path, resolved DB path + free disk. --json for machines.
+python kranial.py detect [--json] [--home DIR]
+
+# First run: create the home dir (~/.kranial by default), write config.json
+# defaults (lease TTL 900s, gate ALBERT, backup/archive dirs under the DB
+# parent) and migrate. Idempotent; --force rewrites config, --dry-run prints
+# the plan without writing anything. With --db, that path wins; otherwise
+# setup uses <home>/transcendence.sqlite.
+python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run]
+
+# Update = migrate, gated and reversible: without --confirm it prints the
+# pending versions and exits 2, changing nothing. With --confirm it first
+# copies the DB to <db-parent>/backup/<timestamp>/ (with manifest.json:
+# sha256, bytes, user_version_before), applies migrations, then verifies
+# PRAGMA integrity_check. On any failure the pre-update file is restored.
+# --dry-run shows the plan; --rollback restores the latest backup.
+python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
+
+# Export a verified snapshot to <out>/kranial-archive-<timestamp>/:
+# manifest.json (sha256/bytes/user_version/row counts), a byte copy of the
+# DB, schema.sql (full dump), summary.json, README.txt restore notes, and
+# ticket.json when --ticket is given. --dry-run prints the plan only.
+python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
+```
+
 Tests: `python -m unittest discover -s tests` (from repo root).
 
 **Alpha status:** skeleton only — Albert merge/publish gate pending. No registry publish.

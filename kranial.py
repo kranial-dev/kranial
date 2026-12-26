@@ -13,6 +13,14 @@ else ~/.kranial/transcendence.sqlite. No other defaults are assumed.
     python kranial.py evidence add --ticket T-XXX --path <p> --kind report
     python kranial.py gate --ticket T-XXX --gate ALBERT --inspector Albert --outcome APPROVED
     python kranial.py precedents "<fts5 query>"
+    python kranial.py detect [--json]
+    python kranial.py setup [--home DIR] [--force] [--dry-run]
+    python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
+    python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run]
+
+Lifecycle: detect reports hardware/stack (read-only), setup writes
+defaults + migrates, update is gated (--confirm) and backs up before
+migrating with rollback on failure, archive exports a verified snapshot.
 
 Migrations live in migrations/ (v1..v4), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
@@ -22,6 +30,8 @@ import argparse
 import hashlib
 import json
 import os
+import platform
+import shutil
 import sqlite3
 import sys
 from contextlib import contextmanager
@@ -87,6 +97,242 @@ def migrate(db: Path) -> list[int]:
             conn.commit()
             applied.append(version)
     return applied
+
+
+# ---------------------------------------------------------------- lifecycle
+
+def _stamp() -> str:
+    """Filesystem-safe SGT timestamp for backup/archive folder names."""
+    return now_sgt().replace(":", "-")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _config_home(home) -> Path:
+    return Path(home) if home else Path.home() / ".kranial"
+
+
+def default_config(db: Path) -> dict:
+    return {"version": 1, "db": str(db),
+            "lease_ttl_seconds": 900,
+            "backup_dir": str(db.parent / "backup"),
+            "archive_dir": str(db.parent / "archives"),
+            "gate": "ALBERT", "python_min": "3.10"}
+
+
+def detect_stack(db=None, home=None, which=shutil.which) -> dict:
+    db = Path(db) if db else default_db_path()
+    parent = db.parent
+    disk = None
+    try:
+        disk = {"free_bytes": shutil.disk_usage(str(parent)).free}
+    except OSError:
+        disk = None
+    return {"ok": sys.version_info >= (3, 10),
+            "python": sys.version.split()[0],
+            "platform": platform.system(),
+            "platform_release": platform.release(),
+            "machine": platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "sqlite_version": sqlite3.sqlite_version,
+            "git": which("git"),
+            "home": str(_config_home(home)),
+            "db_path": str(db),
+            "db_exists": db.exists(),
+            "disk": disk}
+
+
+def cmd_detect(args):
+    info = detect_stack(db=args.db, home=args.home)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        for key in ("python", "platform", "platform_release", "machine",
+                    "cpu_count", "sqlite_version", "git", "home",
+                    "db_path", "db_exists"):
+            print(f"{key}: {info[key]}")
+        print(f"disk_free_bytes: {info['disk']['free_bytes'] if info['disk'] else 'unknown'}")
+        print(f"ok: {info['ok']}")
+    if not info["ok"]:
+        raise SystemExit("error: Python 3.10+ required")
+
+
+def cmd_setup(args):
+    home = _config_home(args.home)
+    db = Path(args.db) if args.db != str(default_db_path()) else home / "transcendence.sqlite"
+    if args.dry_run:
+        print(f"would create dir: {home}")
+        print(f"would write config: {home / 'config.json'} (defaults, db={db})")
+        print(f"would migrate db: {db}")
+        return
+    home.mkdir(parents=True, exist_ok=True)
+    config_path = home / "config.json"
+    if config_path.exists() and not args.force:
+        print(f"config exists (use --force to overwrite): {config_path}")
+    else:
+        config_path.write_text(json.dumps(default_config(db), indent=2) + "\n",
+                               encoding="utf-8")
+        print(f"wrote config: {config_path}")
+    applied = migrate(db)
+    print(f"setup ok: db={db} migrated={applied if applied else 'already up to date'}")
+
+
+def _pending_migrations(conn) -> list[int]:
+    current = user_version(conn)
+    return [v for v, _ in MIGRATIONS if v > current]
+
+
+def _backup_db(db: Path, backup_dir: Path) -> Path:
+    dest = backup_dir / _stamp()
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(db, dest / db.name)
+    with db_conn(db) as conn:
+        before = user_version(conn)
+    manifest = {"created_at": now_sgt(), "source": str(db), "file": db.name,
+                "bytes": db.stat().st_size, "sha256": _sha256_file(dest / db.name),
+                "user_version_before": before}
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                        encoding="utf-8")
+    return dest
+
+
+def _latest_backup(backup_dir: Path):
+    if not backup_dir.is_dir():
+        return None
+    dirs = sorted((d for d in backup_dir.iterdir()
+                   if d.is_dir() and (d / "manifest.json").exists()),
+                  key=lambda d: d.name)
+    return dirs[-1] if dirs else None
+
+
+def _restore_backup(backup: Path, db: Path) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("-wal", "-shm"):
+        Path(str(db) + suffix).unlink(missing_ok=True)
+    shutil.copyfile(backup / db.name, db)
+
+
+def _integrity(db: Path) -> tuple[bool, int]:
+    with db_conn(db) as conn:
+        ok = conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        return ok, user_version(conn)
+
+
+def cmd_update(args):
+    db = Path(args.db)
+    backup_dir = Path(args.backup_dir) if args.backup_dir else db.parent / "backup"
+    if args.rollback:
+        backup = _latest_backup(backup_dir)
+        if backup is None:
+            raise SystemExit(f"error: no backup found under {backup_dir} — nothing to roll back")
+        _restore_backup(backup, db)
+        ok, version = _integrity(db)
+        print(f"rolled back {db} from {backup} integrity_ok={ok} user_version={version}")
+        if not ok:
+            raise SystemExit("error: rollback failed integrity_check")
+        return
+    if not db.exists():
+        print(f"db missing: {db} — nothing to update (run setup first)")
+        return
+    with db_conn(db) as conn:
+        pending = _pending_migrations(conn)
+    if not pending:
+        print("already up to date")
+        return
+    if args.dry_run:
+        print(f"pending migrations: {pending}")
+        print(f"would back up {db} to {backup_dir}/<timestamp> then apply")
+        return
+    if not args.confirm:
+        print(f"pending migrations: {pending} — gated: re-run with --confirm "
+              f"to back up and apply (rollback available via update --rollback)")
+        raise SystemExit(2)
+    backup = _backup_db(db, backup_dir)
+    try:
+        applied = migrate(db)
+        ok, version = _integrity(db)
+        if not ok:
+            raise RuntimeError("integrity_check failed after migrate")
+    except Exception as exc:  # roll back to the pre-update file, then report
+        _restore_backup(backup, db)
+        print(f"update failed ({exc}) — rolled back {db} from {backup}")
+        raise SystemExit(1)
+    print(f"backup: {backup}")
+    print(f"updated: applied={applied} integrity_ok=True user_version={version}")
+
+
+_KNOWN_TABLES = ("schema_migrations", "ticket", "ticket_gate", "evidence",
+                 "pr_link", "cost_event", "job_folder", "retention_event",
+                 "export_jsonl", "lease", "checkpoint", "episode", "decision")
+
+
+def _table_counts(conn) -> dict[str, int]:
+    existing = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in _KNOWN_TABLES if t in existing}
+
+
+def cmd_archive(args):
+    db = Path(args.db)
+    if not db.exists():
+        raise SystemExit(f"error: db missing: {db} — run setup/migrate first")
+    out_root = Path(args.out) if args.out else db.parent / "archives"
+    dest = out_root / f"kranial-archive-{_stamp()}"
+    if args.dry_run:
+        print(f"would export {db} to {dest} (manifest, db copy, schema.sql, summary.json"
+              + (f", ticket.json for {args.ticket}" if args.ticket else "") + ")")
+        return
+    if dest.exists() and not args.force:
+        raise SystemExit(f"error: archive already exists: {dest} (use --force)")
+    dest.mkdir(parents=True, exist_ok=True)
+    with db_conn(db) as conn:
+        counts = _table_counts(conn)
+        version = user_version(conn)
+        dump = "\n".join(conn.iterdump())
+        ticket_rows = None
+        if args.ticket:
+            _require_ticket(conn, args.ticket)
+            ticket_rows = {}
+            for table, col in (("ticket", "id"), ("lease", "ticket_id"),
+                               ("checkpoint", "ticket_id"), ("evidence", "ticket_id"),
+                               ("ticket_gate", "ticket_id")):
+                if table in {r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")}:
+                    ticket_rows[table] = [dict(r) for r in conn.execute(
+                        f"SELECT * FROM {table} WHERE {col} = ? ORDER BY rowid",
+                        (args.ticket,))]
+    shutil.copyfile(db, dest / db.name)
+    manifest = {"created_at": now_sgt(), "source_db": str(db), "file": db.name,
+                "bytes": db.stat().st_size, "sha256": _sha256_file(dest / db.name),
+                "user_version": version, "tables": counts,
+                "ticket": args.ticket}
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                        encoding="utf-8")
+    (dest / "summary.json").write_text(json.dumps(
+        {"user_version": version, "tables": counts, "ticket": args.ticket},
+        indent=2) + "\n", encoding="utf-8")
+    (dest / "schema.sql").write_text(dump + "\n", encoding="utf-8")
+    if ticket_rows is not None:
+        (dest / "ticket.json").write_text(json.dumps(
+            {"ticket": args.ticket, "rows": ticket_rows}, indent=2,
+            ensure_ascii=False) + "\n", encoding="utf-8")
+    (dest / "README.txt").write_text(
+        "kranial archive export\n"
+        f"source db: {db}\ncreated_at (SGT): {manifest['created_at']}\n"
+        f"user_version: {version}  sha256: {manifest['sha256']}\n\n"
+        "Restore: copy the .sqlite file back over the live db, then\n"
+        "  python kranial.py status   (verify user_version + row counts)\n"
+        "  python kranial.py migrate  (only if a newer schema is needed)\n"
+        "schema.sql is a full SQL dump; summary.json/manifest.json hold counts.\n",
+        encoding="utf-8")
+    print(f"archived {db} -> {dest} user_version={version} sha256={manifest['sha256']}")
 
 
 def _require_ticket(conn, ticket_id):
@@ -290,6 +536,24 @@ def build_parser():
 
     sub.add_parser("migrate").set_defaults(fn=cmd_migrate)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+
+    a = sub.add_parser("detect"); a.set_defaults(fn=cmd_detect)
+    a.add_argument("--json", action="store_true"); a.add_argument("--home")
+
+    a = sub.add_parser("setup"); a.set_defaults(fn=cmd_setup)
+    a.add_argument("--home"); a.add_argument("--force", action="store_true")
+    a.add_argument("--dry-run", action="store_true")
+
+    a = sub.add_parser("update"); a.set_defaults(fn=cmd_update)
+    a.add_argument("--confirm", action="store_true")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--rollback", action="store_true")
+    a.add_argument("--backup-dir")
+
+    a = sub.add_parser("archive"); a.set_defaults(fn=cmd_archive)
+    a.add_argument("--out"); a.add_argument("--ticket")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--force", action="store_true")
 
     a = sub.add_parser("add-ticket"); a.set_defaults(fn=cmd_add_ticket)
     a.add_argument("--ticket", required=True); a.add_argument("--assignee", required=True)

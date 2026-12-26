@@ -119,5 +119,97 @@ class KranialTests(unittest.TestCase):
         self.assertIn("EP-1", res.stdout)
 
 
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        self.home = Path(self.tmp.name) / "home"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _uv(self):
+        with k.db_conn(self.db) as conn:
+            return k.user_version(conn)
+
+    def _migrate_v1_only(self):
+        with k.db_conn(self.db) as conn:
+            conn.executescript((k.SQL_DIR / "schema_v1.sql").read_text(encoding="utf-8"))
+            conn.commit()
+        self.assertEqual(self._uv(), 1)
+
+    def test_detect_json_and_human(self):
+        info = k.detect_stack(db=self.db, home=self.home)
+        self.assertTrue(info["ok"])
+        self.assertIn("3.", info["python"])
+        self.assertTrue(info["sqlite_version"])
+        self.assertFalse(info["db_exists"])
+        res = run_cli("detect", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["db_path"], str(self.db))
+        self.assertEqual(run_cli("detect", db=self.db).returncode, 0)
+
+    def test_setup_defaults_idempotent_and_dry_run(self):
+        res = run_cli("setup", "--home", str(self.home), "--dry-run", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.home.exists())
+        res = run_cli("setup", "--home", str(self.home), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "ALBERT"))
+        self.assertEqual(self._uv(), 4)
+        # Second run keeps config, no error; --force rewrites it.
+        (self.home / "config.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(run_cli("setup", "--home", str(self.home), db=self.db).returncode, 0)
+        self.assertEqual((self.home / "config.json").read_text(encoding="utf-8"), "{}")
+        self.assertEqual(run_cli("setup", "--home", str(self.home), "--force",
+                                 db=self.db).returncode, 0)
+        self.assertNotEqual((self.home / "config.json").read_text(encoding="utf-8"), "{}")
+
+    def test_update_gated_backup_rollback(self):
+        self._migrate_v1_only()
+        self.assertEqual(run_cli("update", "--dry-run", db=self.db).returncode, 0)
+        self.assertEqual(self._uv(), 1)
+        gated = run_cli("update", db=self.db)
+        self.assertEqual(gated.returncode, 2)
+        self.assertEqual(self._uv(), 1)
+        self.assertFalse((self.db.parent / "backup").exists())
+        res = run_cli("update", "--confirm", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._uv(), 4)
+        backups = list((self.db.parent / "backup").iterdir())
+        self.assertEqual(len(backups), 1)
+        manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["user_version_before"], 1)
+        self.assertEqual(run_cli("update", "--confirm", db=self.db).returncode, 0)  # no-op
+        self.assertEqual(run_cli("update", "--rollback", db=self.db).returncode, 0)
+        self.assertEqual(self._uv(), 1)
+
+    def test_archive_export_verified(self):
+        k.migrate(self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket (id, created_date, assignee)"
+                         " VALUES ('T-ARC', '2026-12-26', 'Sherry')")
+            conn.commit()
+        out = Path(self.tmp.name) / "archives"
+        self.assertEqual(run_cli("archive", "--out", str(out), "--dry-run",
+                                 db=self.db).returncode, 0)
+        self.assertFalse(out.exists())
+        res = run_cli("archive", "--out", str(out), "--ticket", "T-ARC", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        dest = next(out.iterdir())
+        manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["user_version"], 4)
+        self.assertEqual(manifest["tables"]["ticket"], 1)
+        import hashlib
+        self.assertEqual(manifest["sha256"], hashlib.sha256(
+            (dest / self.db.name).read_bytes()).hexdigest())
+        self.assertIn("CREATE TABLE", (dest / "schema.sql").read_text(encoding="utf-8"))
+        rows = json.loads((dest / "ticket.json").read_text(encoding="utf-8"))["rows"]
+        self.assertEqual(rows["ticket"][0]["id"], "T-ARC")
+        self.assertNotEqual(run_cli("archive", "--out", str(out), "--ticket", "T-NOPE",
+                                    db=self.db).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
