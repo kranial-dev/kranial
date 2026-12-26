@@ -71,6 +71,36 @@ class KranialTests(unittest.TestCase):
         self.assertEqual((out2["checkpoint"]["seq"], out2["checkpoint"]["state"]),
                          (2, {"step": 4}))
 
+    def test_add_ticket_unblocks_claim_and_full_hash(self):
+        """README-only flow: claim fails before add-ticket, then add-ticket
+        (no raw SQL) unblocks claim; checkpoint prints the full 64-char hash."""
+        import hashlib
+        import re
+        k.migrate(self.db)
+        self.assertNotEqual(run_cli("claim", "--ticket", "T-K2", "--holder", "Sherry",
+                                    db=self.db).returncode, 0)
+        res = run_cli("add-ticket", "--ticket", "T-K2", "--assignee", "Sherry",
+                      "--created-date", "2026-12-26", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("added ticket T-K2", res.stdout)
+        self.assertNotEqual(run_cli("add-ticket", "--ticket", "T-K2",
+                                    "--assignee", "Sherry", db=self.db).returncode, 0)
+        with k.db_conn(self.db) as conn:
+            row = conn.execute("SELECT assignee, attempt, status FROM ticket"
+                               " WHERE id = 'T-K2'").fetchone()
+        self.assertEqual(tuple(row), ("Sherry", "v1", "OPEN"))
+        self.assertEqual(run_cli("claim", "--ticket", "T-K2", "--holder", "Sherry",
+                                 db=self.db).returncode, 0)
+        state = {"step": 1, "status": "claimed"}
+        res = run_cli("checkpoint", "--ticket", "T-K2", "--holder", "Sherry",
+                      "--state-json", json.dumps(state), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        m = re.search(r"sha256=([0-9a-f]{64})", res.stdout)
+        self.assertIsNotNone(m, res.stdout)
+        expected = hashlib.sha256(
+            json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(m.group(1), expected)
+
     def test_evidence_add_gate_precedents(self):
         k.migrate(self.db)
         self._seed_ticket()

@@ -5,6 +5,7 @@ Stdlib only. DB path: --db, else $KRANIAL_DB, else $TRANSCENDENCE_DB,
 else ~/.kranial/transcendence.sqlite. No other defaults are assumed.
 
     python kranial.py migrate
+    python kranial.py add-ticket --ticket T-XXX --assignee Sherry
     python kranial.py claim --ticket T-XXX --holder Sherry
     python kranial.py heartbeat --ticket T-XXX --holder Sherry
     python kranial.py checkpoint --ticket T-XXX --holder Sherry --state-json '{...}'
@@ -124,6 +125,20 @@ def cmd_status(args):
                 print(f"  {table}: {conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]} rows")
 
 
+def cmd_add_ticket(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "ticket")
+        if conn.execute("SELECT 1 FROM ticket WHERE id = ?", (args.ticket,)).fetchone():
+            raise SystemExit(f"error: ticket already exists {args.ticket!r}")
+        conn.execute(
+            "INSERT INTO ticket (id, created_date, assignee, attempt, status)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (args.ticket, args.created_date or now_sgt()[:10],
+             args.assignee, args.attempt, args.status))
+        conn.commit()
+    print(f"added ticket {args.ticket} for {args.assignee}")
+
+
 def cmd_claim(args):
     at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
     expires = _fmt_iso(at + timedelta(seconds=args.ttl_seconds))
@@ -186,7 +201,7 @@ def cmd_checkpoint(args):
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (args.ticket, args.holder, seq, canonical, digest, now_sgt()))
         conn.commit()
-    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest[:16]}...")
+    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest}")
 
 
 def cmd_resume(args):
@@ -275,6 +290,13 @@ def build_parser():
 
     sub.add_parser("migrate").set_defaults(fn=cmd_migrate)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+
+    a = sub.add_parser("add-ticket"); a.set_defaults(fn=cmd_add_ticket)
+    a.add_argument("--ticket", required=True); a.add_argument("--assignee", required=True)
+    a.add_argument("--created-date", help="YYYY-MM-DD (default: today, SGT)")
+    a.add_argument("--attempt", default="v1", choices=["v1", "v2", "v3", "v4"])
+    a.add_argument("--status", default="OPEN",
+                   choices=["OPEN", "PASS", "FAIL", "BLOCKED", "HOLD"])
 
     a = sub.add_parser("claim"); a.set_defaults(fn=cmd_claim)
     a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
