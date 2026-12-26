@@ -17,6 +17,7 @@ else ~/.kranial/transcendence.sqlite. No other defaults are assumed.
     python kranial.py setup [--home DIR] [--force] [--dry-run]
     python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
     python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run]
+    python kranial.py dashboard [--out dashboard.html] [--json] [--limit N]
 
 Lifecycle: detect reports hardware/stack (read-only), setup writes
 defaults + migrates, update is gated (--confirm) and backs up before
@@ -28,6 +29,7 @@ idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import platform
@@ -371,6 +373,180 @@ def cmd_status(args):
                 print(f"  {table}: {conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]} rows")
 
 
+# ---------------------------------------------------------------- dashboard
+
+def _has_table(conn, table):
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,)).fetchone())
+
+
+def _ro_conn(db: Path) -> sqlite3.Connection:
+    """Read-only connection: dashboard never creates or mutates the DB."""
+    if not db.exists():
+        raise SystemExit(f"error: db missing: {db} — run migrate first")
+    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _dashboard_data(db: Path, limit: int = 20) -> dict:
+    now = now_sgt()
+    with _ro_conn(db) as conn:
+        version = user_version(conn)
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        pending = [v for v, _ in MIGRATIONS if v > version]
+        counts = _table_counts(conn)
+
+        def grouped(sql):
+            return [{"key": r[0], "count": r[1]} for r in conn.execute(sql)]
+
+        tickets = {"by_status": [], "by_assignee": [], "recent": []}
+        if _has_table(conn, "ticket"):
+            tickets["by_status"] = grouped(
+                "SELECT status, COUNT(*) FROM ticket GROUP BY status ORDER BY 2 DESC, 1")
+            tickets["by_assignee"] = grouped(
+                "SELECT assignee, COUNT(*) FROM ticket GROUP BY assignee ORDER BY 2 DESC, 1")
+            tickets["recent"] = [dict(r) for r in conn.execute(
+                "SELECT id, created_date, assignee, attempt, status, gate, summary"
+                " FROM ticket ORDER BY rowid DESC LIMIT ?", (limit,))]
+
+        leases = {"active": [], "expired_active": 0, "recent": []}
+        if _has_table(conn, "lease"):
+            active = [dict(r) for r in conn.execute(
+                "SELECT * FROM lease WHERE released_at IS NULL ORDER BY rowid DESC")]
+            leases["active"] = active
+            leases["expired_active"] = sum(
+                1 for r in active if r["expires_at"] and r["expires_at"] <= now)
+            leases["recent"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM lease ORDER BY rowid DESC LIMIT ?", (limit,))]
+
+        checkpoints = []
+        if _has_table(conn, "checkpoint"):
+            for r in conn.execute(
+                    "SELECT * FROM checkpoint WHERE id IN"
+                    " (SELECT MAX(id) FROM checkpoint GROUP BY ticket_id)"
+                    " ORDER BY id DESC LIMIT ?", (limit,)):
+                row = dict(r)
+                row["sha256_ok"] = hashlib.sha256(
+                    row["state_json"].encode("utf-8")).hexdigest() == row["state_sha256"]
+                checkpoints.append(row)
+
+        gates = {"by_gate_outcome": [], "recent": []}
+        if _has_table(conn, "ticket_gate"):
+            gates["by_gate_outcome"] = [
+                {"gate": r[0], "outcome": r[1], "count": r[2]} for r in conn.execute(
+                    "SELECT gate, outcome, COUNT(*) FROM ticket_gate"
+                    " GROUP BY gate, outcome ORDER BY 3 DESC, 1, 2")]
+            gates["recent"] = [dict(r) for r in conn.execute(
+                "SELECT ticket_id, gate, inspector, outcome, at, verbatim,"
+                " decision_md_anchor FROM ticket_gate ORDER BY id DESC LIMIT ?",
+                (limit,))]
+    return {"generated_at": now, "db_path": str(db), "db_bytes": db.stat().st_size,
+            "db_sha256": _sha256_file(db), "user_version": version,
+            "integrity": integrity, "pending_migrations": pending,
+            "python": sys.version.split()[0], "sqlite_version": sqlite3.sqlite_version,
+            "table_counts": counts, "tickets": tickets, "leases": leases,
+            "checkpoints": checkpoints, "gates": gates}
+
+
+def _esc(value) -> str:
+    return html.escape("" if value is None else str(value))
+
+
+def _table(headers, rows):
+    if not rows:
+        return '<p class="empty">None recorded.</p>'
+    head = "".join(f"<th>{_esc(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in row) + "</tr>"
+                   for row in rows)
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _render_dashboard(data: dict) -> str:
+    d = data["tickets"]; l = data["leases"]; g = data["gates"]
+    counts = data["table_counts"]
+    health_rows = [
+        ["db_path", data["db_path"]], ["db_bytes", data["db_bytes"]],
+        ["db_sha256", data["db_sha256"]], ["user_version", data["user_version"]],
+        ["integrity_check", data["integrity"]],
+        ["pending_migrations", data["pending_migrations"] or "none"],
+        ["python", data["python"]], ["sqlite_version", data["sqlite_version"]],
+    ]
+    count_rows = [[t, n] for t, n in counts.items()]
+    ticket_rows = [[r["id"], r["created_date"], r["assignee"], r["attempt"],
+                    r["status"], r["gate"], r["summary"]] for r in d["recent"]]
+    lease_rows = [[r["id"], r["ticket_id"], r["holder"], r["acquired_at"],
+                   r["heartbeat_at"], r["expires_at"], r["released_at"]]
+                  for r in l["recent"]]
+    cp_rows = [[r["ticket_id"], r["holder"], r["seq"], r["created_at"],
+                r["sha256_ok"], r["state_sha256"]] for r in data["checkpoints"]]
+    gate_rows = [[r["ticket_id"], r["gate"], r["inspector"], r["outcome"],
+                  r["at"], r["verbatim"]] for r in g["recent"]]
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kranial dashboard</title>
+<style>
+body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:1100px;padding:0 1rem;line-height:1.45}}
+h1{{font-size:1.5rem}} h2{{font-size:1.15rem;margin-top:2rem;border-bottom:1px solid #ccc;padding-bottom:.25rem}}
+table{{border-collapse:collapse;width:100%}} th,td{{border:1px solid #ccc;padding:.35rem .5rem;text-align:left;vertical-align:top;word-break:break-word}}
+th{{background:#eee}} .empty{{color:#666;font-style:italic}}
+.meta{{color:#555}} .bad{{color:#b00020;font-weight:600}}
+</style></head><body>
+<h1>kranial dashboard</h1>
+<p class="meta">Generated {_esc(data["generated_at"])} (SGT) from {_esc(data["db_path"])}.
+Read-only: generating this page does not modify the DB.</p>
+
+<h2>Health</h2>
+<p>Integrity: <strong class="{'bad' if data['integrity'] != 'ok' else ''}">{_esc(data['integrity'])}</strong>
+&middot; user_version: {_esc(data['user_version'])} &middot; pending migrations:
+{_esc(data['pending_migrations'] or 'none')} &middot; active leases:
+{_esc(len(l['active']))} ({_esc(l['expired_active'])} expired)</p>
+{_table(["Field", "Value"], health_rows)}
+<h3>Table counts</h3>
+{_table(["Table", "Rows"], count_rows)}
+
+<h2>Tickets</h2>
+<p>{_esc(sum(r['count'] for r in d['by_status']))} tickets total.</p>
+<h3>By status</h3>
+{_table(["Status", "Count"], [[r['key'], r['count']] for r in d['by_status']])}
+<h3>By assignee</h3>
+{_table(["Assignee", "Count"], [[r['key'], r['count']] for r in d['by_assignee']])}
+<h3>Recent tickets</h3>
+{_table(["Ticket", "Created", "Assignee", "Attempt", "Status", "Gate", "Summary"], ticket_rows)}
+
+<h2>Leases</h2>
+<p>{_esc(len(l['active']))} active lease(s), {_esc(l['expired_active'])} expired.</p>
+<h3>Recent leases</h3>
+{_table(["Id", "Ticket", "Holder", "Acquired", "Heartbeat", "Expires", "Released"], lease_rows)}
+<h3>Latest checkpoints (per ticket)</h3>
+{_table(["Ticket", "Holder", "Seq", "Created", "sha256_ok", "sha256"], cp_rows)}
+
+<h2>Gates</h2>
+<h3>By gate / outcome</h3>
+{_table(["Gate", "Outcome", "Count"], [[r['gate'], r['outcome'], r['count']] for r in g['by_gate_outcome']])}
+<h3>Recent gate decisions</h3>
+{_table(["Ticket", "Gate", "Inspector", "Outcome", "At", "Verbatim"], gate_rows)}
+
+<p class="meta">kranial dashboard — static HTML generated by
+<code>python kranial.py dashboard</code>; no data is fetched after generation.</p>
+</body></html>
+"""
+
+
+def cmd_dashboard(args):
+    db = Path(args.db)
+    data = _dashboard_data(db, limit=args.limit)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(_render_dashboard(data), encoding="utf-8")
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(f"dashboard written: {out}")
+
+
 def cmd_add_ticket(args):
     with db_conn(Path(args.db)) as conn:
         _require_table(conn, "ticket")
@@ -554,6 +730,11 @@ def build_parser():
     a.add_argument("--out"); a.add_argument("--ticket")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--force", action="store_true")
+
+    a = sub.add_parser("dashboard"); a.set_defaults(fn=cmd_dashboard)
+    a.add_argument("--out", default="dashboard.html")
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--limit", type=int, default=20)
 
     a = sub.add_parser("add-ticket"); a.set_defaults(fn=cmd_add_ticket)
     a.add_argument("--ticket", required=True); a.add_argument("--assignee", required=True)

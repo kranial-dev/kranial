@@ -92,6 +92,21 @@ python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
 python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
 ```
 
+## Dashboard
+
+```sh
+# Render a self-contained static HTML page (no external assets, no JS data
+# fetches) with Health (integrity, user_version, pending migrations, table
+# counts), Tickets (by status/assignee, recent), Leases (active/expired,
+# recent, latest checkpoint per ticket) and Gates (by gate/outcome, recent
+# decisions). Read-only: the DB is opened mode=ro and never created or
+# modified. --out defaults to dashboard.html in the current directory;
+# --json also prints the same data as JSON; --limit caps recent rows (20).
+python kranial.py --db D:\Kranial\data\transcendence.sqlite dashboard \
+  --out D:\Agents\Shared\jobs\2026-12-26\T-KRANIAL-DASHBOARD\dashboard.html
+python kranial.py dashboard --json --limit 10
+```
+
 Tests: `python -m unittest discover -s tests` (from repo root).
 
 **Alpha status:** skeleton only — Albert merge/publish gate pending. No registry publish.

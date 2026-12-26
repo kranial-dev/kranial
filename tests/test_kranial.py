@@ -211,5 +211,67 @@ class LifecycleTests(unittest.TestCase):
                                     db=self.db).returncode, 0)
 
 
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        self.out = Path(self.tmp.name) / "nested" / "dashboard.html"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _seed(self):
+        k.migrate(self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket (id, created_date, assignee)"
+                         " VALUES ('T-DASH', '2026-12-26', 'Sherry')")
+            conn.commit()
+        self.assertEqual(run_cli("claim", "--ticket", "T-DASH", "--holder", "Sherry",
+                                 "--ttl-seconds", "3600", db=self.db).returncode, 0)
+        self.assertEqual(run_cli("checkpoint", "--ticket", "T-DASH", "--holder", "Sherry",
+                                 "--state-json", '{"step": 1}', db=self.db).returncode, 0)
+        self.assertEqual(run_cli("gate", "--ticket", "T-DASH", "--gate", "ALBERT",
+                                 "--inspector", "Albert", "--outcome", "APPROVED",
+                                 db=self.db).returncode, 0)
+
+    def test_dashboard_html_sections_and_read_only(self):
+        self._seed()
+        before = self.db.read_bytes()
+        res = run_cli("dashboard", "--out", str(self.out), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("dashboard written:", res.stdout)
+        self.assertEqual(self.db.read_bytes(), before)  # read-only: DB untouched
+        page = self.out.read_text(encoding="utf-8")
+        for section in ("<h2>Health</h2>", "<h2>Tickets</h2>",
+                        "<h2>Leases</h2>", "<h2>Gates</h2>"):
+            self.assertIn(section, page)
+        self.assertIn("T-DASH", page)
+        self.assertIn("Sherry", page)
+        self.assertIn("APPROVED", page)
+        self.assertIn("integrity_check", page)
+        self.assertIn("user_version", page)
+
+    def test_dashboard_json(self):
+        self._seed()
+        res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["user_version"], 4)
+        self.assertEqual(data["integrity"], "ok")
+        self.assertEqual(data["table_counts"]["ticket"], 1)
+        self.assertEqual(data["tickets"]["by_status"], [{"key": "OPEN", "count": 1}])
+        self.assertEqual(len(data["leases"]["active"]), 1)
+        self.assertEqual(len(data["checkpoints"]), 1)
+        self.assertTrue(data["checkpoints"][0]["sha256_ok"])
+        self.assertEqual(data["gates"]["by_gate_outcome"],
+                         [{"gate": "ALBERT", "outcome": "APPROVED", "count": 1}])
+
+    def test_dashboard_missing_db_errors(self):
+        res = run_cli("dashboard", "--out", str(self.out), db=self.db)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("db missing", res.stderr)
+        self.assertFalse(self.out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
