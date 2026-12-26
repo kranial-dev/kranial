@@ -17,13 +17,22 @@ else ~/.kranial/transcendence.sqlite. No other defaults are assumed.
     python kranial.py setup [--home DIR] [--force] [--dry-run]
     python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
     python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run]
+    python kranial.py agent add --seat-id Sherry [--display-name ...] [--role ...]
+    python kranial.py agent list [--json]
+    python kranial.py agent show --seat-id Sherry
+    python kranial.py stack capture [--json] [--home DIR]
+    python kranial.py stack list [--json] [--limit N]
+    python kranial.py stack show --id N
     python kranial.py dashboard [--out dashboard.html] [--json] [--limit N]
+        [--heartbeat-threshold-minutes 30] [--age-threshold-hours 24] [--now ISO]
 
 Lifecycle: detect reports hardware/stack (read-only), setup writes
 defaults + migrates, update is gated (--confirm) and backs up before
 migrating with rollback on failure, archive exports a verified snapshot.
+v5 adds agent_profile (seat registry) and stack_snapshot (append-only
+machine/stack captures reusing detect's read-only probes).
 
-Migrations live in migrations/ (v1..v4), applied forward-only and
+Migrations live in migrations/ (v1..v5), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 
@@ -35,6 +44,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import subprocess
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -44,7 +54,8 @@ SQL_DIR = Path(__file__).resolve().parent / "migrations"
 MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
               (2, SQL_DIR / "0002_fts5_rag.sql"),
               (3, SQL_DIR / "0003_caretaker.sql"),
-              (4, SQL_DIR / "0004_leases_checkpoints.sql")]
+              (4, SQL_DIR / "0004_leases_checkpoints.sql"),
+              (5, SQL_DIR / "0005_agents_stack.sql")]
 SGT = timezone(timedelta(hours=8))
 
 
@@ -271,7 +282,8 @@ def cmd_update(args):
 
 _KNOWN_TABLES = ("schema_migrations", "ticket", "ticket_gate", "evidence",
                  "pr_link", "cost_event", "job_folder", "retention_event",
-                 "export_jsonl", "lease", "checkpoint", "episode", "decision")
+                 "export_jsonl", "lease", "checkpoint", "episode", "decision",
+                 "agent_profile", "stack_snapshot")
 
 
 def _table_counts(conn) -> dict[str, int]:
@@ -367,10 +379,212 @@ def cmd_status(args):
     with db_conn(db) as conn:
         print(f"db: {db}")
         print(f"user_version: {user_version(conn)}")
-        for table in ("ticket", "lease", "checkpoint", "evidence", "ticket_gate"):
+        for table in ("ticket", "lease", "checkpoint", "evidence", "ticket_gate",
+                      "agent_profile", "stack_snapshot"):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                             (table,)).fetchone():
                 print(f"  {table}: {conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]} rows")
+
+
+# ---------------------------------------------------------------- agents
+
+def cmd_agent_add(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "agent_profile")
+        conn.execute(
+            "INSERT INTO agent_profile (seat_id, display_name, role, harness, model,"
+            " soul_path, agents_path, status, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(seat_id) DO UPDATE SET display_name=excluded.display_name,"
+            " role=excluded.role, harness=excluded.harness, model=excluded.model,"
+            " soul_path=excluded.soul_path, agents_path=excluded.agents_path,"
+            " status=excluded.status, updated_at=excluded.updated_at",
+            (args.seat_id, args.display_name or "", args.role or "",
+             args.harness or "", args.model or "", args.soul_path or "",
+             args.agents_path or "", args.status, now_sgt()))
+        conn.commit()
+    print(f"agent {args.seat_id} saved")
+
+
+def _agent_rows(conn):
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM agent_profile ORDER BY seat_id")]
+
+
+def cmd_agent_list(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "agent_profile")
+        rows = _agent_rows(conn)
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        for r in rows:
+            print(f"{r['seat_id']}\t{r['display_name']}\t{r['role']}\t"
+                  f"{r['harness']}\t{r['model']}\t{r['status']}")
+        if not rows:
+            print("no agents recorded", file=sys.stderr)
+
+
+def cmd_agent_show(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "agent_profile")
+        row = conn.execute("SELECT * FROM agent_profile WHERE seat_id = ?",
+                           (args.seat_id,)).fetchone()
+    if not row:
+        raise SystemExit(f"error: unknown agent {args.seat_id!r}")
+    print(json.dumps(dict(row), indent=2, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------- stack
+
+def _ram_bytes():
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        pass
+    if sys.platform == "win32":  # os.sysconf has no page keys on Windows
+        import ctypes
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(stat)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return int(stat.ullTotalPhys)
+    return None
+
+
+def _gpu_probe(which=shutil.which):
+    """(gpu name, vram bytes) via nvidia-smi if present; (None, None) otherwise."""
+    path = which("nvidia-smi")
+    if not path:
+        return None, None
+    try:
+        out = subprocess.run(
+            [path, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+        name, _, total_mib = out.splitlines()[0].partition(",")
+        return name.strip(), int(float(total_mib.strip()) * 1024 * 1024)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None, None
+
+
+def _engine_probe(which=shutil.which):
+    """(name, version) for the `claude` CLI if on PATH; defaults when unset."""
+    path = which("claude")
+    if not path:
+        return "unknown", None
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True,
+                             text=True, timeout=10, check=True).stdout.strip()
+        return "claude-code", out.splitlines()[0] if out else None
+    except (OSError, subprocess.SubprocessError):
+        return "claude-code", None
+
+
+def _kranial_version():
+    try:
+        out = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent),
+                              "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=10, check=True)
+        return out.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def capture_stack(db=None, home=None, which=shutil.which) -> dict:
+    """Read-only probes only (reuses detect_stack); never installs anything.
+    Fields the probes cannot determine stay None; engine/harness fall back
+    to 'unknown' when their CLI is absent."""
+    db = Path(db) if db else default_db_path()
+    info = detect_stack(db=db, home=home, which=which)
+    gpu, vram = _gpu_probe(which)
+    engine_name, engine_version = _engine_probe(which)
+    schema = None
+    if db.exists():
+        try:
+            with _ro_conn(db) as conn:
+                schema = user_version(conn)
+        except SystemExit:
+            schema = None
+    config_text = "{}"
+    config_path = _config_home(home) / "config.json"
+    if config_path.exists():
+        try:
+            config_text = config_path.read_text(encoding="utf-8")
+        except OSError:
+            config_text = "{}"
+    return {
+        "captured_at": now_sgt(), "hostname": platform.node(),
+        "os": f"{info['platform']} {info['platform_release']}",
+        "cpu": f"{info['machine']} cpu_count={info['cpu_count']} "
+               f"processor={platform.processor() or 'unknown'}",
+        "ram_bytes": _ram_bytes(), "gpu": gpu, "vram_bytes": vram,
+        "python_version": info["python"],
+        "kranial_version": _kranial_version(), "kranial_schema": schema,
+        "engine_name": engine_name, "engine_version": engine_version,
+        "engine_model": None, "harness_name": "kranial-cli",
+        "harness_version": _kranial_version(),
+        "config_json": config_text, "source": "cli:stack capture"}
+
+
+def cmd_stack_capture(args):
+    snap = capture_stack(db=args.db, home=args.home)
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "stack_snapshot")
+        cur = conn.execute(
+            "INSERT INTO stack_snapshot (captured_at, hostname, os, cpu, ram_bytes,"
+            " gpu, vram_bytes, python_version, kranial_version, kranial_schema,"
+            " engine_name, engine_version, engine_model, harness_name,"
+            " harness_version, config_json, source)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (snap["captured_at"], snap["hostname"], snap["os"], snap["cpu"],
+             snap["ram_bytes"], snap["gpu"], snap["vram_bytes"],
+             snap["python_version"], snap["kranial_version"], snap["kranial_schema"],
+             snap["engine_name"], snap["engine_version"], snap["engine_model"],
+             snap["harness_name"], snap["harness_version"], snap["config_json"],
+             snap["source"]))
+        conn.commit()
+        snap["id"] = cur.lastrowid
+    if args.json:
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+    else:
+        print(f"stack snapshot {cur.lastrowid} captured at {snap['captured_at']} "
+              f"({snap['hostname']} {snap['os']})")
+
+
+def cmd_stack_list(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "stack_snapshot")
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM stack_snapshot ORDER BY id DESC LIMIT ?",
+            (args.limit,))]
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        for r in rows:
+            print(f"{r['id']}\t{r['captured_at']}\t{r['hostname']}\t{r['os']}\t"
+                  f"gpu={r['gpu'] or '-'}\tengine={r['engine_name']} {r['engine_version'] or '-'}"
+                  f"\tkranial={r['kranial_version']} schema={r['kranial_schema']}")
+        if not rows:
+            print("no stack snapshots recorded", file=sys.stderr)
+
+
+def cmd_stack_show(args):
+    with db_conn(Path(args.db)) as conn:
+        _require_table(conn, "stack_snapshot")
+        row = conn.execute("SELECT * FROM stack_snapshot WHERE id = ?",
+                           (args.id,)).fetchone()
+    if not row:
+        raise SystemExit(f"error: unknown stack snapshot id {args.id}")
+    print(json.dumps(dict(row), indent=2, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------- dashboard
@@ -390,8 +604,30 @@ def _ro_conn(db: Path) -> sqlite3.Connection:
     return conn
 
 
-def _dashboard_data(db: Path, limit: int = 20) -> dict:
-    now = now_sgt()
+def _parse_iso(value):
+    """Parse an ISO timestamp (naive values assumed SGT); None on failure."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=SGT)
+
+
+def _age_str(now: datetime, then: datetime) -> str:
+    seconds = max(0, int((now - then).total_seconds()))
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60}s"
+    if seconds < 86400:
+        return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
+    return f"{seconds // 86400}d {(seconds % 86400) // 3600}h"
+
+
+def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int = 30,
+                    age_threshold_hours: int = 24, now_iso: str | None = None) -> dict:
+    now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
+    now = _fmt_iso(now_dt)
     with _ro_conn(db) as conn:
         version = user_version(conn)
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
@@ -442,12 +678,88 @@ def _dashboard_data(db: Path, limit: int = 20) -> dict:
                 "SELECT ticket_id, gate, inspector, outcome, at, verbatim,"
                 " decision_md_anchor FROM ticket_gate ORDER BY id DESC LIMIT ?",
                 (limit,))]
+
+        # ---- v2: stalled / agents / stack (all read-only, thresholds configurable)
+        # Stalled rules (each ticket may carry several reasons):
+        #   1. active lease expired (expires_at <= now)
+        #   2. heartbeat age > heartbeat_threshold_minutes (default 30m)
+        #   3. OPEN/BLOCKED ticket created > age_threshold_hours ago
+        #      (created_date is date-only, taken as 00:00 SGT that day)
+        #   4. active lease (claimed) but no checkpoint rows for the ticket
+        stalled = []
+        if _has_table(conn, "ticket") and _has_table(conn, "lease"):
+            by_ticket: dict[str, list[str]] = {}
+            age_cutoff = now_dt - timedelta(hours=age_threshold_hours)
+            hb_cutoff = now_dt - timedelta(minutes=heartbeat_threshold_minutes)
+            for t in conn.execute(
+                    "SELECT id, status, created_date, assignee FROM ticket"
+                    " WHERE status IN ('OPEN', 'BLOCKED')"):
+                created = _parse_iso(t["created_date"])
+                if created and created < age_cutoff:
+                    by_ticket.setdefault(t["id"], []).append(
+                        f"OPEN/BLOCKED age {_age_str(now_dt, created)}"
+                        f" > {age_threshold_hours}h (created {t['created_date']})")
+            for lease in conn.execute(
+                    "SELECT * FROM lease WHERE released_at IS NULL"):
+                reasons = []
+                exp, hb = _parse_iso(lease["expires_at"]), _parse_iso(lease["heartbeat_at"])
+                if exp and exp <= now_dt:
+                    reasons.append(f"lease expired {_age_str(now_dt, exp)} ago"
+                                   f" (expires {lease['expires_at']})")
+                if hb and hb < hb_cutoff:
+                    reasons.append(f"heartbeat age {_age_str(now_dt, hb)}"
+                                   f" > {heartbeat_threshold_minutes}m")
+                if not conn.execute(
+                        "SELECT 1 FROM checkpoint WHERE ticket_id = ? LIMIT 1",
+                        (lease["ticket_id"],)).fetchone():
+                    reasons.append("claimed, no checkpoint")
+                if reasons:
+                    by_ticket.setdefault(lease["ticket_id"], []).extend(
+                        [f"{r} (holder {lease['holder']})" for r in reasons])
+            stalled = [{"ticket_id": tid, "reasons": reasons}
+                       for tid, reasons in sorted(by_ticket.items())]
+
+        agents = []
+        if _has_table(conn, "agent_profile"):
+            for prof in conn.execute(
+                    "SELECT * FROM agent_profile ORDER BY seat_id"):
+                lease = conn.execute(
+                    "SELECT * FROM lease WHERE released_at IS NULL"
+                    " AND (holder = ? OR holder = ?) ORDER BY id DESC LIMIT 1",
+                    (prof["seat_id"], prof["display_name"])).fetchone() \
+                    if _has_table(conn, "lease") else None
+                latest_cp = None
+                if lease and _has_table(conn, "checkpoint"):
+                    cp = conn.execute(
+                        "SELECT * FROM checkpoint WHERE ticket_id = ?"
+                        " ORDER BY seq DESC LIMIT 1", (lease["ticket_id"],)).fetchone()
+                    if cp:
+                        latest_cp = dict(cp)
+                        latest_cp["sha256_ok"] = hashlib.sha256(
+                            cp["state_json"].encode("utf-8")).hexdigest() \
+                            == cp["state_sha256"]
+                agents.append({"profile": dict(prof),
+                               "active_lease": dict(lease) if lease else None,
+                               "latest_checkpoint": latest_cp})
+
+        stack_latest = None
+        if _has_table(conn, "stack_snapshot"):
+            row = conn.execute(
+                "SELECT * FROM stack_snapshot ORDER BY id DESC LIMIT 1").fetchone()
+            if row:
+                stack_latest = dict(row)
+                captured = _parse_iso(row["captured_at"])
+                stack_latest["captured_age"] = (
+                    _age_str(now_dt, captured) if captured else None)
     return {"generated_at": now, "db_path": str(db), "db_bytes": db.stat().st_size,
             "db_sha256": _sha256_file(db), "user_version": version,
             "integrity": integrity, "pending_migrations": pending,
             "python": sys.version.split()[0], "sqlite_version": sqlite3.sqlite_version,
             "table_counts": counts, "tickets": tickets, "leases": leases,
-            "checkpoints": checkpoints, "gates": gates}
+            "checkpoints": checkpoints, "gates": gates,
+            "stalled": stalled, "agents": agents, "stack_latest": stack_latest,
+            "stall_thresholds": {"heartbeat_minutes": heartbeat_threshold_minutes,
+                                 "age_hours": age_threshold_hours}}
 
 
 def _esc(value) -> str:
@@ -460,7 +772,10 @@ def _table(headers, rows):
     head = "".join(f"<th>{_esc(h)}</th>" for h in headers)
     body = "".join("<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in row) + "</tr>"
                    for row in rows)
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+    # Scroll container: wide tables scroll inside their own box instead of
+    # squeezing narrow columns (v1 wrapping defect).
+    return (f'<div class="tbl-scroll"><table><thead><tr>{head}</tr></thead>'
+            f"<tbody>{body}</tbody></table></div>")
 
 
 def _render_dashboard(data: dict) -> str:
@@ -483,6 +798,32 @@ def _render_dashboard(data: dict) -> str:
                 r["sha256_ok"], r["state_sha256"]] for r in data["checkpoints"]]
     gate_rows = [[r["ticket_id"], r["gate"], r["inspector"], r["outcome"],
                   r["at"], r["verbatim"]] for r in g["recent"]]
+    stalled_rows = [[s["ticket_id"], "; ".join(s["reasons"])]
+                    for s in data.get("stalled", [])]
+    agent_rows = []
+    for a in data.get("agents", []):
+        p, lease, cp = a["profile"], a["active_lease"], a["latest_checkpoint"]
+        agent_rows.append([
+            p["seat_id"], p["display_name"], p["role"], p["harness"], p["model"],
+            p["status"], lease["ticket_id"] if lease else "-",
+            lease["expires_at"] if lease else "-",
+            f"seq {cp['seq']} @ {cp['created_at']} ok={cp['sha256_ok']}"
+            if cp else "-"])
+    stack = data.get("stack_latest")
+    if stack:
+        stack_rows = [
+            ["captured_at", f"{stack['captured_at']} (age: {stack.get('captured_age') or 'unknown'})"],
+            ["hostname", stack["hostname"]], ["os", stack["os"]],
+            ["cpu", stack["cpu"]], ["ram_bytes", stack["ram_bytes"]],
+            ["gpu", stack["gpu"]], ["vram_bytes", stack["vram_bytes"]],
+            ["python_version", stack["python_version"]],
+            ["kranial_version", stack["kranial_version"]],
+            ["kranial_schema", stack["kranial_schema"]],
+            ["engine", f"{stack['engine_name']} {stack['engine_version'] or ''} (model: {stack['engine_model'] or '-'})"],
+            ["harness", f"{stack['harness_name']} {stack['harness_version'] or ''}"],
+            ["source", stack["source"]]]
+    else:
+        stack_rows = []
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -490,8 +831,9 @@ def _render_dashboard(data: dict) -> str:
 <style>
 body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:1100px;padding:0 1rem;line-height:1.45}}
 h1{{font-size:1.5rem}} h2{{font-size:1.15rem;margin-top:2rem;border-bottom:1px solid #ccc;padding-bottom:.25rem}}
-table{{border-collapse:collapse;width:100%}} th,td{{border:1px solid #ccc;padding:.35rem .5rem;text-align:left;vertical-align:top;word-break:break-word}}
-th{{background:#eee}} .empty{{color:#666;font-style:italic}}
+.tbl-scroll{{overflow-x:auto}} .tbl-scroll table{{border-collapse:collapse;width:100%;min-width:900px}}
+th,td{{border:1px solid #ccc;padding:.35rem .5rem;text-align:left;vertical-align:top;overflow-wrap:anywhere;max-width:420px}}
+th{{background:#eee;white-space:nowrap}} .empty{{color:#666;font-style:italic}}
 .meta{{color:#555}} .bad{{color:#b00020;font-weight:600}}
 </style></head><body>
 <h1>kranial dashboard</h1>
@@ -506,6 +848,22 @@ Read-only: generating this page does not modify the DB.</p>
 {_table(["Field", "Value"], health_rows)}
 <h3>Table counts</h3>
 {_table(["Table", "Rows"], count_rows)}
+
+<h2>Stalled</h2>
+<p>Thresholds: heartbeat age &gt; {_esc(data['stall_thresholds']['heartbeat_minutes'])}m,
+OPEN/BLOCKED age &gt; {_esc(data['stall_thresholds']['age_hours'])}h, plus expired leases
+and claimed tickets with no checkpoint. {_esc(len(data.get('stalled', [])))} stalled ticket(s).</p>
+{_table(["Ticket", "Reasons (with age)"], stalled_rows)}
+
+<h2>Agents</h2>
+<p>Profile registry joined to the active lease (holder = seat_id or display_name)
+and that ticket's latest checkpoint.</p>
+{_table(["Seat", "Display name", "Role", "Harness", "Model", "Status",
+         "Active ticket", "Lease expires", "Latest checkpoint"], agent_rows)}
+
+<h2>Stack</h2>
+{"" if stack else '<p class="empty">not captured yet — run <code>python kranial.py stack capture</code>.</p>'}
+{_table(["Field", "Value"], stack_rows) if stack else ""}
 
 <h2>Tickets</h2>
 <p>{_esc(sum(r['count'] for r in d['by_status']))} tickets total.</p>
@@ -537,7 +895,10 @@ Read-only: generating this page does not modify the DB.</p>
 
 def cmd_dashboard(args):
     db = Path(args.db)
-    data = _dashboard_data(db, limit=args.limit)
+    data = _dashboard_data(db, limit=args.limit,
+                           heartbeat_threshold_minutes=args.heartbeat_threshold_minutes,
+                           age_threshold_hours=args.age_threshold_hours,
+                           now_iso=args.now)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(_render_dashboard(data), encoding="utf-8")
@@ -735,6 +1096,32 @@ def build_parser():
     a.add_argument("--out", default="dashboard.html")
     a.add_argument("--json", action="store_true")
     a.add_argument("--limit", type=int, default=20)
+    a.add_argument("--heartbeat-threshold-minutes", type=int, default=30)
+    a.add_argument("--age-threshold-hours", type=int, default=24)
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+
+    ag = sub.add_parser("agent")
+    ag_sub = ag.add_subparsers(dest="agent_cmd", required=True)
+    a = ag_sub.add_parser("add"); a.set_defaults(fn=cmd_agent_add)
+    a.add_argument("--seat-id", required=True); a.add_argument("--display-name")
+    a.add_argument("--role"); a.add_argument("--harness"); a.add_argument("--model")
+    a.add_argument("--soul-path"); a.add_argument("--agents-path")
+    a.add_argument("--status", default="ACTIVE",
+                   choices=["ACTIVE", "IDLE", "PAUSED", "ARCHIVED"])
+    a = ag_sub.add_parser("list"); a.set_defaults(fn=cmd_agent_list)
+    a.add_argument("--json", action="store_true")
+    a = ag_sub.add_parser("show"); a.set_defaults(fn=cmd_agent_show)
+    a.add_argument("--seat-id", required=True)
+
+    st = sub.add_parser("stack")
+    st_sub = st.add_subparsers(dest="stack_cmd", required=True)
+    a = st_sub.add_parser("capture"); a.set_defaults(fn=cmd_stack_capture)
+    a.add_argument("--json", action="store_true"); a.add_argument("--home")
+    a = st_sub.add_parser("list"); a.set_defaults(fn=cmd_stack_list)
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--limit", type=int, default=20)
+    a = st_sub.add_parser("show"); a.set_defaults(fn=cmd_stack_show)
+    a.add_argument("--id", type=int, required=True)
 
     a = sub.add_parser("add-ticket"); a.set_defaults(fn=cmd_add_ticket)
     a.add_argument("--ticket", required=True); a.add_argument("--assignee", required=True)

@@ -34,14 +34,14 @@ class KranialTests(unittest.TestCase):
                          " VALUES ('T-K1', '2026-12-26', 'Sherry')")
             conn.commit()
 
-    def test_migrate_idempotent_v4(self):
-        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4])
+    def test_migrate_idempotent_v5(self):
+        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5])
         self.assertEqual(k.migrate(self.db), [])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 4)
+            self.assertEqual(k.user_version(conn), 5)
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertTrue({"lease", "checkpoint"} <= tables)
+            self.assertTrue({"lease", "checkpoint", "agent_profile", "stack_snapshot"} <= tables)
 
     def test_compaction_resume_fidelity(self):
         """Checkpoint state survives a simulated compaction: new process,
@@ -157,7 +157,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "ALBERT"))
-        self.assertEqual(self._uv(), 4)
+        self.assertEqual(self._uv(), 5)
         # Second run keeps config, no error; --force rewrites it.
         (self.home / "config.json").write_text("{}", encoding="utf-8")
         self.assertEqual(run_cli("setup", "--home", str(self.home), db=self.db).returncode, 0)
@@ -176,7 +176,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.db.parent / "backup").exists())
         res = run_cli("update", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._uv(), 4)
+        self.assertEqual(self._uv(), 5)
         backups = list((self.db.parent / "backup").iterdir())
         self.assertEqual(len(backups), 1)
         manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
@@ -199,7 +199,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         dest = next(out.iterdir())
         manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["user_version"], 4)
+        self.assertEqual(manifest["user_version"], 5)
         self.assertEqual(manifest["tables"]["ticket"], 1)
         import hashlib
         self.assertEqual(manifest["sha256"], hashlib.sha256(
@@ -256,7 +256,7 @@ class DashboardTests(unittest.TestCase):
         res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        self.assertEqual(data["user_version"], 4)
+        self.assertEqual(data["user_version"], 5)
         self.assertEqual(data["integrity"], "ok")
         self.assertEqual(data["table_counts"]["ticket"], 1)
         self.assertEqual(data["tickets"]["by_status"], [{"key": "OPEN", "count": 1}])
@@ -271,6 +271,146 @@ class DashboardTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("db missing", res.stderr)
         self.assertFalse(self.out.exists())
+
+
+class DashboardV2Tests(unittest.TestCase):
+    NOW = "2026-12-26T13:00:00+08:00"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        self.out = Path(self.tmp.name) / "dashboard.html"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _migrate_to_v4_only(self):
+        with k.db_conn(self.db) as conn:
+            for v in (1, 2, 3, 4):
+                conn.executescript((k.SQL_DIR /
+                                    ("schema_v1.sql" if v == 1 else f"000{v}_"
+                                     + {2: "fts5_rag", 3: "caretaker",
+                                        4: "leases_checkpoints"}[v] + ".sql")
+                                    ).read_text(encoding="utf-8"))
+                conn.commit()
+            conn.execute("PRAGMA user_version = 4")
+
+    def test_migration_v5_forward_only_from_v4(self):
+        self._migrate_to_v4_only()
+        self.assertEqual(k.migrate(self.db), [5])
+        self.assertEqual(k.migrate(self.db), [])
+        with k.db_conn(self.db) as conn:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertTrue({"agent_profile", "stack_snapshot"} <= tables)
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")]
+            self.assertEqual(cols[:3], ["seat_id", "display_name", "role"])
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(stack_snapshot)")]
+            self.assertIn("kranial_schema", cols)
+            self.assertIn("config_json", cols)
+
+    def test_agent_add_list_show_defaults_and_upsert(self):
+        k.migrate(self.db)
+        res = run_cli("agent", "add", "--seat-id", "Sherry", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        show = json.loads(run_cli("agent", "show", "--seat-id", "Sherry",
+                                  db=self.db).stdout)
+        self.assertEqual((show["display_name"], show["role"], show["status"]),
+                         ("", "", "ACTIVE"))
+        run_cli("agent", "add", "--seat-id", "Sherry", "--display-name",
+                "Sherry (lead)", "--role", "Lead Systems", "--model", "m1",
+                db=self.db)
+        show = json.loads(run_cli("agent", "show", "--seat-id", "Sherry",
+                                  db=self.db).stdout)
+        self.assertEqual(show["display_name"], "Sherry (lead)")
+        res = run_cli("agent", "list", "--json", db=self.db)
+        self.assertEqual(len(json.loads(res.stdout)), 1)
+        self.assertNotEqual(run_cli("agent", "show", "--seat-id", "Nope",
+                                    db=self.db).returncode, 0)
+
+    def test_stack_capture_list_show_defaults(self):
+        k.migrate(self.db)
+        res = run_cli("stack", "capture", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        snap = json.loads(res.stdout)
+        self.assertEqual(snap["id"], 1)
+        self.assertTrue(snap["python_version"])
+        self.assertEqual(snap["kranial_schema"], 5)
+        self.assertEqual(snap["config_json"], "{}")
+        self.assertIn(snap["engine_name"], ("claude-code", "unknown"))
+        rows = json.loads(run_cli("stack", "list", "--json", db=self.db).stdout)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(run_cli("stack", "show", "--id", "1",
+                                            db=self.db).stdout)["id"], 1)
+        self.assertNotEqual(run_cli("stack", "show", "--id", "99",
+                                    db=self.db).returncode, 0)
+
+    def _seed_stalled_and_healthy(self):
+        k.migrate(self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket (id, created_date, assignee, status)"
+                         " VALUES ('T-STALLED', '2026-12-26', 'Sherry', 'OPEN')")
+            conn.execute("INSERT INTO ticket (id, created_date, assignee, status)"
+                         " VALUES ('T-HEALTHY', '2026-12-26', 'Sherry', 'OPEN')")
+            conn.execute("INSERT INTO ticket (id, created_date, assignee, status)"
+                         " VALUES ('T-OLD', '2026-12-20', 'Carrie', 'BLOCKED')")
+            conn.commit()
+        run_cli("agent", "add", "--seat-id", "Sherry", "--display-name",
+                "Sherry", "--role", "Lead Systems", db=self.db)
+        # Stalled: expired lease, old heartbeat, no checkpoint.
+        self.assertEqual(run_cli("claim", "--ticket", "T-STALLED", "--holder",
+                                 "Sherry", "--ttl-seconds", "60",
+                                 "--at", "2026-12-26T11:00:00+08:00",
+                                 db=self.db).returncode, 0)
+        # Healthy: fresh lease + checkpoint.
+        self.assertEqual(run_cli("claim", "--ticket", "T-HEALTHY", "--holder",
+                                 "Sherry", "--ttl-seconds", "3600",
+                                 "--at", "2026-12-26T12:50:00+08:00",
+                                 db=self.db).returncode, 0)
+        self.assertEqual(run_cli("checkpoint", "--ticket", "T-HEALTHY",
+                                 "--holder", "Sherry",
+                                 "--state-json", '{"step": 1}',
+                                 db=self.db).returncode, 0)
+
+    def _dashboard_json(self):
+        res = run_cli("dashboard", "--out", str(self.out), "--json",
+                      "--now", self.NOW, db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout)
+
+    def test_stalled_rules_and_agent_join(self):
+        self._seed_stalled_and_healthy()
+        data = self._dashboard_json()
+        stalled = {s["ticket_id"]: s["reasons"] for s in data["stalled"]}
+        self.assertIn("T-STALLED", stalled)
+        joined = " ".join(stalled["T-STALLED"])
+        self.assertIn("expired", joined)
+        self.assertIn("heartbeat age", joined)
+        self.assertIn("no checkpoint", joined)
+        self.assertIn("T-OLD", stalled)  # BLOCKED, created 6 days ago
+        self.assertNotIn("T-HEALTHY", stalled)
+        agent = next(a for a in data["agents"] if a["profile"]["seat_id"] == "Sherry")
+        self.assertEqual(agent["active_lease"]["ticket_id"], "T-HEALTHY")
+        self.assertEqual(agent["latest_checkpoint"]["ticket_id"], "T-HEALTHY")
+        self.assertTrue(agent["latest_checkpoint"]["sha256_ok"])
+
+    def test_dashboard_v2_sections_and_not_captured_yet(self):
+        self._seed_stalled_and_healthy()
+        res = run_cli("dashboard", "--out", str(self.out), "--now", self.NOW,
+                      db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        page = self.out.read_text(encoding="utf-8")
+        for section in ("<h2>Stalled</h2>", "<h2>Agents</h2>", "<h2>Stack</h2>"):
+            self.assertIn(section, page)
+        self.assertIn("not captured yet", page)
+        self.assertIn("T-STALLED", page)
+        self.assertIn('class="tbl-scroll"', page)  # narrow-column fix
+        run_cli("stack", "capture", db=self.db)
+        data = self._dashboard_json()
+        self.assertIsNotNone(data["stack_latest"])
+        self.assertIsNotNone(data["stack_latest"]["captured_age"])
+        self.assertEqual(data["stall_thresholds"],
+                         {"heartbeat_minutes": 30, "age_hours": 24})
 
 
 if __name__ == "__main__":

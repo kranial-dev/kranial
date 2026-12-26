@@ -1,7 +1,8 @@
 # kranial (alpha)
 
 Lease + checkpoint resume layer over the SQLite production ledger.
-Stdlib-only Python CLI; migrations v1–v4 in `migrations/`.
+Stdlib-only Python CLI; migrations v1–v5 in `migrations/` (v5 adds
+`agent_profile` + `stack_snapshot`).
 
 ## Prerequisites
 
@@ -30,7 +31,7 @@ counts. Always run `migrate` first; other commands fail with
 ## Example flow
 
 ```sh
-# 1. Create/upgrade the DB (idempotent; prints applied versions, e.g. [1, 2, 3, 4])
+# 1. Create/upgrade the DB (idempotent; prints applied versions, e.g. [1, 2, 3, 4, 5])
 python kranial.py migrate
 
 # 2. Create the ticket first — claim/checkpoint/resume/gate/evidence all
@@ -92,20 +93,57 @@ python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
 python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
 ```
 
+## Agents & stack (v5)
+
+```sh
+# Seat registry: add upserts by --seat-id (display_name/role/harness/model/
+# soul_path/agents_path default to '', status defaults to ACTIVE, updated_at
+# stamped on every write). list prints one line per seat (--json for rows);
+# show prints one profile as JSON.
+python kranial.py agent add --seat-id Sherry --display-name Sherry \
+  --role "Lead Systems & Engine Coder" --harness MausBot --model claude-opus-5-6
+python kranial.py agent list [--json]
+python kranial.py agent show --seat-id Sherry
+
+# Stack capture: read-only probes only, reusing `detect` (plus RAM, an
+# optional nvidia-smi GPU probe, and a `claude --version` engine probe —
+# nothing is installed). Fields the probes cannot determine stay NULL;
+# engine/harness fall back to 'unknown'/'kranial-cli'. config_json is the
+# ~/.kranial/config.json text ('{}' when no config exists). Snapshots are
+# append-only; list is newest first, show takes --id.
+python kranial.py stack capture [--json] [--home DIR]
+python kranial.py stack list [--json] [--limit N]
+python kranial.py stack show --id 1
+```
+
 ## Dashboard
 
 ```sh
 # Render a self-contained static HTML page (no external assets, no JS data
 # fetches) with Health (integrity, user_version, pending migrations, table
-# counts), Tickets (by status/assignee, recent), Leases (active/expired,
+# counts), Stalled (expired lease, heartbeat age > threshold, OPEN/BLOCKED
+# age > threshold, claimed ticket with no checkpoint — each with reason +
+# age), Agents (profile registry joined to active lease + latest checkpoint),
+# Stack (latest snapshot + captured age, or an explicit "not captured yet"
+# state), Tickets (by status/assignee, recent), Leases (active/expired,
 # recent, latest checkpoint per ticket) and Gates (by gate/outcome, recent
-# decisions). Read-only: the DB is opened mode=ro and never created or
-# modified. --out defaults to dashboard.html in the current directory;
-# --json also prints the same data as JSON; --limit caps recent rows (20).
+# decisions). Wide tables scroll inside their own container on narrow
+# viewports instead of squeezing columns. Read-only: the DB is opened
+# mode=ro and never created or modified. --out defaults to dashboard.html
+# in the current directory; --json also prints the same data as JSON;
+# --limit caps recent rows (20). Stall thresholds are configurable:
+# --heartbeat-threshold-minutes (default 30), --age-threshold-hours
+# (default 24; created_date is date-only, taken as 00:00 SGT), and --now
+# pins 'now' for reproducible renders.
 python kranial.py --db D:\Kranial\data\transcendence.sqlite dashboard \
-  --out D:\Agents\Shared\jobs\2026-12-26\T-KRANIAL-DASHBOARD\dashboard.html
+  --out D:\Agents\Shared\jobs\2026-12-26\T-KRANIAL-DASHBOARD-V2\dashboard.html
 python kranial.py dashboard --json --limit 10
 ```
+
+Note: as of T-KRANIAL-DASHBOARD-V2 the live DB `D:\Kranial\data\transcendence.sqlite`
+is still at schema v4 — the v5 migration is forward-only and has not been
+applied to it yet; dashboard v2 renders against it read-only (Agents/Stack
+sections show empty / "not captured yet", pending migrations lists 5).
 
 Tests: `python -m unittest discover -s tests` (from repo root).
 
