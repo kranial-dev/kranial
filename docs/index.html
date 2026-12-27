@@ -82,21 +82,55 @@
     <figcaption>Benchmark comparison panel. <a href="benchmark.html">Full report, reproducible script, and sanitized results</a>.</figcaption>
   </figure>
 
-  <h2>Install</h2>
-  <p>Prerequisites: <strong>Python 3.10+</strong>. No third-party dependencies — the CLI uses only the Python standard library. Published on PyPI as <code class="inline">kranial</code> (alpha).</p>
+  <h2 id="quickstart">Quickstart — five steps, in order</h2>
+  <p>Prerequisites: <strong>Python 3.10+</strong>. No third-party dependencies — the CLI uses only the Python standard library. Published on PyPI as <code class="inline">kranial</code> (alpha). Do these in order; stop conditions are part of each step — if a step fails, fix that step before continuing, do not skip ahead.</p>
+
+  <h3>1. Install</h3>
   <pre><code>pip install kranial
 kranial --help</code></pre>
-  <p>Or run from a clone without installing:</p>
-  <pre><code>python -m kranial --help</code></pre>
-  <p>First steps after install — plan first, then scaffold, then claim a ticket and checkpoint:</p>
-  <pre><code>python kranial.py setup --plan   # detect + gated install plan, touches nothing
-python kranial.py setup          # scaffold the home directory, write defaults, migrate
-python kranial.py status         # inspect the resolved database
-python kranial.py add-ticket --ticket T-EXAMPLE-1 --assignee alice
-python kranial.py claim --ticket T-EXAMPLE-1 --holder alice
-python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
-  --state-json '{"step":"claimed","status":"in-progress"}'
-python kranial.py resume --ticket T-EXAMPLE-1</code></pre>
+  <p>From a clone without installing, use <code class="inline">python -m kranial --help</code> (or <code class="inline">python kranial.py --help</code>) instead — every <code class="inline">kranial …</code> command below then runs as <code class="inline">python -m kranial …</code> / <code class="inline">python kranial.py …</code>.</p>
+
+  <h3>2. Setup — creates <code class="inline">~/.kranial</code> and migrates the DB</h3>
+  <p>With no <code class="inline">--home</code>, <code class="inline">setup</code> resolves the home to <code class="inline">~/.kranial</code> (Windows: <code class="inline">%USERPROFILE%\.kranial</code>) and creates, under it, <code class="inline">data/</code>, <code class="inline">shared/jobs/</code>, <code class="inline">backups/</code>, and <code class="inline">archives/</code>, writes <code class="inline">config.json</code> (<code class="inline">db=&lt;home&gt;/data/kranial.sqlite</code>), and migrates that DB. Preview first — <code class="inline">--dry-run</code> writes nothing:</p>
+  <pre><code>kranial setup --dry-run
+kranial setup</code></pre>
+  <p>Expect <code class="inline">setup ok: db=&lt;home&gt;/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7]</code>. <code class="inline">--plan</code> (hardware/stack detection and the gated install plan) touches nothing and is not a substitute for <code class="inline">setup</code>. <code class="inline">setup</code> is idempotent: re-running fills only unset config defaults and never moves or renames an existing (adopted) DB.</p>
+
+  <h3>3. Install the guide</h3>
+  <p>Copy the bundled <code class="inline">KRANIAL_SEAT_GUIDE.md</code> into the home (<code class="inline">&lt;home&gt;/KRANIAL_SEAT_GUIDE.md</code>, i.e. <code class="inline">~/.kranial/KRANIAL_SEAT_GUIDE.md</code> by default):</p>
+  <pre><code>kranial guide install
+kranial guide path</code></pre>
+  <p><code class="inline">guide install</code> prints the destination with byte count and sha256; if the guide is already installed it reports that and writes nothing unless <code class="inline">--force</code> is given. If the guide is missing, STOP and report — do not improvise the lifecycle.</p>
+
+  <h3>4. Paste the Soul pointer</h3>
+  <p>Paste these <strong>exact two lines</strong> into each seat&rsquo;s Soul — its standing instructions / <code class="inline">SOUL.md</code> / agent-profile instructions, <strong>above any role blocks</strong>, before assigning it a ticket. They are the Soul pointer pinned in <a href="https://github.com/kranial-dev/kranial/blob/main/kranial/KRANIAL_SEAT_GUIDE.md">KRANIAL_SEAT_GUIDE.md</a>:</p>
+  <pre><code>Kranial: on every ticket, claim your lease first, checkpoint state before any long step or context compaction, record evidence with hash, and stop at the named gate — a claim or checkpoint without its hash is not done.
+Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.</code></pre>
+  <p>Then add role-specific Soul blocks from the CLI (paste-ready; full contracts in <code class="inline">kranial/ROLES.md</code>):</p>
+  <pre><code>kranial roles show --role worker      # worker seat
+kranial roles show --role decomposer  # ticket writer
+kranial roles show --role inspector   # evidence inspector
+kranial roles show --role gatekeeper  # human final gate</code></pre>
+
+  <h3>5. First ticket smoke — claim, checkpoint, resume</h3>
+  <p>Create the ticket first, then claim, checkpoint, and resume in a new process. A claim or checkpoint without its hash is not done:</p>
+  <pre><code>kranial add-ticket --ticket T-EXAMPLE-1 --assignee alice
+kranial claim --ticket T-EXAMPLE-1 --holder alice
+kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
+  --state-json '{"step":"claimed","status":"in-progress"}' --require-lease
+kranial resume --ticket T-EXAMPLE-1</code></pre>
+  <p><code class="inline">claim</code> prints the lease expiry; <code class="inline">checkpoint</code> prints its seq and full 64-char sha256; <code class="inline">resume</code> must show the active lease and the latest checkpoint with <code class="inline">sha256_ok: true</code>. If <code class="inline">resume</code> does not, STOP and re-checkpoint with <code class="inline">--require-lease</code> before doing any work. Then continue with evidence, gate, and close as in the <a href="https://github.com/kranial-dev/kranial#quickstart">worked example on GitHub</a>.</p>
+
+  <h2>Database guide</h2>
+  <p>Path resolution, first match wins:</p>
+  <ol>
+    <li><code class="inline">--db &lt;path&gt;</code> on any command (global, before the subcommand).</li>
+    <li><code class="inline">$KRANIAL_DB</code></li>
+    <li><code class="inline">config.json</code> <code class="inline">"db"</code> (written by <code class="inline">setup</code>)</li>
+    <li><code class="inline">&lt;home&gt;/data/kranial.sqlite</code> — home is <code class="inline">--home</code>, else <code class="inline">$KRANIAL_HOME</code>, else <code class="inline">~/.kranial</code>.</li>
+  </ol>
+  <p>Every other setting resolves the same way — explicit CLI flag, then environment variable, then <code class="inline">config.json</code>, then the built-in default. Fresh defaults are generic: no project or personal names are baked in. Setup writes <code class="inline">config.json</code> with defaults such as lease TTL 900 s, heartbeat/age stall thresholds (30 min / 24 h), and backup/archive directories under the DB parent. Adopting an existing database: point <code class="inline">--db</code> (or <code class="inline">$KRANIAL_DB</code>) at it. Setup never moves or renames the file; with <code class="inline">--no-migrate</code> it leaves the schema alone, otherwise only pending migrations are applied. Inspect the resolved database with <code class="inline">kranial status</code>. Migrations are forward-only: <code class="inline">migrate</code> applies only pending migrations when <code class="inline">user_version</code> is behind the latest; re-running applies nothing. Note: <code class="inline">connect()</code> opens the DB read-write (WAL) — for read-only inspection of a live DB use <code class="inline">mode=ro&amp;immutable=1</code> via sqlite3 directly.</p>
+
   <p>More: <a href="https://github.com/kranial-dev/kranial#quickstart">Quickstart on GitHub</a> &middot; <a href="https://pypi.org/project/kranial/">PyPI</a> &middot; <a href="https://github.com/kranial-dev/kranial/blob/main/kranial/KRANIAL_SEAT_GUIDE.md">Seat lifecycle guide</a>.</p>
 
   <footer>
