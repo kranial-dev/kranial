@@ -2237,6 +2237,42 @@ def cmd_sweep(args):
             print("released: [] (none expired)")
 
 
+# ---------------------------------------------------------------- guide
+def _guide_source() -> Path:
+    """Bundled KRANIAL_SEAT_GUIDE.md (package data next to __init__.py)."""
+    return Path(__file__).resolve().parent / "KRANIAL_SEAT_GUIDE.md"
+
+
+def _guide_dest(home) -> Path:
+    return _config_home(home) / "KRANIAL_SEAT_GUIDE.md"
+
+
+def cmd_guide_install(args):
+    src = _guide_source()
+    if not src.is_file():
+        raise SystemExit(f"error: bundled guide not found: {src}")
+    dest = _guide_dest(args.home)
+    if dest.exists() and not args.force:
+        print(f"guide already installed (use --force to overwrite): {dest}")
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = src.read_bytes()
+    dest.write_bytes(data)
+    print(f"guide installed: {dest} ({len(data)} bytes, sha256={hashlib.sha256(data).hexdigest()})")
+
+
+def cmd_guide_show(args):
+    src = _guide_source()
+    if not src.is_file():
+        raise SystemExit(f"error: bundled guide not found: {src}")
+    print(src.read_text(encoding="utf-8"))
+
+
+def cmd_guide_path(args):
+    print(f"source: {_guide_source()}")
+    print(f"destination: {_guide_dest(args.home)}")
+
+
 def cmd_add_ticket(args):
     # Single row per ticket id (design §2.1): re-registration updates the
     # attempt progression in place — never a second row, never a duplicate
@@ -3397,6 +3433,14 @@ def build_parser():
     a.add_argument("--json", action="store_true")
     a.add_argument("--baseline", help="path to a previous `metrics --json` snapshot to diff against")
     a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+
+    gd = sub.add_parser("guide")
+    gd_sub = gd.add_subparsers(dest="guide_cmd", required=True)
+    a = gd_sub.add_parser("install"); a.set_defaults(fn=cmd_guide_install)
+    a.add_argument("--home"); a.add_argument("--force", action="store_true")
+    a = gd_sub.add_parser("show"); a.set_defaults(fn=cmd_guide_show)
+    a = gd_sub.add_parser("path"); a.set_defaults(fn=cmd_guide_path)
+    a.add_argument("--home")
 
     a = sub.add_parser("sweep"); a.set_defaults(fn=cmd_sweep)
     a.add_argument("--json", action="store_true")

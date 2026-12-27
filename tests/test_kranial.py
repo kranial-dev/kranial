@@ -1069,6 +1069,49 @@ class DashboardPolishTests(unittest.TestCase):
         self.assertIn("sendbacks (REJECTED gates)", html)
         self.assertIn("claimed_no_checkpoint", html)
 
+
+
+class GuideInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_guide_install_byte_identical_idempotent_and_force(self):
+        src = ROOT / "kranial" / "KRANIAL_SEAT_GUIDE.md"
+        r1 = subprocess.run([sys.executable, "-m", "kranial", "guide", "install",
+                             "--home", str(self.home)],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        dest = self.home / "KRANIAL_SEAT_GUIDE.md"
+        self.assertEqual(dest.read_bytes(), src.read_bytes())
+        # Second run without --force is a no-op and says so.
+        r2 = subprocess.run([sys.executable, "-m", "kranial", "guide", "install",
+                             "--home", str(self.home)],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("already installed", r2.stdout)
+        # --force rewrites a corrupted copy.
+        dest.write_text("corrupt")
+        r3 = subprocess.run([sys.executable, "-m", "kranial", "guide", "install",
+                             "--home", str(self.home), "--force"],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(dest.read_bytes(), src.read_bytes())
+
+    def test_guide_show_and_path(self):
+        r = subprocess.run([sys.executable, "-m", "kranial", "guide", "show"],
+                           capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KRANIAL_SEAT_GUIDE.md", r.stdout)
+        r = subprocess.run([sys.executable, "-m", "kranial", "guide", "path",
+                            "--home", str(self.home)],
+                           capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(self.home / "KRANIAL_SEAT_GUIDE.md"), r.stdout)
+
 if __name__ == "__main__":
     unittest.main()
 
