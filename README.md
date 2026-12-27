@@ -60,6 +60,66 @@ python -m kranial --help
 
 On some systems the interpreter is `python3` instead of `python`.
 
+### Inject the Soul pointer (do this first)
+
+Kranial only works if every worker seat knows the lifecycle before it
+starts. Paste these exact two lines into each seat's **Soul** — its
+standing instructions / `SOUL.md` / agent-profile instructions, above
+any role blocks — before assigning it a ticket. They are the Soul
+pointer pinned in `KRANIAL_SEAT_GUIDE.md` §Soul pointer:
+
+```text
+Kranial: on every ticket, claim your lease first, checkpoint state before any long step or context compaction, record evidence with hash, and stop at the named gate — a claim or checkpoint without its hash is not done.
+Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.
+```
+
+Then add role-specific Soul blocks for the roles a seat holds, from
+the CLI (paste-ready; full contracts in `kranial/ROLES.md`):
+
+```sh
+python -m kranial roles show --role worker      # worker seat
+python -m kranial roles show --role decomposer  # ticket writer
+python -m kranial roles show --role inspector   # evidence inspector
+python -m kranial roles show --role gatekeeper  # human final gate
+```
+
+Novices wearing all roles as passes on one seat paste all four blocks
+into that one seat's Soul, with the two pointer lines above them.
+
+Install, then scaffold with `setup` (below). A real
+`setup --dry-run` on a fresh home prints the scaffold plan, then the
+gated recipe plan — nothing is written:
+
+```text
+$ python -m kranial setup --home <home> --dry-run
+would create dir: <home> [home]
+would create dir: <home>/data [data]
+would create dir: <home>/shared [shared]
+would create dir: <home>/shared/jobs [jobs]
+would create dir: <home>/shared/jobs/<today> [jobs_today]
+would create dir: <home>/backups [backups]
+would create dir: <home>/archives [archives]
+would write config: <home>/config.json (db=<home>/data/kranial.sqlite) — fill: version, home, db, data_dir, shared_dir, jobs_dir, backup_dir, archive_dir, default_holder, lease_ttl_seconds, heartbeat_threshold_minutes, age_threshold_hours, dashboard_out, gate, gatekeeper_name, python_min
+would ask gatekeeper name [HUMAN] (or --gatekeeper NAME)
+would migrate db: <home>/data/kranial.sqlite (new)
+
+setup --plan (recipe v1) — plan (touches nothing)
+
+hardware: <probed OS/GPU, e.g. Windows 11 (AMD64), NVIDIA RTX 50-series, 31.8 GiB VRAM>
+decision: engine=basalt — NVIDIA Blackwell (RTX 50-series / SM 12.0) on Windows
+prerequisite checks (nothing run yet):
+  [pass] nvidia-driver: nvidia-smi --query-gpu=driver_version (min: R580+) observed=621.47
+  [unknown] cuda-13: nvidia-smi / nvcc --version (min: CUDA 13)
+  ...
+gated install plan (each step gated; rollback recorded):
+  download-basalt: download prebuilt Basalt release archive v0.11.0 [source: https://github.com/basalt/basalt/releases/tag/v0.11.0] ...
+Plan only: no files created, nothing downloaded/installed.
+```
+
+Drop the `<home>` placeholder for your real home path; the rest is
+verbatim from the CLI (hardware lines vary by machine — re-run
+`setup --plan` on yours, never trust another machine's probe).
+
 ```sh
 # 1. Plan first — hardware/stack detection, engine recommendation, and a
 #    gated install plan. Touches nothing: no directories, downloads, or installs.
