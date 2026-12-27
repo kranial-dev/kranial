@@ -28,6 +28,19 @@ harness, runtime, endpoint, engine, and model; Kranial records them as
 separate layers (see "Agents & stack") and adds the ledger beside them.
 No existing tool needs to be replaced for Kranial to be useful.
 
+## Demo & benchmark
+
+![Side-by-side demo: without Kranial (A) vs with Kranial (B)](docs/assets/demo-side-by-side.gif)
+
+Demo GIF and benchmark comparison are synthetic, rendered from recorded
+runs (Author: Alauzhen). Run A (in-memory only) redid 4 of 8 steps after
+a simulated wipe — 12 executions, 443.1 s. Run B resumed from
+hash-verified checkpoints — 8 executions, 0 redone, 292.9 s, identical
+final SHA-256. See [`docs/benchmark.md`](docs/benchmark.md) for the
+full report, reproducible script, and sanitized results.
+
+![Benchmark comparison — synthetic, Author Alauzhen](docs/assets/benchmark-comparison.png)
+
 ## Quickstart
 
 Prerequisites: **Python 3.10+** (tested on 3.15.x). No third-party

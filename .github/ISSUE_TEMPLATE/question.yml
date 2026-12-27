@@ -1,0 +1,20 @@
+name: Question
+description: Usage / integration question — check the README and docs/ first
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      text: |
+        **Support boundary:** Kranial is alpha and community-supported —
+        no support commitment, no SLA, response times best-effort.
+        This is not a support desk or chat: check the README (Quickstart,
+        "What works in this alpha"), docs/TOKEN_SCOPE.md, and
+        docs/benchmark.md first, then ask here with the exact command
+        and output you are working from.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Include the exact command and its output.
+    validations:
+      required: true

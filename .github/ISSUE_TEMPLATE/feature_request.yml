@@ -1,0 +1,24 @@
+name: Feature request
+description: Propose a capability — planned items are listed in the README first
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      text: |
+        **Support boundary:** Kranial is alpha and community-supported —
+        no support commitment, no SLA. Planned-but-unavailable items are
+        listed under "Planned, not yet available" in the README; check there
+        before filing. Bugs belong in a bug report.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem it solves
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What you would run / what the CLI should print or record.
+    validations:
+      required: true

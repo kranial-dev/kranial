@@ -1,0 +1,38 @@
+name: Bug report
+description: Something Kranial does does not match its documented behaviour
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      text: |
+        **Support boundary:** Kranial is alpha and community-supported —
+        no support commitment, no SLA, response times best-effort.
+        This is a bug report, not a support desk: please attach a
+        reproduction (exact command, DB state, output). Feature ideas
+        belong in a feature request; usage questions use the question template.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "e.g. 0.1.0a6, or commit hash"
+      placeholder: 0.1.0a6
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Exact command(s) run, from a clean or stated DB state.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs observed
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: "OS, Python version (python --version), how installed (pip / clone)"

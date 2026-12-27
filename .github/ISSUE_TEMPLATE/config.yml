@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/kranial-dev/kranial#readme
+    about: Quickstart, benchmark, and token-scope docs live in the README and docs/.
+  - name: Benchmark
+    url: https://github.com/kranial-dev/kranial/blob/main/docs/benchmark.md
+    about: Synthetic with/without-Kranial benchmark report and reproducible script.
