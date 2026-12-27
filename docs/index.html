@@ -121,6 +121,12 @@ kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
 kranial resume --ticket T-EXAMPLE-1</code></pre>
   <p><code class="inline">claim</code> prints the lease expiry; <code class="inline">checkpoint</code> prints its seq and full 64-char sha256; <code class="inline">resume</code> must show the active lease and the latest checkpoint with <code class="inline">sha256_ok: true</code>. If <code class="inline">resume</code> does not, STOP and re-checkpoint with <code class="inline">--require-lease</code> before doing any work. Then continue with evidence, gate, and close as in the <a href="https://github.com/kranial-dev/kranial#quickstart">worked example on GitHub</a>.</p>
 
+  <h3>Checkpoint at ~75%, resume after compaction</h3>
+  <p>Wrap every pass through the agent loop (claim &rarr; checkpoint &rarr; work &rarr; evidence &rarr; gate &rarr; close) in a checkpoint discipline keyed to context, not wall-clock. <strong>At roughly 75% of the context window</strong> — or before any long step or scheduled compaction — re-checkpoint with <code class="inline">--require-lease</code>, recording the next gated step, inputs, outputs so far, lease expiry, acceptance check, and what must remain unchanged; heartbeat at least every TTL/2 so the lease is still yours. A checkpoint without its hash is not done:</p>
+  <pre><code>kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
+  --state-json '{"step":"~75% context","status":"in-progress"}' --require-lease</code></pre>
+  <p><strong>After compaction</strong>, start the new session with <code class="inline">resume</code> before anything else: confirm the lease is still held by you and unexpired, <code class="inline">sha256_ok: true</code> on the latest checkpoint, and every output marked <code class="inline">done</code> exists with the hash from its evidence row. Then continue at the checkpointed next gated step only — never re-run verified work, and never trust chat memory over the checkpoint. If the lease expired or another holder claimed it, re-claim and re-checkpoint with <code class="inline">--require-lease</code> before acting (see <a href="https://github.com/kranial-dev/kranial/blob/main/kranial/KRANIAL_SEAT_GUIDE.md">KRANIAL_SEAT_GUIDE.md</a> &sect;4&ndash;&sect;5).</p>
+
   <h2>Database guide</h2>
   <p>Path resolution, first match wins:</p>
   <ol>

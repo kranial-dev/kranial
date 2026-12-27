@@ -239,6 +239,29 @@ python kranial.py close --ticket T-EXAMPLE-1 --holder alice --outcome PASS
 python kranial.py precedents "lease"
 ```
 
+#### Checkpoint at ~75%, resume after compaction
+
+The snippet above is one pass through the agent loop. Wrap every pass
+in it with a checkpoint discipline keyed to context, not to wall-clock:
+
+- **Checkpoint at ~75% context.** When a session reaches roughly 75%
+  of its context window — or before any long step, generation, test
+  suite, or scheduled compaction — re-run step 6 with
+  `--require-lease`, recording the next gated step, inputs, outputs
+  so far, lease expiry, acceptance check, and what must remain
+  unchanged. The checkpoint prints its seq and full 64-char sha256; a
+  checkpoint without its hash is not done. Heartbeat (step 5) at
+  least every TTL/2 so the lease is still yours when you resume.
+- **Resume after compaction.** Start the new session with step 7
+  (`resume`) before anything else: verify the lease is still held by
+  you and unexpired, and that `sha256_ok: true` on the latest
+  checkpoint. Verify every output marked `done` exists with the hash
+  from its evidence row, then continue at the checkpointed next
+  gated step only — never re-run verified work, and never trust chat
+  memory over the checkpoint. If the lease expired or another holder
+  claimed it, re-claim and re-checkpoint with `--require-lease`
+  before acting (see `KRANIAL_SEAT_GUIDE.md` §4–§5).
+
 All subcommands: `python kranial.py --help` (and `--help` after any
 subcommand, e.g. `python kranial.py claim --help`).
 
