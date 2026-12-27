@@ -1112,6 +1112,21 @@ class GuideInstallTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(str(self.home / "KRANIAL_SEAT_GUIDE.md"), r.stdout)
 
+
+
+class TokenScopeDocTests(unittest.TestCase):
+    def test_token_scope_covers_every_command_group(self):
+        doc = (ROOT / "docs" / "TOKEN_SCOPE.md").read_text(encoding="utf-8")
+        for name in ("migrate", "status", "detect", "setup", "update", "archive",
+                     "dashboard", "metrics", "guide", "sweep", "add-ticket",
+                     "claim", "checkpoint", "close", "evidence", "gate",
+                     "precedents", "agent", "stack", "roles", "ticket",
+                     "gatekeeper", "resume"):
+            self.assertIn(name, doc, name)
+        self.assertIn("read-only", doc.lower())
+        self.assertIn("900", doc)
+        self.assertIn("stdlib-only", doc)
+
 if __name__ == "__main__":
     unittest.main()
 
