@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kranial — durable memory for AI workers</title>
+<meta name="description" content="Kranial keeps your AI workers on-task through compaction, crashes, and stack swaps. A harness-agnostic lease, checkpoint, and resume ledger over SQLite.">
+<style>
+  :root { --ink:#1a1d23; --muted:#5b6470; --bg:#ffffff; --soft:#f4f6f8; --line:#dfe4ea; --accent:#2563eb; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; color:var(--ink); background:var(--bg); line-height:1.6; }
+  main { max-width:880px; margin:0 auto; padding:48px 24px 72px; }
+  h1 { font-size:2.4rem; line-height:1.15; margin:0 0 12px; letter-spacing:-0.02em; }
+  h2 { font-size:1.35rem; margin:44px 0 10px; }
+  p { margin:10px 0; }
+  .lede { font-size:1.15rem; color:var(--muted); max-width:680px; }
+  .status { display:inline-block; background:var(--soft); border:1px solid var(--line); border-radius:6px; padding:4px 10px; font-size:0.9rem; color:var(--muted); }
+  .cta { margin:28px 0 8px; display:flex; gap:12px; flex-wrap:wrap; }
+  .cta a { display:inline-block; padding:11px 20px; border-radius:8px; text-decoration:none; font-weight:600; }
+  .cta .primary { background:var(--accent); color:#fff; }
+  .cta .secondary { border:1px solid var(--line); color:var(--ink); background:#fff; }
+  pre { background:#111827; color:#e5e7eb; padding:18px 20px; border-radius:10px; overflow-x:auto; font-size:0.95rem; line-height:1.55; }
+  pre code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  table { border-collapse:collapse; width:100%; margin:16px 0; }
+  th, td { border:1px solid var(--line); padding:9px 12px; text-align:left; }
+  th { background:var(--soft); }
+  figure { margin:24px 0; }
+  figure img { max-width:100%; height:auto; border:1px solid var(--line); border-radius:10px; }
+  figcaption { color:var(--muted); font-size:0.9rem; margin-top:8px; }
+  ul { padding-left:22px; }
+  li { margin:6px 0; }
+  .card-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; margin-top:16px; }
+  .card { border:1px solid var(--line); border-radius:10px; padding:16px 18px; background:var(--soft); }
+  .card h3 { margin:0 0 6px; font-size:1.05rem; }
+  .card p { margin:0; color:var(--muted); font-size:0.95rem; }
+  footer { margin-top:56px; padding-top:20px; border-top:1px solid var(--line); color:var(--muted); font-size:0.92rem; }
+  footer a { color:var(--accent); }
+  code.inline { background:var(--soft); border:1px solid var(--line); border-radius:4px; padding:1px 5px; font-size:0.9em; }
+</style>
+</head>
+<body>
+<main>
+  <p class="status">Alpha &middot; community-supported &middot; no support commitment, no SLA</p>
+  <h1>Kranial</h1>
+  <p class="lede">Kranial keeps your AI workers on-task through compaction, crashes, and stack swaps.</p>
+  <p>It is a <strong>harness-agnostic layer</strong> that any agent harness can plug into. It is not a harness, and it does not compete with harnesses — it sits underneath them and gives them shared, durable memory for work in progress.</p>
+
+  <div class="cta">
+    <a class="primary" href="https://github.com/kranial-dev/kranial#quickstart">Install</a>
+    <a class="secondary" href="#demo">Watch the demo</a>
+    <a class="secondary" href="benchmark.html">Read the benchmark</a>
+    <a class="secondary" href="https://github.com/kranial-dev/kranial">Source on GitHub</a>
+  </div>
+
+  <h2>What it gives a harness</h2>
+  <div class="card-grid">
+    <div class="card"><h3>Ledger / state</h3><p>A single SQLite database recording tickets, leases, checkpoints, evidence, gates, and precedent decisions.</p></div>
+    <div class="card"><h3>Precedents</h3><p>Full-text search (FTS5) over recorded episodes and decisions, so past rulings can be found instead of re-argued.</p></div>
+    <div class="card"><h3>Gates</h3><p>Named approval points recorded with inspector and outcome — so &ldquo;who approved this, and on what evidence?&rdquo; is answerable from the database, not from chat history.</p></div>
+    <div class="card"><h3>Deterministic pipelines</h3><p>Leases with TTL/heartbeat, hash-verified checkpoints, and resume from the last verified checkpoint in a new process. No paid services or embeddings required.</p></div>
+  </div>
+  <p>Adoption is <strong>additive</strong>: keep your harness, runtime, endpoint, engine, and model; Kranial records them as separate layers and adds the ledger beside them. No existing tool needs to be replaced.</p>
+
+  <h2 id="demo">Demo</h2>
+  <figure>
+    <img src="assets/demo-side-by-side.gif" alt="Side-by-side demo: without Kranial (A) vs with Kranial (B)">
+    <figcaption>Side-by-side demo, rendered from recorded runs. Run A (in-memory only) redid 4 of 8 steps after a simulated wipe — 12 executions, 443.1&nbsp;s. Run B resumed from hash-verified checkpoints — 8 executions, 0 redone, 292.9&nbsp;s, identical final SHA-256. Synthetic workload; see the <a href="benchmark.html">full benchmark report</a>.</figcaption>
+  </figure>
+
+  <h2>Benchmark</h2>
+  <p><strong>Synthetic benchmark</strong> — 8 steps, each 100 &times; 4096&times;4096 <code class="inline">standard_normal</code> + matmul iterations (seed 42, ~37&nbsp;s/step), with a simulated wipe after step 4. It measures <em>resume behaviour after a wipe</em>, not real-world task speed. Identical final output hash in both runs proves the work is the same work.</p>
+  <table>
+    <thead><tr><th>Run</th><th>Executions</th><th>Steps redone</th><th>Errors</th><th>Elapsed</th></tr></thead>
+    <tbody>
+      <tr><td>A — without Kranial (in-memory only)</td><td>12</td><td>4</td><td>0</td><td>443.1&nbsp;s</td></tr>
+      <tr><td>B — with Kranial (checkpoint resume)</td><td>8</td><td>0</td><td>0</td><td>292.9&nbsp;s</td></tr>
+    </tbody>
+  </table>
+  <p>Final SHA-256 identical in both runs: <code class="inline">7d18083819faff706b73bffd7a4c9d28d0ec37fbdda951aeb63a7827346ea180</code>. Combined elapsed: 736.0&nbsp;s.</p>
+  <figure>
+    <img src="assets/benchmark-comparison.png" alt="Benchmark comparison panel — synthetic, Author Alauzhen">
+    <figcaption>Benchmark comparison panel. <a href="benchmark.html">Full report, reproducible script, and sanitized results</a>.</figcaption>
+  </figure>
+
+  <h2>Install</h2>
+  <p>Prerequisites: <strong>Python 3.10+</strong>. No third-party dependencies — the CLI uses only the Python standard library. Published on PyPI as <code class="inline">kranial</code> (alpha).</p>
+  <pre><code>pip install kranial
+kranial --help</code></pre>
+  <p>Or run from a clone without installing:</p>
+  <pre><code>python -m kranial --help</code></pre>
+  <p>First steps after install — plan first, then scaffold, then claim a ticket and checkpoint:</p>
+  <pre><code>python kranial.py setup --plan   # detect + gated install plan, touches nothing
+python kranial.py setup          # scaffold the home directory, write defaults, migrate
+python kranial.py status         # inspect the resolved database
+python kranial.py add-ticket --ticket T-EXAMPLE-1 --assignee alice
+python kranial.py claim --ticket T-EXAMPLE-1 --holder alice
+python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
+  --state-json '{"step":"claimed","status":"in-progress"}'
+python kranial.py resume --ticket T-EXAMPLE-1</code></pre>
+  <p>More: <a href="https://github.com/kranial-dev/kranial#quickstart">Quickstart on GitHub</a> &middot; <a href="https://pypi.org/project/kranial/">PyPI</a> &middot; <a href="https://github.com/kranial-dev/kranial/blob/main/kranial/KRANIAL_SEAT_GUIDE.md">Seat lifecycle guide</a>.</p>
+
+  <footer>
+    <p>Licensed under the <a href="https://github.com/kranial-dev/kranial/blob/main/LICENSE">Apache License, Version 2.0</a>. Copyright 2026 Reworked Pte Ltd.</p>
+    <p>Demo, benchmark, and comparison panel: Author: <strong>Alauzhen</strong> &middot; Synthetic benchmark, T-KRANIAL-BENCH-V2, 2026-12-27.</p>
+  </footer>
+</main>
+</body>
+</html>
