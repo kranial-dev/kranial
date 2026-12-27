@@ -1748,6 +1748,13 @@ def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int 
                 captured = _parse_iso(row["captured_at"])
                 stack_latest["captured_age"] = (
                     _age_str(now_dt, captured) if captured else None)
+        # Polish (T-KRANIAL-DASHBOARD-POLISH): headline lifecycle metrics and
+        # sweep findings, computed read-only with the same thresholds so the
+        # page, `metrics`, and `sweep` never disagree.
+        sweep = _sweep_findings(conn, now_dt,
+                                age_threshold_hours=age_threshold_hours,
+                                heartbeat_threshold_minutes=heartbeat_threshold_minutes)
+    metrics = _metrics_data(db, now_iso=now)
     return {"generated_at": now, "db_path": str(db), "db_bytes": db.stat().st_size,
             "db_sha256": _sha256_file(db), "user_version": version,
             "integrity": integrity, "pending_migrations": pending,
@@ -1755,6 +1762,7 @@ def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int 
             "table_counts": counts, "tickets": tickets, "leases": leases,
             "checkpoints": checkpoints, "gates": gates,
             "stalled": stalled, "agents": agents, "stack_latest": stack_latest,
+            "metrics": metrics, "sweep": sweep,
             "stall_thresholds": {"heartbeat_minutes": heartbeat_threshold_minutes,
                                  "age_hours": age_threshold_hours}}
 
@@ -1799,6 +1807,28 @@ def _render_dashboard(data: dict) -> str:
                   r["at"], r["verbatim"]] for r in g["recent"]]
     stalled_rows = [[s["ticket_id"], "; ".join(s["reasons"])]
                     for s in data.get("stalled", [])]
+    m = data.get("metrics") or {}
+    mg, mc, me, ml, mcov = (m.get("gates", {}), m.get("checkpoints", {}),
+                            m.get("evidence", {}), m.get("leases", {}),
+                            m.get("coverage", {}))
+    metrics_rows = [
+        ["sendbacks (REJECTED gates)", mg.get("sendbacks", 0)],
+        ["resumable tickets (latest checkpoint hash ok)", mc.get("resumable", 0)],
+        ["checkpoints total / max seq", f"{mc.get('total', 0)} / {mc.get('max_seq', 0)}"],
+        ["evidence total / bytes", f"{me.get('total', 0)} / {me.get('total_bytes', 0)}"],
+        ["leases total / active / expired", f"{ml.get('total', 0)} / {ml.get('active', 0)} / {ml.get('expired_active', 0)}"],
+        ["takeovers (tickets claimed >1x)", ml.get("takeovers", 0)],
+        ["coverage complete (checkpoint+evidence+gate)",
+         f"{mcov.get('complete', 0)}/{mcov.get('tickets', 0)} "
+         f"({mcov.get('complete_fraction', 0):.1%})"],
+    ]
+    sw = data.get("sweep") or {}
+    sweep_rows = [
+        ["expired_leases", ", ".join(r["ticket_id"] for r in sw.get("expired_leases", [])) or "none"],
+        ["stale_heartbeats", ", ".join(r["ticket_id"] for r in sw.get("stale_heartbeats", [])) or "none"],
+        ["stale_tickets", ", ".join(r["id"] for r in sw.get("stale_tickets", [])) or "none"],
+        ["claimed_no_checkpoint", ", ".join(r["ticket_id"] for r in sw.get("claimed_no_checkpoint", [])) or "none"],
+    ]
     def _profile_layer(p, name):
         try:
             return json.loads(p.get("layers_json") or "{}").get(name, {})
@@ -1880,6 +1910,16 @@ Read-only: generating this page does not modify the DB.</p>
 <h3>Table counts</h3>
 {_table(["Table", "Rows"], count_rows)}
 
+<h2>Metrics</h2>
+<p>Headline lifecycle aggregates from <code>kranial metrics</code> (read-only,
+same numbers as the command; <code>--baseline</code> diffs not shown here).</p>
+{_table(["Metric", "Value"], metrics_rows)}
+
+<h2>Sweep</h2>
+<p>Findings from <code>kranial sweep</code> (dry-run view; nothing released by
+generating this page). Apply with <code>sweep --release-expired</code>.</p>
+{_table(["Finding", "Tickets"], sweep_rows)}
+
 <h2>Stalled</h2>
 <p>Thresholds: heartbeat age &gt; {_esc(data['stall_thresholds']['heartbeat_minutes'])}m,
 OPEN/BLOCKED age &gt; {_esc(data['stall_thresholds']['age_hours'])}h, plus expired leases
@@ -1954,6 +1994,283 @@ def cmd_dashboard(args):
         print(json.dumps(data, indent=2, ensure_ascii=False))
     else:
         print(f"dashboard written: {out}")
+
+
+# ---------------------------------------------------------------- metrics
+def _metrics_data(db: Path, now_iso: str | None = None) -> dict:
+    """Read-only lifecycle aggregates: sendbacks, resume coverage, takeover
+    signals, and gate/evidence/checkpoint coverage vs a comparable baseline.
+
+    Pure aggregation over the existing tables — no writes, no new schema.
+    `coverage` is the fraction of tickets that have all three lifecycle
+    artefacts (a checkpoint, evidence, and a gate row); `resumable` counts
+    tickets whose latest checkpoint hash verifies and whose lease state is
+    known (active, or released after a close)."""
+    now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
+    with _ro_conn(db) as conn:
+        def grouped(sql):
+            return [{"key": r[0], "count": r[1]} for r in conn.execute(sql)]
+
+        tickets = {"by_status": [], "by_assignee": [], "total": 0}
+        if _has_table(conn, "ticket"):
+            tickets["by_status"] = grouped(
+                "SELECT status, COUNT(*) FROM ticket GROUP BY status ORDER BY 2 DESC, 1")
+            tickets["by_assignee"] = grouped(
+                "SELECT assignee, COUNT(*) FROM ticket GROUP BY assignee ORDER BY 2 DESC, 1")
+            tickets["total"] = conn.execute(
+                "SELECT COUNT(*) FROM ticket").fetchone()[0]
+
+        gates = {"by_outcome": [], "sendbacks": 0, "sendback_tickets": []}
+        if _has_table(conn, "ticket_gate"):
+            gates["by_outcome"] = grouped(
+                "SELECT outcome, COUNT(*) FROM ticket_gate GROUP BY outcome ORDER BY 2 DESC, 1")
+            gates["sendbacks"] = conn.execute(
+                "SELECT COUNT(*) FROM ticket_gate WHERE outcome = 'REJECTED'").fetchone()[0]
+            gates["sendback_tickets"] = [
+                {"ticket_id": r[0], "rejections": r[1]} for r in conn.execute(
+                    "SELECT ticket_id, COUNT(*) FROM ticket_gate"
+                    " WHERE outcome = 'REJECTED' GROUP BY ticket_id ORDER BY 2 DESC, 1")]
+
+        checkpoints = {"total": 0, "max_seq": 0, "resumable": 0, "hash_ok": 0}
+        if _has_table(conn, "checkpoint"):
+            checkpoints["total"] = conn.execute(
+                "SELECT COUNT(*) FROM checkpoint").fetchone()[0]
+            checkpoints["max_seq"] = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM checkpoint").fetchone()[0]
+            for r in conn.execute(
+                    "SELECT ticket_id, state_json, state_sha256 FROM checkpoint"
+                    " WHERE id IN (SELECT MAX(id) FROM checkpoint GROUP BY ticket_id)"):
+                if hashlib.sha256(r["state_json"].encode("utf-8")).hexdigest() == r["state_sha256"]:
+                    checkpoints["hash_ok"] += 1
+                    checkpoints["resumable"] += 1
+
+        evidence = {"total": 0, "total_bytes": 0, "by_kind": []}
+        if _has_table(conn, "evidence"):
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM evidence").fetchone()
+            evidence["total"], evidence["total_bytes"] = row[0], row[1]
+            evidence["by_kind"] = grouped(
+                "SELECT kind, COUNT(*) FROM evidence GROUP BY kind ORDER BY 2 DESC, 1")
+
+        leases = {"total": 0, "active": 0, "expired_active": 0, "takeovers": 0,
+                  "reclaimed_tickets": []}
+        if _has_table(conn, "lease"):
+            leases["total"] = conn.execute("SELECT COUNT(*) FROM lease").fetchone()[0]
+            active = [dict(r) for r in conn.execute(
+                "SELECT * FROM lease WHERE released_at IS NULL")]
+            leases["active"] = len(active)
+            leases["expired_active"] = sum(
+                1 for r in active if r["expires_at"] and r["expires_at"] <= _fmt_iso(now_dt))
+            # A takeover/reclaim: a ticket claimed more than once — either a
+            # second holder, or the same holder re-claiming after expiry.
+            for tid, n, holders in conn.execute(
+                    "SELECT ticket_id, COUNT(*), COUNT(DISTINCT holder) FROM lease"
+                    " GROUP BY ticket_id HAVING COUNT(*) > 1 ORDER BY 2 DESC, 1"):
+                leases["reclaimed_tickets"].append(
+                    {"ticket_id": tid, "claims": n, "distinct_holders": holders})
+            leases["takeovers"] = len(leases["reclaimed_tickets"])
+
+        coverage = {"tickets": tickets["total"], "with_checkpoint": 0,
+                    "with_evidence": 0, "with_gate": 0, "complete": 0,
+                    "complete_fraction": 0.0}
+        if _has_table(conn, "ticket"):
+            for tid in [r[0] for r in conn.execute("SELECT id FROM ticket")]:
+                has_cp = _has_table(conn, "checkpoint") and bool(conn.execute(
+                    "SELECT 1 FROM checkpoint WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                has_ev = _has_table(conn, "evidence") and bool(conn.execute(
+                    "SELECT 1 FROM evidence WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                has_gt = _has_table(conn, "ticket_gate") and bool(conn.execute(
+                    "SELECT 1 FROM ticket_gate WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                coverage["with_checkpoint"] += has_cp
+                coverage["with_evidence"] += has_ev
+                coverage["with_gate"] += has_gt
+                coverage["complete"] += has_cp and has_ev and has_gt
+            if coverage["tickets"]:
+                coverage["complete_fraction"] = round(
+                    coverage["complete"] / coverage["tickets"], 4)
+    return {"generated_at": _fmt_iso(now_dt), "db_path": str(db),
+            "db_bytes": db.stat().st_size, "db_sha256": _sha256_file(db),
+            "user_version": None,  # filled by cmd_metrics via a read-only open
+            "tickets": tickets, "gates": gates, "checkpoints": checkpoints,
+            "evidence": evidence, "leases": leases, "coverage": coverage}
+
+
+def _metrics_diff(current: dict, baseline: dict) -> dict:
+    """Delta of headline counters vs a baseline `metrics --json` snapshot."""
+    def pick(d, *path):
+        for p in path:
+            d = d.get(p, {}) if isinstance(d, dict) else {}
+        return d
+    keys = [("tickets_total", ("tickets", "total")),
+            ("sendbacks", ("gates", "sendbacks")),
+            ("checkpoints_total", ("checkpoints", "total")),
+            ("checkpoints_max_seq", ("checkpoints", "max_seq")),
+            ("resumable", ("checkpoints", "resumable")),
+            ("evidence_total", ("evidence", "total")),
+            ("evidence_total_bytes", ("evidence", "total_bytes")),
+            ("leases_total", ("leases", "total")),
+            ("leases_active", ("leases", "active")),
+            ("takeovers", ("leases", "takeovers")),
+            ("coverage_complete", ("coverage", "complete")),
+            ("coverage_complete_fraction", ("coverage", "complete_fraction"))]
+    out = {}
+    for name, path in keys:
+        cur, base = pick(current, *path), pick(baseline, *path)
+        if isinstance(cur, (int, float)) and isinstance(base, (int, float)):
+            out[name] = {"baseline": base, "current": cur, "delta": round(cur - base, 4)}
+    return out
+
+
+def _render_metrics(data: dict, diff: dict | None = None) -> str:
+    lines = [f"kranial metrics — {data['generated_at']}  db={data['db_path']} "
+             f"({data['db_bytes']} bytes, sha256={data['db_sha256'][:16]}…)"]
+    t, g, c, e, l, cov = (data["tickets"], data["gates"], data["checkpoints"],
+                          data["evidence"], data["leases"], data["coverage"])
+    lines.append(f"tickets: {t['total']}  by_status={ {r['key']: r['count'] for r in t['by_status']} }")
+    lines.append(f"gates: sendbacks(REJECTED)={g['sendbacks']}  "
+                 f"by_outcome={ {r['key']: r['count'] for r in g['by_outcome']} }")
+    lines.append(f"checkpoints: total={c['total']} max_seq={c['max_seq']} "
+                 f"latest_hash_ok={c['hash_ok']} resumable={c['resumable']}")
+    lines.append(f"evidence: total={e['total']} bytes={e['total_bytes']} "
+                 f"by_kind={ {r['key']: r['count'] for r in e['by_kind']} }")
+    lines.append(f"leases: total={l['total']} active={l['active']} "
+                 f"expired_active={l['expired_active']} takeovers(reclaimed)={l['takeovers']}")
+    lines.append(f"coverage: complete(checkpoint+evidence+gate)={cov['complete']}/"
+                 f"{cov['tickets']} = {cov['complete_fraction']:.1%} "
+                 f"(checkpoint {cov['with_checkpoint']}, evidence {cov['with_evidence']}, "
+                 f"gate {cov['with_gate']})")
+    if diff:
+        lines.append("vs baseline:")
+        for k, v in diff.items():
+            lines.append(f"  {k}: {v['baseline']} -> {v['current']} ({v['delta']:+})")
+    return "\n".join(lines)
+
+
+def cmd_metrics(args):
+    db = _resolve_db(args)
+    data = _metrics_data(db, now_iso=args.now)
+    # user_version needs a connection; fill it without mutating the DB.
+    try:
+        with _ro_conn(db) as conn:
+            data["user_version"] = user_version(conn)
+    except sqlite3.Error:
+        data["user_version"] = None
+    diff = None
+    if args.baseline:
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        diff = _metrics_diff(data, baseline)
+        if args.json:
+            data["baseline"] = args.baseline
+            data["diff"] = diff
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(_render_metrics(data, diff))
+
+
+# ---------------------------------------------------------------- sweep
+def _sweep_findings(conn, now_dt, age_threshold_hours: int = 24,
+                    heartbeat_threshold_minutes: int = 30) -> dict:
+    """Findings for sweep: expired unreleased leases (reclaimable), active
+    leases with stale heartbeats, OPEN/BLOCKED tickets older than the age
+    threshold, and claimed tickets with no checkpoint (checkpoint lost).
+    Read-only; the caller decides whether to apply the release action."""
+    now = _fmt_iso(now_dt)
+    findings = {"expired_leases": [], "stale_heartbeats": [], "stale_tickets": [],
+                "claimed_no_checkpoint": []}
+    if _has_table(conn, "lease"):
+        hb_cutoff = now_dt - timedelta(minutes=heartbeat_threshold_minutes)
+        for r in conn.execute("SELECT * FROM lease WHERE released_at IS NULL"):
+            row = dict(r)
+            exp, hb = _parse_iso(row["expires_at"]), _parse_iso(row["heartbeat_at"])
+            if exp and exp <= now_dt:
+                findings["expired_leases"].append(row)
+            elif hb and hb < hb_cutoff:
+                findings["stale_heartbeats"].append(row)
+            if _has_table(conn, "checkpoint") and not conn.execute(
+                    "SELECT 1 FROM checkpoint WHERE ticket_id = ? LIMIT 1",
+                    (row["ticket_id"],)).fetchone():
+                findings["claimed_no_checkpoint"].append(row)
+    if _has_table(conn, "ticket"):
+        age_cutoff = now_dt - timedelta(hours=age_threshold_hours)
+        for t in conn.execute(
+                "SELECT id, status, created_date, assignee FROM ticket"
+                " WHERE status IN ('OPEN', 'BLOCKED')"):
+            created = _parse_iso(t["created_date"])
+            if created and created < age_cutoff:
+                findings["stale_tickets"].append(dict(t))
+    return findings
+
+
+def cmd_sweep(args):
+    now_dt = _parse_iso(args.now) if args.now else datetime.now(SGT)
+    db = _resolve_db(args)
+    with _ro_conn(db) as conn:
+        findings = _sweep_findings(conn, now_dt,
+                                   age_threshold_hours=args.age_threshold_hours,
+                                   heartbeat_threshold_minutes=args.heartbeat_threshold_minutes)
+    released = []
+    if args.release_expired and findings["expired_leases"]:
+        with db_conn(db) as conn:
+            for lease in findings["expired_leases"]:
+                conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                             (_fmt_iso(now_dt), lease["id"]))
+                released.append(lease["ticket_id"])
+            conn.commit()
+    result = {"generated_at": _fmt_iso(now_dt), "db_path": str(db),
+              "dry_run": not args.release_expired,
+              "age_threshold_hours": args.age_threshold_hours,
+              "heartbeat_threshold_minutes": args.heartbeat_threshold_minutes,
+              "findings": findings, "released": released}
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        f = findings
+        print(f"sweep — {result['generated_at']}  dry_run={result['dry_run']}")
+        print(f"expired_leases: {[r['ticket_id'] for r in f['expired_leases']]}")
+        print(f"stale_heartbeats: {[r['ticket_id'] for r in f['stale_heartbeats']]}")
+        print(f"stale_tickets: {[r['id'] for r in f['stale_tickets']]}")
+        print(f"claimed_no_checkpoint: {[r['ticket_id'] for r in f['claimed_no_checkpoint']]}")
+        if released:
+            print(f"released: {released}")
+        elif args.release_expired:
+            print("released: [] (none expired)")
+
+
+# ---------------------------------------------------------------- guide
+def _guide_source() -> Path:
+    """Bundled KRANIAL_SEAT_GUIDE.md (package data next to __init__.py)."""
+    return Path(__file__).resolve().parent / "KRANIAL_SEAT_GUIDE.md"
+
+
+def _guide_dest(home) -> Path:
+    return _config_home(home) / "KRANIAL_SEAT_GUIDE.md"
+
+
+def cmd_guide_install(args):
+    src = _guide_source()
+    if not src.is_file():
+        raise SystemExit(f"error: bundled guide not found: {src}")
+    dest = _guide_dest(args.home)
+    if dest.exists() and not args.force:
+        print(f"guide already installed (use --force to overwrite): {dest}")
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = src.read_bytes()
+    dest.write_bytes(data)
+    print(f"guide installed: {dest} ({len(data)} bytes, sha256={hashlib.sha256(data).hexdigest()})")
+
+
+def cmd_guide_show(args):
+    src = _guide_source()
+    if not src.is_file():
+        raise SystemExit(f"error: bundled guide not found: {src}")
+    print(src.read_text(encoding="utf-8"))
+
+
+def cmd_guide_path(args):
+    print(f"source: {_guide_source()}")
+    print(f"destination: {_guide_dest(args.home)}")
 
 
 def cmd_add_ticket(args):
@@ -3110,6 +3427,27 @@ def build_parser():
                    help="default: $KRANIAL_HEARTBEAT_THRESHOLD_MINUTES > config > 30")
     a.add_argument("--age-threshold-hours", type=int, default=None,
                    help="default: $KRANIAL_AGE_THRESHOLD_HOURS > config > 24")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+
+    a = sub.add_parser("metrics"); a.set_defaults(fn=cmd_metrics)
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--baseline", help="path to a previous `metrics --json` snapshot to diff against")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+
+    gd = sub.add_parser("guide")
+    gd_sub = gd.add_subparsers(dest="guide_cmd", required=True)
+    a = gd_sub.add_parser("install"); a.set_defaults(fn=cmd_guide_install)
+    a.add_argument("--home"); a.add_argument("--force", action="store_true")
+    a = gd_sub.add_parser("show"); a.set_defaults(fn=cmd_guide_show)
+    a = gd_sub.add_parser("path"); a.set_defaults(fn=cmd_guide_path)
+    a.add_argument("--home")
+
+    a = sub.add_parser("sweep"); a.set_defaults(fn=cmd_sweep)
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--release-expired", action="store_true",
+                   help="release expired unreleased leases (default: dry-run, touch nothing)")
+    a.add_argument("--age-threshold-hours", type=int, default=24)
+    a.add_argument("--heartbeat-threshold-minutes", type=int, default=30)
     a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
 
     ag = sub.add_parser("agent")

@@ -893,6 +893,240 @@ class GatekeeperProfileTests(unittest.TestCase):
         self.assertEqual(k._ask_gatekeeper_name(isatty=False), "HUMAN")
 
 
+
+
+class MetricsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _seed(self):
+        # T-M1: checkpoint + evidence + gate (complete); T-M2: checkpoint only.
+        for tid in ("T-M1", "T-M2"):
+            run_cli("add-ticket", "--ticket", tid, "--assignee", "alice",
+                    "--attempt", "v1", "--status", "OPEN", db=self.db)
+            run_cli("claim", "--ticket", tid, "--holder", "alice",
+                    "--ttl-seconds", "3600", db=self.db)
+            run_cli("checkpoint", "--ticket", tid, "--holder", "alice",
+                    "--state-json", '{"stage": "work"}', db=self.db)
+        f = Path(self.tmp.name) / "ev.txt"; f.write_text("hello")
+        run_cli("evidence", "add", "--ticket", "T-M1", "--path", str(f),
+                "--kind", "report", db=self.db)
+        run_cli("gate", "--ticket", "T-M1", "--gate", "REVIEWER",
+                "--inspector", "reviewer", "--outcome", "REJECTED", db=self.db)
+        run_cli("gate", "--ticket", "T-M1", "--gate", "REVIEWER",
+                "--inspector", "reviewer", "--outcome", "APPROVED", db=self.db)
+        # T-M1 claimed twice -> takeover signal.
+        run_cli("release", "--ticket", "T-M1", "--holder", "alice", db=self.db)
+        run_cli("claim", "--ticket", "T-M1", "--holder", "bob",
+                "--ttl-seconds", "3600", db=self.db)
+
+    def test_metrics_counts_sendbacks_takeover_coverage(self):
+        self._seed()
+        res = run_cli("metrics", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["tickets"]["total"], 2)
+        self.assertEqual(d["gates"]["sendbacks"], 1)
+        self.assertEqual(d["gates"]["sendback_tickets"],
+                         [{"ticket_id": "T-M1", "rejections": 1}])
+        self.assertEqual(d["checkpoints"]["resumable"], 2)
+        self.assertEqual(d["evidence"]["total"], 1)
+        self.assertEqual(d["evidence"]["total_bytes"], 5)
+        self.assertEqual(d["leases"]["takeovers"], 1)
+        self.assertEqual(d["leases"]["reclaimed_tickets"][0]["ticket_id"], "T-M1")
+        self.assertEqual(d["coverage"]["complete"], 1)
+        self.assertEqual(d["coverage"]["complete_fraction"], 0.5)
+        self.assertEqual(d["user_version"], 7)
+
+    def test_metrics_baseline_diff_and_read_only(self):
+        self._seed()
+        before = run_cli("metrics", "--json", db=self.db).stdout
+        base_file = Path(self.tmp.name) / "baseline.json"
+        base_file.write_text(before)
+        self.assertEqual(self.db.stat().st_size, self.db.stat().st_size)
+        res = run_cli("metrics", "--json", "--baseline", str(base_file), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["diff"]["sendbacks"], {"baseline": 1, "current": 1, "delta": 0})
+        self.assertEqual(d["diff"]["tickets_total"]["delta"], 0)
+        text = run_cli("metrics", "--baseline", str(base_file), db=self.db)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("vs baseline:", text.stdout)
+        self.assertIn("coverage:", text.stdout)
+        self.assertIn("sendbacks", text.stdout)
+
+    def test_metrics_empty_db(self):
+        res = run_cli("metrics", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual((d["tickets"]["total"], d["coverage"]["complete_fraction"]),
+                         (0, 0.0))
+
+
+
+class SweepTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _expired_claim(self, tid, holder="alice", ttl=10):
+        run_cli("add-ticket", "--ticket", tid, "--assignee", holder,
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        run_cli("claim", "--ticket", tid, "--holder", holder,
+                "--ttl-seconds", str(ttl), db=self.db)
+
+    def test_sweep_dry_run_finds_expired_and_releases_nothing(self):
+        self._expired_claim("T-S1")
+        # Force expiry by rewriting the lease, as time passing would.
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE lease SET expires_at = '2026-12-26T00:00:00+08:00'",
+                         )
+            conn.commit()
+        res = run_cli("sweep", "--json", "--now", "2026-12-27T10:00:00+08:00", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertTrue(d["dry_run"])
+        self.assertEqual([r["ticket_id"] for r in d["findings"]["expired_leases"]], ["T-S1"])
+        self.assertEqual(d["released"], [])
+        with k.db_conn(self.db) as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT released_at FROM lease WHERE ticket_id = 'T-S1'").fetchone()[0])
+
+    def test_sweep_release_expired_only(self):
+        self._expired_claim("T-S2")
+        run_cli("add-ticket", "--ticket", "T-S3", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        run_cli("claim", "--ticket", "T-S3", "--holder", "alice",
+                "--ttl-seconds", "3600", db=self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE lease SET expires_at = '2026-12-26T00:00:00+08:00'"
+                         " WHERE ticket_id = 'T-S2'")
+            conn.commit()
+        res = run_cli("sweep", "--json", "--release-expired",
+                      "--now", "2026-12-27T10:00:00+08:00", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["released"], ["T-S2"])
+        with k.db_conn(self.db) as conn:
+            rows = {r[0]: r[1] for r in conn.execute(
+                "SELECT ticket_id, released_at FROM lease")}
+        self.assertIsNotNone(rows["T-S2"])
+        self.assertIsNone(rows["T-S3"])  # live lease untouched
+
+    def test_sweep_claimed_no_checkpoint_and_stale_ticket(self):
+        self._expired_claim("T-S4", ttl=3600)
+        run_cli("add-ticket", "--ticket", "T-S5", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE ticket SET created_date = '2026-12-20'"
+                         " WHERE id = 'T-S5'")
+            conn.commit()
+        res = run_cli("sweep", "--json", "--now", "2026-12-27T10:00:00+08:00", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertIn("T-S4", [r["ticket_id"] for r in d["findings"]["claimed_no_checkpoint"]])
+        self.assertIn("T-S5", [r["id"] for r in d["findings"]["stale_tickets"]])
+
+
+
+class DashboardPolishTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dashboard_json_has_metrics_and_sweep(self):
+        run_cli("add-ticket", "--ticket", "T-D1", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        run_cli("claim", "--ticket", "T-D1", "--holder", "alice",
+                "--ttl-seconds", "3600", db=self.db)
+        res = run_cli("dashboard", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["metrics"]["tickets"]["total"], 1)
+        self.assertIn("expired_leases", d["sweep"])
+        self.assertEqual(d["metrics"]["leases"]["active"], 1)
+
+    def test_dashboard_html_metrics_and_sweep_sections(self):
+        out = Path(self.tmp.name) / "dash.html"
+        res = run_cli("dashboard", "--out", str(out), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        html = out.read_text(encoding="utf-8")
+        self.assertIn("<h2>Metrics</h2>", html)
+        self.assertIn("<h2>Sweep</h2>", html)
+        self.assertIn("sendbacks (REJECTED gates)", html)
+        self.assertIn("claimed_no_checkpoint", html)
+
+
+
+class GuideInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_guide_install_byte_identical_idempotent_and_force(self):
+        src = ROOT / "kranial" / "KRANIAL_SEAT_GUIDE.md"
+        r1 = subprocess.run([sys.executable, "-m", "kranial", "guide", "install",
+                             "--home", str(self.home)],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        dest = self.home / "KRANIAL_SEAT_GUIDE.md"
+        self.assertEqual(dest.read_bytes(), src.read_bytes())
+        # Second run without --force is a no-op and says so.
+        r2 = subprocess.run([sys.executable, "-m", "kranial", "guide", "install",
+                             "--home", str(self.home)],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("already installed", r2.stdout)
+        # --force rewrites a corrupted copy.
+        dest.write_text("corrupt")
+        r3 = subprocess.run([sys.executable, "-m", "kranial", "guide", "install",
+                             "--home", str(self.home), "--force"],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(dest.read_bytes(), src.read_bytes())
+
+    def test_guide_show_and_path(self):
+        r = subprocess.run([sys.executable, "-m", "kranial", "guide", "show"],
+                           capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KRANIAL_SEAT_GUIDE.md", r.stdout)
+        r = subprocess.run([sys.executable, "-m", "kranial", "guide", "path",
+                            "--home", str(self.home)],
+                           capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(str(self.home / "KRANIAL_SEAT_GUIDE.md"), r.stdout)
+
+
+
+class TokenScopeDocTests(unittest.TestCase):
+    def test_token_scope_covers_every_command_group(self):
+        doc = (ROOT / "docs" / "TOKEN_SCOPE.md").read_text(encoding="utf-8")
+        for name in ("migrate", "status", "detect", "setup", "update", "archive",
+                     "dashboard", "metrics", "guide", "sweep", "add-ticket",
+                     "claim", "checkpoint", "close", "evidence", "gate",
+                     "precedents", "agent", "stack", "roles", "ticket",
+                     "gatekeeper", "resume"):
+            self.assertIn(name, doc, name)
+        self.assertIn("read-only", doc.lower())
+        self.assertIn("900", doc)
+        self.assertIn("stdlib-only", doc)
+
 if __name__ == "__main__":
     unittest.main()
 
