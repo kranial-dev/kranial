@@ -2128,6 +2128,75 @@ def cmd_metrics(args):
         print(_render_metrics(data, diff))
 
 
+# ---------------------------------------------------------------- sweep
+def _sweep_findings(conn, now_dt, age_threshold_hours: int = 24,
+                    heartbeat_threshold_minutes: int = 30) -> dict:
+    """Findings for sweep: expired unreleased leases (reclaimable), active
+    leases with stale heartbeats, OPEN/BLOCKED tickets older than the age
+    threshold, and claimed tickets with no checkpoint (checkpoint lost).
+    Read-only; the caller decides whether to apply the release action."""
+    now = _fmt_iso(now_dt)
+    findings = {"expired_leases": [], "stale_heartbeats": [], "stale_tickets": [],
+                "claimed_no_checkpoint": []}
+    if _has_table(conn, "lease"):
+        hb_cutoff = now_dt - timedelta(minutes=heartbeat_threshold_minutes)
+        for r in conn.execute("SELECT * FROM lease WHERE released_at IS NULL"):
+            row = dict(r)
+            exp, hb = _parse_iso(row["expires_at"]), _parse_iso(row["heartbeat_at"])
+            if exp and exp <= now_dt:
+                findings["expired_leases"].append(row)
+            elif hb and hb < hb_cutoff:
+                findings["stale_heartbeats"].append(row)
+            if _has_table(conn, "checkpoint") and not conn.execute(
+                    "SELECT 1 FROM checkpoint WHERE ticket_id = ? LIMIT 1",
+                    (row["ticket_id"],)).fetchone():
+                findings["claimed_no_checkpoint"].append(row)
+    if _has_table(conn, "ticket"):
+        age_cutoff = now_dt - timedelta(hours=age_threshold_hours)
+        for t in conn.execute(
+                "SELECT id, status, created_date, assignee FROM ticket"
+                " WHERE status IN ('OPEN', 'BLOCKED')"):
+            created = _parse_iso(t["created_date"])
+            if created and created < age_cutoff:
+                findings["stale_tickets"].append(dict(t))
+    return findings
+
+
+def cmd_sweep(args):
+    now_dt = _parse_iso(args.now) if args.now else datetime.now(SGT)
+    db = _resolve_db(args)
+    with _ro_conn(db) as conn:
+        findings = _sweep_findings(conn, now_dt,
+                                   age_threshold_hours=args.age_threshold_hours,
+                                   heartbeat_threshold_minutes=args.heartbeat_threshold_minutes)
+    released = []
+    if args.release_expired and findings["expired_leases"]:
+        with db_conn(db) as conn:
+            for lease in findings["expired_leases"]:
+                conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                             (_fmt_iso(now_dt), lease["id"]))
+                released.append(lease["ticket_id"])
+            conn.commit()
+    result = {"generated_at": _fmt_iso(now_dt), "db_path": str(db),
+              "dry_run": not args.release_expired,
+              "age_threshold_hours": args.age_threshold_hours,
+              "heartbeat_threshold_minutes": args.heartbeat_threshold_minutes,
+              "findings": findings, "released": released}
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        f = findings
+        print(f"sweep — {result['generated_at']}  dry_run={result['dry_run']}")
+        print(f"expired_leases: {[r['ticket_id'] for r in f['expired_leases']]}")
+        print(f"stale_heartbeats: {[r['ticket_id'] for r in f['stale_heartbeats']]}")
+        print(f"stale_tickets: {[r['id'] for r in f['stale_tickets']]}")
+        print(f"claimed_no_checkpoint: {[r['ticket_id'] for r in f['claimed_no_checkpoint']]}")
+        if released:
+            print(f"released: {released}")
+        elif args.release_expired:
+            print("released: [] (none expired)")
+
+
 def cmd_add_ticket(args):
     # Single row per ticket id (design §2.1): re-registration updates the
     # attempt progression in place — never a second row, never a duplicate
@@ -3287,6 +3356,14 @@ def build_parser():
     a = sub.add_parser("metrics"); a.set_defaults(fn=cmd_metrics)
     a.add_argument("--json", action="store_true")
     a.add_argument("--baseline", help="path to a previous `metrics --json` snapshot to diff against")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+
+    a = sub.add_parser("sweep"); a.set_defaults(fn=cmd_sweep)
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--release-expired", action="store_true",
+                   help="release expired unreleased leases (default: dry-run, touch nothing)")
+    a.add_argument("--age-threshold-hours", type=int, default=24)
+    a.add_argument("--heartbeat-threshold-minutes", type=int, default=30)
     a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
 
     ag = sub.add_parser("agent")

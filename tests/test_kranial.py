@@ -967,6 +967,75 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual((d["tickets"]["total"], d["coverage"]["complete_fraction"]),
                          (0, 0.0))
 
+
+
+class SweepTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _expired_claim(self, tid, holder="alice", ttl=10):
+        run_cli("add-ticket", "--ticket", tid, "--assignee", holder,
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        run_cli("claim", "--ticket", tid, "--holder", holder,
+                "--ttl-seconds", str(ttl), db=self.db)
+
+    def test_sweep_dry_run_finds_expired_and_releases_nothing(self):
+        self._expired_claim("T-S1")
+        # Force expiry by rewriting the lease, as time passing would.
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE lease SET expires_at = '2026-12-26T00:00:00+08:00'",
+                         )
+            conn.commit()
+        res = run_cli("sweep", "--json", "--now", "2026-12-27T10:00:00+08:00", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertTrue(d["dry_run"])
+        self.assertEqual([r["ticket_id"] for r in d["findings"]["expired_leases"]], ["T-S1"])
+        self.assertEqual(d["released"], [])
+        with k.db_conn(self.db) as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT released_at FROM lease WHERE ticket_id = 'T-S1'").fetchone()[0])
+
+    def test_sweep_release_expired_only(self):
+        self._expired_claim("T-S2")
+        run_cli("add-ticket", "--ticket", "T-S3", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        run_cli("claim", "--ticket", "T-S3", "--holder", "alice",
+                "--ttl-seconds", "3600", db=self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE lease SET expires_at = '2026-12-26T00:00:00+08:00'"
+                         " WHERE ticket_id = 'T-S2'")
+            conn.commit()
+        res = run_cli("sweep", "--json", "--release-expired",
+                      "--now", "2026-12-27T10:00:00+08:00", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["released"], ["T-S2"])
+        with k.db_conn(self.db) as conn:
+            rows = {r[0]: r[1] for r in conn.execute(
+                "SELECT ticket_id, released_at FROM lease")}
+        self.assertIsNotNone(rows["T-S2"])
+        self.assertIsNone(rows["T-S3"])  # live lease untouched
+
+    def test_sweep_claimed_no_checkpoint_and_stale_ticket(self):
+        self._expired_claim("T-S4", ttl=3600)
+        run_cli("add-ticket", "--ticket", "T-S5", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE ticket SET created_date = '2026-12-20'"
+                         " WHERE id = 'T-S5'")
+            conn.commit()
+        res = run_cli("sweep", "--json", "--now", "2026-12-27T10:00:00+08:00", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertIn("T-S4", [r["ticket_id"] for r in d["findings"]["claimed_no_checkpoint"]])
+        self.assertIn("T-S5", [r["id"] for r in d["findings"]["stale_tickets"]])
+
 if __name__ == "__main__":
     unittest.main()
 
