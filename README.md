@@ -106,7 +106,7 @@ subcommand, e.g. `python kranial.py claim --help`).
 
 Verified against the current `main` branch (see "Evidence levels" below):
 
-- **SQLite ledger** — schema migrations v1–v6, applied forward-only and
+- **SQLite ledger** — schema migrations, applied forward-only and
   idempotently by `migrate`. `status` reports the resolved DB path,
   `user_version`, and row counts.
 - **Leases, checkpoints, resume** — `claim` / `heartbeat` / `checkpoint`
@@ -231,7 +231,7 @@ Adopting an existing database: point `--db` (or `$KRANIAL_DB`) at it.
 Setup never moves or renames the file; with `--no-migrate` it leaves
 the schema alone, otherwise only pending migrations are applied.
 
-## Agents & stack (schema v6)
+## Agents & stack
 
 The stack is modelled as five **separate layers** — harness, runtime,
 endpoint, engine, model — each recorded with a name, optional version,
@@ -253,8 +253,8 @@ python kranial.py stack list [--json] [--limit N]
 python kranial.py stack show --id 1
 ```
 
-Migration v6 is forward-only from v5: `migrate` applies it only when
-`user_version < 6`; re-running applies nothing.
+Migrations are forward-only: `migrate` applies only pending migrations
+when `user_version` is behind the latest; re-running applies nothing.
 
 ## Roles & topology
 
@@ -262,8 +262,7 @@ Roles are **contracts, not required seats**: five contracts —
 `decomposer`, `worker`, `inspector`, `gatekeeper`, and optional
 `router` — each with responsibilities, forbidden actions, inputs,
 outputs, gates, lifecycle steps, and a paste-ready Soul block.
-Stored in the existing `agent_profile.role` column (schema v6, no
-migration). One seat may wear several roles on different passes;
+Stored in the existing `agent_profile.role` column (no migration). One seat may wear several roles on different passes;
 gate separation is structural — the worker pass never records the
 gate that accepts its evidence, and the final gate is a person.
 
@@ -318,7 +317,7 @@ python kranial.py ticket lint --file <ticket> [--json]  # exit 1 on FAIL
 ```
 
 `ticket lint` checks the `[T-XXX] [Assignee: …]` header and every
-labelled field of the atomic format (AGENTS.md §5), plus a recipe
+labelled field of the atomic format, plus a recipe
 warning for visual-asset tickets. Scaffolding, not a gate: it proves
 shape, never scope, method, or acceptance.
 
@@ -337,7 +336,7 @@ python kranial.py gate --ticket T-XXX --gate HUMAN --outcome APPROVED
                         # --inspector omitted: uses the configured gatekeeper name
 ```
 
-**Gatekeeper name (schema v7):** the final-gate person name is stored in
+**Gatekeeper name:** the final-gate person name is stored in
 the DB (`gatekeeper_profile`, singleton, default `HUMAN`) and mirrored in
 `config.json` as `gatekeeper_name`. `setup` asks for it on a tty
 (`--gatekeeper NAME` / non-interactive default `HUMAN`). `gatekeeper
@@ -345,7 +344,7 @@ rename` updates the profile on the fly — existing `ticket_gate` history
 and in-flight ticket rows are never rewritten. `gate --gate HUMAN`
 without `--inspector` stores the configured name (DB profile >
 `$KRANIAL_GATEKEEPER` > config > `HUMAN`); an explicit `--inspector`
-always wins. Migration v7 also admits `REJECTED`/`BLOCKED` gate outcomes
+always wins. The gatekeeper migration also admits `REJECTED`/`BLOCKED` gate outcomes
 and free-form inspector names, copying history verbatim.
 
 ## Development
@@ -354,28 +353,17 @@ and free-form inspector names, copying history verbatim.
 python -m unittest discover -s tests   # from the repo root
 ```
 
-## Production lifecycle (Phase 0, T-KRANIAL-DOGFOOD-PHASE0)
+## Production lifecycle
 
-- **Pinned invocation:** `python <kranial.py> --db <home>/data/kranial.sqlite <command> …`
-  where `<kranial.py>` is this repo's root `kranial.py` on `main`
-  (currently checked out at
-  `<home>/shared/jobs/2026-12-26/<ticket>/kranial.py`).
-  Tickets pin this exact path (AGENTS.md §3.1). Note: `connect()` opens the
-  DB read-write (WAL) — for read-only inspection of the live DB use
-  `mode=ro&immutable=1` via sqlite3 directly.
 - **Single row per ticket id:** `add-ticket` on an existing id advances
   `attempt` (and `status`, if given) in place; it never inserts a second row.
 - **`checkpoint --require-lease`** rejects a checkpoint from a non-holder or
   an expired lease (without the flag, holder discipline is by convention).
 - **`release --ticket --holder`** frees the lease for re-claim; **`close`**
-  is the atomic end of the production design §2.6 (final checkpoint +
+  is the atomic end of the lifecycle (final checkpoint +
   status/gate/closed_date + lease release).
-- **Path proposal (for human/lead, not yet applied):** promote to
-  `tools/script/kranial.py` + `tools/script/migrations/` in
-  `github.com/kranial-dev/kranial` so dogfood tickets pin one stable
-  committed path instead of a job-folder checkout. `SQL_DIR` is already
-  `Path(__file__).parent / "migrations"`, so the move is a relocation only.
-  Until then, tickets pin the exact job-folder path above.
+- Note: `connect()` opens the DB read-write (WAL) — for read-only
+  inspection of a live DB use `mode=ro&immutable=1` via sqlite3 directly.
 
 ## License
 
@@ -384,10 +372,10 @@ See the `LICENSE` file for the full text, and `NOTICE` for attribution informati
 
 ## Evidence levels
 
-How the claims in this draft are backed:
+How the claims in this README are backed:
 
 - **Verified by test** — covered by the automated test suite
-  (`python -m unittest discover -s tests`, 72 tests passing at time of
+  (`python -m unittest discover -s tests`, 76 tests passing at time of
   writing).
 - **Verified by run** — exercised end to end on a scratch database or
   in a container, with output recorded (e.g. Radiance GPU validation
