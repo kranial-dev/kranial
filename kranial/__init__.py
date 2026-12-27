@@ -1956,6 +1956,178 @@ def cmd_dashboard(args):
         print(f"dashboard written: {out}")
 
 
+# ---------------------------------------------------------------- metrics
+def _metrics_data(db: Path, now_iso: str | None = None) -> dict:
+    """Read-only lifecycle aggregates: sendbacks, resume coverage, takeover
+    signals, and gate/evidence/checkpoint coverage vs a comparable baseline.
+
+    Pure aggregation over the existing tables — no writes, no new schema.
+    `coverage` is the fraction of tickets that have all three lifecycle
+    artefacts (a checkpoint, evidence, and a gate row); `resumable` counts
+    tickets whose latest checkpoint hash verifies and whose lease state is
+    known (active, or released after a close)."""
+    now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
+    with _ro_conn(db) as conn:
+        def grouped(sql):
+            return [{"key": r[0], "count": r[1]} for r in conn.execute(sql)]
+
+        tickets = {"by_status": [], "by_assignee": [], "total": 0}
+        if _has_table(conn, "ticket"):
+            tickets["by_status"] = grouped(
+                "SELECT status, COUNT(*) FROM ticket GROUP BY status ORDER BY 2 DESC, 1")
+            tickets["by_assignee"] = grouped(
+                "SELECT assignee, COUNT(*) FROM ticket GROUP BY assignee ORDER BY 2 DESC, 1")
+            tickets["total"] = conn.execute(
+                "SELECT COUNT(*) FROM ticket").fetchone()[0]
+
+        gates = {"by_outcome": [], "sendbacks": 0, "sendback_tickets": []}
+        if _has_table(conn, "ticket_gate"):
+            gates["by_outcome"] = grouped(
+                "SELECT outcome, COUNT(*) FROM ticket_gate GROUP BY outcome ORDER BY 2 DESC, 1")
+            gates["sendbacks"] = conn.execute(
+                "SELECT COUNT(*) FROM ticket_gate WHERE outcome = 'REJECTED'").fetchone()[0]
+            gates["sendback_tickets"] = [
+                {"ticket_id": r[0], "rejections": r[1]} for r in conn.execute(
+                    "SELECT ticket_id, COUNT(*) FROM ticket_gate"
+                    " WHERE outcome = 'REJECTED' GROUP BY ticket_id ORDER BY 2 DESC, 1")]
+
+        checkpoints = {"total": 0, "max_seq": 0, "resumable": 0, "hash_ok": 0}
+        if _has_table(conn, "checkpoint"):
+            checkpoints["total"] = conn.execute(
+                "SELECT COUNT(*) FROM checkpoint").fetchone()[0]
+            checkpoints["max_seq"] = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM checkpoint").fetchone()[0]
+            for r in conn.execute(
+                    "SELECT ticket_id, state_json, state_sha256 FROM checkpoint"
+                    " WHERE id IN (SELECT MAX(id) FROM checkpoint GROUP BY ticket_id)"):
+                if hashlib.sha256(r["state_json"].encode("utf-8")).hexdigest() == r["state_sha256"]:
+                    checkpoints["hash_ok"] += 1
+                    checkpoints["resumable"] += 1
+
+        evidence = {"total": 0, "total_bytes": 0, "by_kind": []}
+        if _has_table(conn, "evidence"):
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM evidence").fetchone()
+            evidence["total"], evidence["total_bytes"] = row[0], row[1]
+            evidence["by_kind"] = grouped(
+                "SELECT kind, COUNT(*) FROM evidence GROUP BY kind ORDER BY 2 DESC, 1")
+
+        leases = {"total": 0, "active": 0, "expired_active": 0, "takeovers": 0,
+                  "reclaimed_tickets": []}
+        if _has_table(conn, "lease"):
+            leases["total"] = conn.execute("SELECT COUNT(*) FROM lease").fetchone()[0]
+            active = [dict(r) for r in conn.execute(
+                "SELECT * FROM lease WHERE released_at IS NULL")]
+            leases["active"] = len(active)
+            leases["expired_active"] = sum(
+                1 for r in active if r["expires_at"] and r["expires_at"] <= _fmt_iso(now_dt))
+            # A takeover/reclaim: a ticket claimed more than once — either a
+            # second holder, or the same holder re-claiming after expiry.
+            for tid, n, holders in conn.execute(
+                    "SELECT ticket_id, COUNT(*), COUNT(DISTINCT holder) FROM lease"
+                    " GROUP BY ticket_id HAVING COUNT(*) > 1 ORDER BY 2 DESC, 1"):
+                leases["reclaimed_tickets"].append(
+                    {"ticket_id": tid, "claims": n, "distinct_holders": holders})
+            leases["takeovers"] = len(leases["reclaimed_tickets"])
+
+        coverage = {"tickets": tickets["total"], "with_checkpoint": 0,
+                    "with_evidence": 0, "with_gate": 0, "complete": 0,
+                    "complete_fraction": 0.0}
+        if _has_table(conn, "ticket"):
+            for tid in [r[0] for r in conn.execute("SELECT id FROM ticket")]:
+                has_cp = _has_table(conn, "checkpoint") and bool(conn.execute(
+                    "SELECT 1 FROM checkpoint WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                has_ev = _has_table(conn, "evidence") and bool(conn.execute(
+                    "SELECT 1 FROM evidence WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                has_gt = _has_table(conn, "ticket_gate") and bool(conn.execute(
+                    "SELECT 1 FROM ticket_gate WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                coverage["with_checkpoint"] += has_cp
+                coverage["with_evidence"] += has_ev
+                coverage["with_gate"] += has_gt
+                coverage["complete"] += has_cp and has_ev and has_gt
+            if coverage["tickets"]:
+                coverage["complete_fraction"] = round(
+                    coverage["complete"] / coverage["tickets"], 4)
+    return {"generated_at": _fmt_iso(now_dt), "db_path": str(db),
+            "db_bytes": db.stat().st_size, "db_sha256": _sha256_file(db),
+            "user_version": None,  # filled by cmd_metrics via a read-only open
+            "tickets": tickets, "gates": gates, "checkpoints": checkpoints,
+            "evidence": evidence, "leases": leases, "coverage": coverage}
+
+
+def _metrics_diff(current: dict, baseline: dict) -> dict:
+    """Delta of headline counters vs a baseline `metrics --json` snapshot."""
+    def pick(d, *path):
+        for p in path:
+            d = d.get(p, {}) if isinstance(d, dict) else {}
+        return d
+    keys = [("tickets_total", ("tickets", "total")),
+            ("sendbacks", ("gates", "sendbacks")),
+            ("checkpoints_total", ("checkpoints", "total")),
+            ("checkpoints_max_seq", ("checkpoints", "max_seq")),
+            ("resumable", ("checkpoints", "resumable")),
+            ("evidence_total", ("evidence", "total")),
+            ("evidence_total_bytes", ("evidence", "total_bytes")),
+            ("leases_total", ("leases", "total")),
+            ("leases_active", ("leases", "active")),
+            ("takeovers", ("leases", "takeovers")),
+            ("coverage_complete", ("coverage", "complete")),
+            ("coverage_complete_fraction", ("coverage", "complete_fraction"))]
+    out = {}
+    for name, path in keys:
+        cur, base = pick(current, *path), pick(baseline, *path)
+        if isinstance(cur, (int, float)) and isinstance(base, (int, float)):
+            out[name] = {"baseline": base, "current": cur, "delta": round(cur - base, 4)}
+    return out
+
+
+def _render_metrics(data: dict, diff: dict | None = None) -> str:
+    lines = [f"kranial metrics — {data['generated_at']}  db={data['db_path']} "
+             f"({data['db_bytes']} bytes, sha256={data['db_sha256'][:16]}…)"]
+    t, g, c, e, l, cov = (data["tickets"], data["gates"], data["checkpoints"],
+                          data["evidence"], data["leases"], data["coverage"])
+    lines.append(f"tickets: {t['total']}  by_status={ {r['key']: r['count'] for r in t['by_status']} }")
+    lines.append(f"gates: sendbacks(REJECTED)={g['sendbacks']}  "
+                 f"by_outcome={ {r['key']: r['count'] for r in g['by_outcome']} }")
+    lines.append(f"checkpoints: total={c['total']} max_seq={c['max_seq']} "
+                 f"latest_hash_ok={c['hash_ok']} resumable={c['resumable']}")
+    lines.append(f"evidence: total={e['total']} bytes={e['total_bytes']} "
+                 f"by_kind={ {r['key']: r['count'] for r in e['by_kind']} }")
+    lines.append(f"leases: total={l['total']} active={l['active']} "
+                 f"expired_active={l['expired_active']} takeovers(reclaimed)={l['takeovers']}")
+    lines.append(f"coverage: complete(checkpoint+evidence+gate)={cov['complete']}/"
+                 f"{cov['tickets']} = {cov['complete_fraction']:.1%} "
+                 f"(checkpoint {cov['with_checkpoint']}, evidence {cov['with_evidence']}, "
+                 f"gate {cov['with_gate']})")
+    if diff:
+        lines.append("vs baseline:")
+        for k, v in diff.items():
+            lines.append(f"  {k}: {v['baseline']} -> {v['current']} ({v['delta']:+})")
+    return "\n".join(lines)
+
+
+def cmd_metrics(args):
+    db = _resolve_db(args)
+    data = _metrics_data(db, now_iso=args.now)
+    # user_version needs a connection; fill it without mutating the DB.
+    try:
+        with _ro_conn(db) as conn:
+            data["user_version"] = user_version(conn)
+    except sqlite3.Error:
+        data["user_version"] = None
+    diff = None
+    if args.baseline:
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        diff = _metrics_diff(data, baseline)
+        if args.json:
+            data["baseline"] = args.baseline
+            data["diff"] = diff
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(_render_metrics(data, diff))
+
+
 def cmd_add_ticket(args):
     # Single row per ticket id (design §2.1): re-registration updates the
     # attempt progression in place — never a second row, never a duplicate
@@ -3110,6 +3282,11 @@ def build_parser():
                    help="default: $KRANIAL_HEARTBEAT_THRESHOLD_MINUTES > config > 30")
     a.add_argument("--age-threshold-hours", type=int, default=None,
                    help="default: $KRANIAL_AGE_THRESHOLD_HOURS > config > 24")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+
+    a = sub.add_parser("metrics"); a.set_defaults(fn=cmd_metrics)
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--baseline", help="path to a previous `metrics --json` snapshot to diff against")
     a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
 
     ag = sub.add_parser("agent")

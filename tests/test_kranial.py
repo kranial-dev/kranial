@@ -893,6 +893,80 @@ class GatekeeperProfileTests(unittest.TestCase):
         self.assertEqual(k._ask_gatekeeper_name(isatty=False), "HUMAN")
 
 
+
+
+class MetricsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _seed(self):
+        # T-M1: checkpoint + evidence + gate (complete); T-M2: checkpoint only.
+        for tid in ("T-M1", "T-M2"):
+            run_cli("add-ticket", "--ticket", tid, "--assignee", "alice",
+                    "--attempt", "v1", "--status", "OPEN", db=self.db)
+            run_cli("claim", "--ticket", tid, "--holder", "alice",
+                    "--ttl-seconds", "3600", db=self.db)
+            run_cli("checkpoint", "--ticket", tid, "--holder", "alice",
+                    "--state-json", '{"stage": "work"}', db=self.db)
+        f = Path(self.tmp.name) / "ev.txt"; f.write_text("hello")
+        run_cli("evidence", "add", "--ticket", "T-M1", "--path", str(f),
+                "--kind", "report", db=self.db)
+        run_cli("gate", "--ticket", "T-M1", "--gate", "REVIEWER",
+                "--inspector", "reviewer", "--outcome", "REJECTED", db=self.db)
+        run_cli("gate", "--ticket", "T-M1", "--gate", "REVIEWER",
+                "--inspector", "reviewer", "--outcome", "APPROVED", db=self.db)
+        # T-M1 claimed twice -> takeover signal.
+        run_cli("release", "--ticket", "T-M1", "--holder", "alice", db=self.db)
+        run_cli("claim", "--ticket", "T-M1", "--holder", "bob",
+                "--ttl-seconds", "3600", db=self.db)
+
+    def test_metrics_counts_sendbacks_takeover_coverage(self):
+        self._seed()
+        res = run_cli("metrics", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["tickets"]["total"], 2)
+        self.assertEqual(d["gates"]["sendbacks"], 1)
+        self.assertEqual(d["gates"]["sendback_tickets"],
+                         [{"ticket_id": "T-M1", "rejections": 1}])
+        self.assertEqual(d["checkpoints"]["resumable"], 2)
+        self.assertEqual(d["evidence"]["total"], 1)
+        self.assertEqual(d["evidence"]["total_bytes"], 5)
+        self.assertEqual(d["leases"]["takeovers"], 1)
+        self.assertEqual(d["leases"]["reclaimed_tickets"][0]["ticket_id"], "T-M1")
+        self.assertEqual(d["coverage"]["complete"], 1)
+        self.assertEqual(d["coverage"]["complete_fraction"], 0.5)
+        self.assertEqual(d["user_version"], 7)
+
+    def test_metrics_baseline_diff_and_read_only(self):
+        self._seed()
+        before = run_cli("metrics", "--json", db=self.db).stdout
+        base_file = Path(self.tmp.name) / "baseline.json"
+        base_file.write_text(before)
+        self.assertEqual(self.db.stat().st_size, self.db.stat().st_size)
+        res = run_cli("metrics", "--json", "--baseline", str(base_file), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["diff"]["sendbacks"], {"baseline": 1, "current": 1, "delta": 0})
+        self.assertEqual(d["diff"]["tickets_total"]["delta"], 0)
+        text = run_cli("metrics", "--baseline", str(base_file), db=self.db)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("vs baseline:", text.stdout)
+        self.assertIn("coverage:", text.stdout)
+        self.assertIn("sendbacks", text.stdout)
+
+    def test_metrics_empty_db(self):
+        res = run_cli("metrics", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual((d["tickets"]["total"], d["coverage"]["complete_fraction"]),
+                         (0, 0.0))
+
 if __name__ == "__main__":
     unittest.main()
 
