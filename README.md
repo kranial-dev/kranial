@@ -60,6 +60,78 @@ python -m kranial --help
 
 On some systems the interpreter is `python3` instead of `python`.
 
+### Quickstart — five steps, in order
+
+Do these in order. Stop conditions are part of each step: if a step
+fails, fix that step before continuing — do not skip ahead.
+
+1. **Install.** Explicitly install the CLI from PyPI (alpha):
+
+   ```sh
+   pip install kranial
+   kranial --help
+   ```
+
+   From a clone without installing, use `python -m kranial --help`
+   (or `python kranial.py --help`) instead — every `kranial …`
+   command below then runs as `python -m kranial …` /
+   `python kranial.py …`.
+
+2. **Setup — creates `~/.kranial` and migrates the DB.** With no
+   `--home`, `setup` resolves the home to `~/.kranial` (Windows:
+   `%USERPROFILE%\.kranial`) and creates, under it, `data/`,
+   `shared/jobs/`, `backups/`, and `archives/`, writes
+   `config.json` (db=`<home>/data/kranial.sqlite`), and migrates
+   that DB. Preview first — `--dry-run` writes nothing:
+
+   ```sh
+   kranial setup --dry-run
+   kranial setup
+   ```
+
+   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7]`.
+   `--plan` (hardware/stack detection and the gated install plan)
+   touches nothing and is not a substitute for `setup`. `setup` is
+   idempotent: re-running fills only unset config defaults and never
+   moves or renames an existing (adopted) DB.
+
+3. **Install the guide.** Copy the bundled `KRANIAL_SEAT_GUIDE.md`
+   into the home (`<home>/KRANIAL_SEAT_GUIDE.md`, i.e.
+   `~/.kranial/KRANIAL_SEAT_GUIDE.md` by default):
+
+   ```sh
+   kranial guide install
+   kranial guide path
+   ```
+
+   `guide install` prints the destination with byte count and
+   sha256; if the guide is already installed it reports that and
+   writes nothing unless `--force` is given. If the guide is
+   missing, STOP and report — do not improvise the lifecycle.
+
+4. **Paste the Soul pointer.** Paste the exact two Soul lines into
+   each seat's Soul, above any role blocks, before assigning it a
+   ticket — see "Inject the Soul pointer" below.
+
+5. **First ticket smoke — claim, checkpoint, resume.** Create the
+   ticket first, then claim, checkpoint, and resume in a new
+   process. A claim or checkpoint without its hash is not done:
+
+   ```sh
+   kranial add-ticket --ticket T-EXAMPLE-1 --assignee alice
+   kranial claim --ticket T-EXAMPLE-1 --holder alice
+   kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
+     --state-json '{"step":"claimed","status":"in-progress"}' --require-lease
+   kranial resume --ticket T-EXAMPLE-1
+   ```
+
+   `claim` prints the lease expiry; `checkpoint` prints its seq
+   and full 64-char sha256; `resume` must show the active lease
+   and the latest checkpoint with `sha256_ok: true`. If `resume`
+   does not, STOP and re-checkpoint with `--require-lease` before
+   doing any work. Then continue with evidence, gate, and close
+   as in the worked example below.
+
 ### Inject the Soul pointer (do this first)
 
 Kranial only works if every worker seat knows the lifecycle before it
