@@ -1748,6 +1748,13 @@ def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int 
                 captured = _parse_iso(row["captured_at"])
                 stack_latest["captured_age"] = (
                     _age_str(now_dt, captured) if captured else None)
+        # Polish (T-KRANIAL-DASHBOARD-POLISH): headline lifecycle metrics and
+        # sweep findings, computed read-only with the same thresholds so the
+        # page, `metrics`, and `sweep` never disagree.
+        sweep = _sweep_findings(conn, now_dt,
+                                age_threshold_hours=age_threshold_hours,
+                                heartbeat_threshold_minutes=heartbeat_threshold_minutes)
+    metrics = _metrics_data(db, now_iso=now)
     return {"generated_at": now, "db_path": str(db), "db_bytes": db.stat().st_size,
             "db_sha256": _sha256_file(db), "user_version": version,
             "integrity": integrity, "pending_migrations": pending,
@@ -1755,6 +1762,7 @@ def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int 
             "table_counts": counts, "tickets": tickets, "leases": leases,
             "checkpoints": checkpoints, "gates": gates,
             "stalled": stalled, "agents": agents, "stack_latest": stack_latest,
+            "metrics": metrics, "sweep": sweep,
             "stall_thresholds": {"heartbeat_minutes": heartbeat_threshold_minutes,
                                  "age_hours": age_threshold_hours}}
 
@@ -1799,6 +1807,28 @@ def _render_dashboard(data: dict) -> str:
                   r["at"], r["verbatim"]] for r in g["recent"]]
     stalled_rows = [[s["ticket_id"], "; ".join(s["reasons"])]
                     for s in data.get("stalled", [])]
+    m = data.get("metrics") or {}
+    mg, mc, me, ml, mcov = (m.get("gates", {}), m.get("checkpoints", {}),
+                            m.get("evidence", {}), m.get("leases", {}),
+                            m.get("coverage", {}))
+    metrics_rows = [
+        ["sendbacks (REJECTED gates)", mg.get("sendbacks", 0)],
+        ["resumable tickets (latest checkpoint hash ok)", mc.get("resumable", 0)],
+        ["checkpoints total / max seq", f"{mc.get('total', 0)} / {mc.get('max_seq', 0)}"],
+        ["evidence total / bytes", f"{me.get('total', 0)} / {me.get('total_bytes', 0)}"],
+        ["leases total / active / expired", f"{ml.get('total', 0)} / {ml.get('active', 0)} / {ml.get('expired_active', 0)}"],
+        ["takeovers (tickets claimed >1x)", ml.get("takeovers", 0)],
+        ["coverage complete (checkpoint+evidence+gate)",
+         f"{mcov.get('complete', 0)}/{mcov.get('tickets', 0)} "
+         f"({mcov.get('complete_fraction', 0):.1%})"],
+    ]
+    sw = data.get("sweep") or {}
+    sweep_rows = [
+        ["expired_leases", ", ".join(r["ticket_id"] for r in sw.get("expired_leases", [])) or "none"],
+        ["stale_heartbeats", ", ".join(r["ticket_id"] for r in sw.get("stale_heartbeats", [])) or "none"],
+        ["stale_tickets", ", ".join(r["id"] for r in sw.get("stale_tickets", [])) or "none"],
+        ["claimed_no_checkpoint", ", ".join(r["ticket_id"] for r in sw.get("claimed_no_checkpoint", [])) or "none"],
+    ]
     def _profile_layer(p, name):
         try:
             return json.loads(p.get("layers_json") or "{}").get(name, {})
@@ -1879,6 +1909,16 @@ Read-only: generating this page does not modify the DB.</p>
 {_table(["Field", "Value"], health_rows)}
 <h3>Table counts</h3>
 {_table(["Table", "Rows"], count_rows)}
+
+<h2>Metrics</h2>
+<p>Headline lifecycle aggregates from <code>kranial metrics</code> (read-only,
+same numbers as the command; <code>--baseline</code> diffs not shown here).</p>
+{_table(["Metric", "Value"], metrics_rows)}
+
+<h2>Sweep</h2>
+<p>Findings from <code>kranial sweep</code> (dry-run view; nothing released by
+generating this page). Apply with <code>sweep --release-expired</code>.</p>
+{_table(["Finding", "Tickets"], sweep_rows)}
 
 <h2>Stalled</h2>
 <p>Thresholds: heartbeat age &gt; {_esc(data['stall_thresholds']['heartbeat_minutes'])}m,

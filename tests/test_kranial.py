@@ -1036,6 +1036,39 @@ class SweepTests(unittest.TestCase):
         self.assertIn("T-S4", [r["ticket_id"] for r in d["findings"]["claimed_no_checkpoint"]])
         self.assertIn("T-S5", [r["id"] for r in d["findings"]["stale_tickets"]])
 
+
+
+class DashboardPolishTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dashboard_json_has_metrics_and_sweep(self):
+        run_cli("add-ticket", "--ticket", "T-D1", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        run_cli("claim", "--ticket", "T-D1", "--holder", "alice",
+                "--ttl-seconds", "3600", db=self.db)
+        res = run_cli("dashboard", "--json", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        d = json.loads(res.stdout)
+        self.assertEqual(d["metrics"]["tickets"]["total"], 1)
+        self.assertIn("expired_leases", d["sweep"])
+        self.assertEqual(d["metrics"]["leases"]["active"], 1)
+
+    def test_dashboard_html_metrics_and_sweep_sections(self):
+        out = Path(self.tmp.name) / "dash.html"
+        res = run_cli("dashboard", "--out", str(out), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        html = out.read_text(encoding="utf-8")
+        self.assertIn("<h2>Metrics</h2>", html)
+        self.assertIn("<h2>Sweep</h2>", html)
+        self.assertIn("sendbacks (REJECTED gates)", html)
+        self.assertIn("claimed_no_checkpoint", html)
+
 if __name__ == "__main__":
     unittest.main()
 
