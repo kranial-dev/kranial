@@ -8,9 +8,9 @@ rollback, and injects the Kranial Soul pointer into a seat Soul safely.
 Module: `kranial/guided_setup.py` (stdlib only, no third-party
 dependencies). Origin: `T-KRANIAL-GUIDED-SETUP` (2026-12-28, job folder
 `D:/Agents/Shared/jobs/2026-12-28/T-KRANIAL-GUIDED-SETUP/`), promoted by
-`T-KRANIAL-GUIDED-PROMOTE`. The module file is verbatim from that ticket
-(sha256 `47cd2ef0b4511593edb4f213c53ee01e7c01d84a1731f21708454c567884f0a9`,
-20760 bytes) — do not edit it by hand; change it through a ticket.
+`T-KRANIAL-GUIDED-PROMOTE`. The module file was verbatim from that ticket; it was sanitized by
+T-KRANIAL-IDENTITY-REMOVE (public identity/email removed) — do not edit it
+by hand; change it through a ticket.
 
 ## Three jobs
 
@@ -43,7 +43,7 @@ dependencies). Origin: `T-KRANIAL-GUIDED-SETUP` (2026-12-28, job folder
 
 ```sh
 # Self-test (gap matrix, hash-rollback round-trip, Soul injection smoke
-# on a scratch Soul only; checks git identity Alauzhen in --repo)
+# on a scratch Soul only; checks a git identity is configured in --repo)
 python -m kranial.guided_setup --self-test [--repo D:/Transcendence]
 
 # Report from existing artifacts (writes nothing except --out)
@@ -70,8 +70,9 @@ prerequisites — verify manually, gated).
   was not recorded.
 - **Soul injection smoke on scratch Souls only.** Live Souls change only
   through the gated, backup-first injection above, verified after write.
-- **Identity.** Commits under this guide use
-  `Alauzhen <124680130+Alauzhen@users.noreply.github.com>`, no trailer.
+- **Identity.** Commits under this guide use the git identity configured
+  locally for the repo (`user.name` / `user.email`), no trailer. No name or
+  email is pinned publicly in this guide (T-KRANIAL-IDENTITY-REMOVE).
 
 ## Tests
 

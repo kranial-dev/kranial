@@ -32,7 +32,7 @@ No existing tool needs to be replaced for Kranial to be useful.
 
 [![Kranial showcase (45 s) — watch on kranial.dev](docs/assets/showcase-thumbnail.jpg)](https://kranial.dev/#demo)
 
-Showcase (45 s, Author: Alauzhen): one local model on a single machine
+Showcase (45 s): one local model on a single machine
 with a team of specialist bots — prompts of nearly 40,000 tokens, most
 served from a local prefix cache. When the Windows Basalt model
 unloads, the KV cache is destroyed and there is no warm-cache sleep
@@ -45,13 +45,13 @@ thumbnail only; no video file is embedded here.
 ![Side-by-side demo: without Kranial (A) vs with Kranial (B)](docs/assets/demo-side-by-side.gif)
 
 Demo GIF and benchmark comparison are synthetic, rendered from recorded
-runs (Author: Alauzhen). Run A (in-memory only) redid 4 of 8 steps after
+runs. Run A (in-memory only) redid 4 of 8 steps after
 a simulated wipe — 12 executions, 443.1 s. Run B resumed from
 hash-verified checkpoints — 8 executions, 0 redone, 292.9 s, identical
 final SHA-256. See [`docs/benchmark.md`](docs/benchmark.md) for the
 full report, reproducible script, and sanitized results.
 
-![Benchmark comparison — synthetic, Author Alauzhen](docs/assets/benchmark-comparison.png)
+![Benchmark comparison — synthetic](docs/assets/benchmark-comparison.png)
 
 ## Quickstart
 

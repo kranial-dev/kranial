@@ -1,6 +1,6 @@
 # Benchmark — with vs. without Kranial (synthetic)
 
-Author: **Alauzhen**. Ticket: T-KRANIAL-BENCH-V2. Date: 2026-12-27 (SGT).
+Ticket: T-KRANIAL-BENCH-V2. Date: 2026-12-27 (SGT).
 
 > **Synthetic benchmark.** The workload is synthetic by construction:
 > 8 steps, each 100 × 4096×4096 `standard_normal` + matmul iterations
@@ -26,7 +26,7 @@ hash-verified checkpoint and no step was redone.
 ## Evidence
 
 - Panel image: [`assets/benchmark-comparison.png`](assets/benchmark-comparison.png)
-  (2496×840, labelled SYNTHETIC BENCHMARK, Author Alauzhen).
+  (2496×840, labelled SYNTHETIC BENCHMARK).
 - Demo GIF (side-by-side, rendered from recorded events):
   [`assets/demo-side-by-side.gif`](assets/demo-side-by-side.gif) (1280×720, 9 frames).
 - Reproducible script: [`benchmark/bench.py`](benchmark/bench.py)

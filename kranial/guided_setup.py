@@ -42,7 +42,8 @@ SOUL_BLOCK = (
     "checkpoint minimum, evidence/gate/close, contention, resume drill. "
     "If the guide is missing, STOP and report; do not improvise the lifecycle."
 )
-EXPECTED_IDENTITY = ("Alauzhen", "124680130+Alauzhen@users.noreply.github.com")
+# No public identity is pinned (T-KRANIAL-IDENTITY-REMOVE): check_identity
+# accepts any non-empty local git user.name/user.email.
 
 
 def _present(layer):
@@ -325,9 +326,9 @@ def check_identity(repo="D:/Transcendence"):
         return out.stdout.strip() if out.returncode == 0 else None
     name, email = _cfg("user.name"), _cfg("user.email")
     return {"repo": str(repo), "user.name": name, "user.email": email,
-            "expected": {"user.name": EXPECTED_IDENTITY[0],
-                         "user.email": EXPECTED_IDENTITY[1]},
-            "ok": (name, email) == EXPECTED_IDENTITY}
+            "expected": {"user.name": "<any configured user.name>",
+                         "user.email": "<any configured user.email>"},
+            "ok": bool(name and email)}
 
 
 def _layer(name="", provenance="unknown", confidence=0.0, **extra):
@@ -431,7 +432,7 @@ def self_test(repo="D:/Transcendence"):
               r5["status"] == "NOT-INJECTED" and r4["post_sha256"] == r5["pre_sha256"])
     print("identity:")
     ident = check_identity(repo)
-    check("git identity Alauzhen", ident["ok"], str(ident))
+    check("git identity configured", ident["ok"], str(ident))
     print(f"SELF-TEST {'PASS' if not failures else 'FAIL: ' + ', '.join(failures)}")
     return 0 if not failures else 1
 

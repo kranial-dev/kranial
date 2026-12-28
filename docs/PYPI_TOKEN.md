@@ -1,6 +1,6 @@
 # PyPI token scope
 
-Author: Alauzhen. Ticket: T-KRANIAL-PUBLIC-SETUP (2026-12-27, SGT).
+Ticket: T-KRANIAL-PUBLIC-SETUP (2026-12-27, SGT).
 
 ## Current state (verified 2026-12-27)
 

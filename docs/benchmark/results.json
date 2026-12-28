@@ -1,7 +1,7 @@
 {
  "ticket": "T-KRANIAL-BENCH-V2",
  "synthetic_benchmark": true,
- "author": "Alauzhen",
+ "author": "kranial",
  "seed": 42,
  "workload": "8 steps, 100x 4096x4096 standard_normal+matmul per step (~37s/step), wipe after step 4",
  "A": {
@@ -9,7 +9,7 @@
   "mode": "A",
   "label": "A - without Kranial (in-memory only)",
   "synthetic_benchmark": true,
-  "author": "Alauzhen",
+  "author": "kranial",
   "seed": 42,
   "iters_per_step": 100,
   "matrix_size": 4096,
@@ -62,7 +62,7 @@
   "mode": "B",
   "label": "B - with Kranial checkpoint/resume",
   "synthetic_benchmark": true,
-  "author": "Alauzhen",
+  "author": "kranial",
   "seed": 42,
   "iters_per_step": 100,
   "matrix_size": 4096,

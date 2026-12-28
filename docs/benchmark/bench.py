@@ -10,7 +10,7 @@ Wipe of in-memory state after step 4 in both modes:
      (8 step executions total, 0 redone).
 Step results are pure functions of (seed, step), so redone steps reproduce
 bit-identical hashes; final_sha256 must match across modes.
-Synthetic benchmark only. Author: Alauzhen.
+Synthetic benchmark only.
 """
 import argparse, gc, hashlib, json, sys, time
 from pathlib import Path
@@ -78,7 +78,7 @@ def run(mode: str, seed: int, iters: int, size: int, out: Path):
         "ticket": "T-KRANIAL-BENCH-V2", "mode": mode,
         "label": "A - without Kranial (in-memory only)" if mode == "A"
                  else "B - with Kranial checkpoint/resume",
-        "synthetic_benchmark": True, "author": "Alauzhen",
+        "synthetic_benchmark": True, "author": "kranial",
         "seed": seed, "iters_per_step": iters, "matrix_size": size,
         "steps_planned": 8, "steps_executed": len(executions),
         "steps_redone": len(executions) - 8, "executions": executions,
