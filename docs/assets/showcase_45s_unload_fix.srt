@@ -1,0 +1,40 @@
+1
+00:00:00,000 --> 00:00:05,000
+[OPENING] Raw generated — a local Glimmer 1.5 model on Basalt
+One 5090, shared with ComfyUI
+
+2
+00:00:05,000 --> 00:00:12,000
+[WORK REQUEST] A work request goes in — 39,655-token prompts, 81 in 100 from cache
+357M prompt tokens since Dec 22 — one machine
+
+3
+00:00:12,000 --> 00:00:20,000
+[WORK RETURNS] Work done — the request returns: spec, wrong render, correction, merged
+Ren gate: approve, or send it back
+
+4
+00:00:20,000 --> 00:00:25,000
+[BASALT MODEL UNLOAD] Windows Basalt model unload — KV cache destroyed
+No warm-cache sleep equivalent — the next request pays again
+
+5
+00:00:25,000 --> 00:00:31,000
+[KRANIAL RETAINS] Kranial retains the critical info before the Basalt model unload
+Checkpoint first — then the model unloads
+
+6
+00:00:31,000 --> 00:00:37,000
+[MODEL RETURNS] The model returns — Kranial kept what mattered
+Reloading from the checkpoint, not from zero
+
+7
+00:00:37,000 --> 00:00:42,000
+[FLOW COMPLETES] Work continues — post-processing flow completes
+Nothing shipped until checked
+
+8
+00:00:42,000 --> 00:00:45,000
+[CHECKPOINT SURVIVES] Kranial checkpoint survives
+kranial.dev — nothing shipped until checked
+

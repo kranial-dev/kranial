@@ -66,6 +66,14 @@
     <img src="assets/demo-side-by-side.gif" alt="Side-by-side demo: without Kranial (A) vs with Kranial (B)">
     <figcaption>Side-by-side demo, rendered from recorded runs. Run A (in-memory only) redid 4 of 8 steps after a simulated wipe — 12 executions, 443.1&nbsp;s. Run B resumed from hash-verified checkpoints — 8 executions, 0 redone, 292.9&nbsp;s, identical final SHA-256. Synthetic workload; see the <a href="benchmark.html">full benchmark report</a>.</figcaption>
   </figure>
+  <figure>
+    <video controls preload="metadata" width="960" poster="">
+      <source src="assets/showcase_45s_unload_fix.mp4" type="video/mp4">
+      <track kind="captions" label="English" srclang="en" src="assets/showcase_45s_unload_fix.srt">
+      Your browser does not support the video element.
+    </video>
+    <figcaption>Showcase (45&nbsp;s, captions burned in; English caption track: <a href="assets/showcase_45s_unload_fix.srt">showcase_45s_unload_fix.srt</a>). One local model on a single machine, with a team of specialist bots working against it — prompts of nearly 40,000 tokens, most served from a local prefix cache. When the Windows Basalt model unloads, the KV cache is destroyed and there is no warm-cache sleep equivalent: the next request pays again. Kranial checkpoints the critical info first, so the model returns from the checkpoint, not from zero. Author: <strong>Alauzhen</strong>. Nothing shipped until checked.</figcaption>
+  </figure>
 
   <h2>Benchmark</h2>
   <p><strong>Synthetic benchmark</strong> — 8 steps, each 100 &times; 4096&times;4096 <code class="inline">standard_normal</code> + matmul iterations (seed 42, ~37&nbsp;s/step), with a simulated wipe after step 4. It measures <em>resume behaviour after a wipe</em>, not real-world task speed. Identical final output hash in both runs proves the work is the same work.</p>
