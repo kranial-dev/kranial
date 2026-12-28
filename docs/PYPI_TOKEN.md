@@ -10,7 +10,7 @@ Ticket: T-KRANIAL-PUBLIC-SETUP (2026-12-27, SGT).
   `KRANIAL_PYPI_TOKEN` (179 chars, `pypi-` prefix). It is **not**
   committed, printed, or stored in any file in this repo.
 - Whether the token is scoped or legacy is a PyPI account setting only
-  the account owner can see — see "Albert action" below.
+  the account owner can see — see "Maintainer action" below.
 
 ## Required scope
 
@@ -29,7 +29,7 @@ python -m build
 TWINE_PASSWORD="$KRANIAL_PYPI_TOKEN" python -m twine upload dist/* --username __token__
 ```
 
-## Albert action (if needed)
+## Maintainer action (if needed)
 
 1. PyPI → account → **Settings → API tokens**: confirm the token is
    scoped to `kranial`, upload-only, with an expiry.

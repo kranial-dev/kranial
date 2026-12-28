@@ -43,8 +43,8 @@ by hand; change it through a ticket.
 
 ```sh
 # Self-test (gap matrix, hash-rollback round-trip, Soul injection smoke
-# on a scratch Soul only; checks a git identity is configured in --repo)
-python -m kranial.guided_setup --self-test [--repo D:/Transcendence]
+# on a scratch Soul only; checks a configured git identity in --repo)
+python -m kranial.guided_setup --self-test [--repo <repo>]
 
 # Report from existing artifacts (writes nothing except --out)
 python -m kranial.guided_setup --detect detect.json --plan plan.json [--out REPORT.md]
@@ -70,9 +70,10 @@ prerequisites — verify manually, gated).
   was not recorded.
 - **Soul injection smoke on scratch Souls only.** Live Souls change only
   through the gated, backup-first injection above, verified after write.
-- **Identity.** Commits under this guide use the git identity configured
-  locally for the repo (`user.name` / `user.email`), no trailer. No name or
-  email is pinned publicly in this guide (T-KRANIAL-IDENTITY-REMOVE).
+- **Identity.** Commits use the git identity configured locally for the
+  repo (`user.name` / `user.email`) — any configured identity passes, none
+  is pinned in this repo, no trailer (T-KRANIAL-IDENTITY-REMOVE /
+  T-KRANIAL-IDENTITY-SWEEP).
 
 ## Tests
 

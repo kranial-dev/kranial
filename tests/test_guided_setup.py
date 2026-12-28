@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from kranial.guided_setup import (  # noqa: E402
+    check_identity,
     classify_gaps,
     gated_install_plan,
     inject_soul_block,
@@ -79,6 +80,26 @@ class GuidedSetupTests(unittest.TestCase):
             r2 = inject_soul_block(soul, backup_dir=Path(tmp))
             self.assertEqual(r2["status"], "already injected")
             self.assertEqual(r1["post_sha256"], r2["pre_sha256"])
+
+
+    def test_check_identity_accepts_any_configured_identity(self):
+        # T-KRANIAL-IDENTITY-SWEEP: no pinned name/email — any configured
+        # local git identity passes; unconfigured fails.
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            # Global config leaks into a fresh repo; clear locally first.
+            subprocess.run(["git", "-C", tmp, "config", "user.name", ""], check=True)
+            subprocess.run(["git", "-C", tmp, "config", "user.email", ""], check=True)
+            ident = check_identity(tmp)
+            self.assertFalse(ident["ok"])
+            subprocess.run(["git", "-C", tmp, "config", "user.name", "Someone Else"],
+                           check=True)
+            subprocess.run(["git", "-C", tmp, "config", "user.email",
+                            "someone@example.test"], check=True)
+            ident = check_identity(tmp)
+            self.assertTrue(ident["ok"])
+            self.assertEqual(ident["user.name"], "Someone Else")
 
 
 if __name__ == "__main__":

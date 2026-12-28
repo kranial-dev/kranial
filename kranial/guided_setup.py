@@ -15,7 +15,7 @@ writes nothing by itself. Three jobs:
    failure. Smoke runs against a scratch Soul only.
 
 Usage:
-    python guided_setup.py --self-test [--repo D:/Transcendence]
+    python guided_setup.py --self-test [--repo <repo>]
     python guided_setup.py --detect detect.json --plan plan.json [--out REPORT.md]
 """
 
@@ -42,8 +42,9 @@ SOUL_BLOCK = (
     "checkpoint minimum, evidence/gate/close, contention, resume drill. "
     "If the guide is missing, STOP and report; do not improvise the lifecycle."
 )
-# No public identity is pinned (T-KRANIAL-IDENTITY-REMOVE): check_identity
-# accepts any non-empty local git user.name/user.email.
+# No pinned identity (T-KRANIAL-IDENTITY-REMOVE / T-KRANIAL-IDENTITY-SWEEP):
+# check_identity accepts any non-empty local git user.name/user.email.
+# The repo must not hard-code one person's name/email.
 
 
 def _present(layer):
@@ -319,7 +320,7 @@ def remove_soul_block(soul_path, backup_dir=None, dry_run=False):
     return result
 
 
-def check_identity(repo="D:/Transcendence"):
+def check_identity(repo="."):
     def _cfg(key):
         out = subprocess.run(["git", "-C", str(repo), "config", key],
                              capture_output=True, text=True)
@@ -344,7 +345,7 @@ def _detect_fixture(**layers):
     return {"layers": base, "db_exists": True}
 
 
-def self_test(repo="D:/Transcendence"):
+def self_test(repo="."):
     failures = []
 
     def check(label, cond, detail=""):
@@ -432,7 +433,7 @@ def self_test(repo="D:/Transcendence"):
               r5["status"] == "NOT-INJECTED" and r4["post_sha256"] == r5["pre_sha256"])
     print("identity:")
     ident = check_identity(repo)
-    check("git identity configured", ident["ok"], str(ident))
+    check("git identity configured (any local identity)", ident["ok"], str(ident))
     print(f"SELF-TEST {'PASS' if not failures else 'FAIL: ' + ', '.join(failures)}")
     return 0 if not failures else 1
 
@@ -466,7 +467,7 @@ def main(argv=None):
     ap.add_argument("--detect", help="path to `detect --json` output")
     ap.add_argument("--plan", help="path to `setup --plan --json --out` file")
     ap.add_argument("--out", help="write markdown report here")
-    ap.add_argument("--repo", default="D:/Transcendence")
+    ap.add_argument("--repo", default=".")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test(args.repo)
