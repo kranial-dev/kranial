@@ -7,7 +7,7 @@ Ticket: T-KRANIAL-PUBLIC-SETUP (2026-12-27, SGT).
 - PyPI project `kranial` is live; latest release **0.1.0a6**
   (`https://pypi.org/pypi/kranial/json` → HTTP 200).
 - The upload token is held only as the environment variable
-  `KRANIAL_PYPI_TOKEN` (179 chars, `pypi-` prefix). It is **not**
+  `KRANIAL_PYPI_TOKEN` (`pypi-` prefix). It is **not**
   committed, printed, or stored in any file in this repo.
 - Whether the token is scoped or legacy is a PyPI account setting only
   the account owner can see — see "Maintainer action" below.
