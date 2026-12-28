@@ -30,6 +30,18 @@ No existing tool needs to be replaced for Kranial to be useful.
 
 ## Demo & benchmark
 
+[![Kranial showcase (45 s) — watch on kranial.dev](docs/assets/showcase-thumbnail.jpg)](https://kranial.dev/#demo)
+
+Showcase (45 s, Author: Alauzhen): one local model on a single machine
+with a team of specialist bots — prompts of nearly 40,000 tokens, most
+served from a local prefix cache. When the Windows Basalt model
+unloads, the KV cache is destroyed and there is no warm-cache sleep
+equivalent: the next request pays again. Kranial checkpoints the
+critical info first, so the model returns from the checkpoint, not
+from zero. Watch the video on
+[kranial.dev](https://kranial.dev/#demo) — this README links the
+thumbnail only; no video file is embedded here.
+
 ![Side-by-side demo: without Kranial (A) vs with Kranial (B)](docs/assets/demo-side-by-side.gif)
 
 Demo GIF and benchmark comparison are synthetic, rendered from recorded
