@@ -3,6 +3,7 @@
 
 Run: python -m unittest discover -s tests (from repo root)
 """
+import http.client
 import json
 import os
 import subprocess
@@ -332,8 +333,8 @@ class DashboardServePortTests(unittest.TestCase):
         self.assertEqual(k.resolve_dashboard_port(explicit=9000, config=cfg, env=env), 9000)
         self.assertEqual(k.resolve_dashboard_port(config=cfg, env=env), 9001)
         self.assertEqual(k.resolve_dashboard_port(config=cfg, env={}), 9002)
-        self.assertEqual(k.resolve_dashboard_port(env={}), 8080)
-        self.assertEqual(k.resolve_dashboard_port(explicit="bad", env={}, config={}), 8080)  # cast fall-through
+        self.assertEqual(k.resolve_dashboard_port(env={}), 8765)
+        self.assertEqual(k.resolve_dashboard_port(explicit="bad", env={}, config={}), 8765)  # cast fall-through
         for bad in (0, 65536, -1):
             with self.assertRaises(SystemExit):
                 k.resolve_dashboard_port(explicit=bad, env={}, config={})
@@ -421,6 +422,141 @@ class DashboardServePortTests(unittest.TestCase):
                 except OSError:
                     time.sleep(0.1)
         self.assertEqual(self.db.read_bytes(), before)  # read-only per request
+
+
+class DashboardConsolidationTests(unittest.TestCase):
+    """One canonical serve path (`dashboard serve`); `dashboard --serve`
+    is an identical alias: default 8765, precedence, --check/--fallback,
+    cleanup POST releasing expired leases only, static generation unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _free_port():
+        with __import__("socket").socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _occupy(port):
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", port))
+        sock.listen(1)
+        return sock
+
+    def _seed_two_leases(self, expired="T-EXP1", live="T-LIVE1"):
+        for tid in (expired, live):
+            run_cli("add-ticket", "--ticket", tid, "--assignee", "alice",
+                    "--attempt", "v1", "--status", "OPEN", db=self.db)
+            run_cli("claim", "--ticket", tid, "--holder", "alice",
+                    "--ttl-seconds", "10", db=self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("UPDATE lease SET expires_at = "
+                         "'2026-12-26T00:00:00+08:00' WHERE ticket_id = ?",
+                         (expired,))
+            conn.commit()
+
+    def test_default_port_is_8765_and_precedence_holds(self):
+        self.assertEqual(k.DASHBOARD_PORT_DEFAULT, 8765)
+        self.assertEqual(k.resolve_dashboard_port(env={}), 8765)
+        self.assertEqual(k.default_config(Path("."), Path("x"))["dashboard_port"],
+                         8765)
+        # env beats config, explicit beats env (already covered, pinned here
+        # against the new default so a regression to 8080 fails loudly)
+        self.assertEqual(k.resolve_dashboard_port(
+            config={"dashboard_port": 8765}, env={"KRANIAL_DASHBOARD_PORT": "9001"}),
+            9001)
+
+    def test_help_documents_8765_for_both_entry_points(self):
+        for argv in (["dashboard", "--help"], ["dashboard", "serve", "--help"]):
+            res = subprocess.run([sys.executable, "-m", "kranial", *argv],
+                                 capture_output=True, text=True, cwd=str(ROOT))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("8765", res.stdout)
+            self.assertNotIn("dashboard_port > 8080", res.stdout)
+
+    def test_alias_check_matches_canonical(self):
+        port = self._free_port()
+        for argv in (["dashboard", "serve", "--check", "--json", "--port", str(port)],
+                     ["dashboard", "--serve", "--check", "--json", "--port", str(port)]):
+            res = run_cli(*argv, db=self.db)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["requested_port"], port)
+            self.assertTrue(data["available"])
+        busy = self._free_port()
+        held = self._occupy(busy)
+        try:
+            for argv in (["dashboard", "serve", "--check", "--port", str(busy)],
+                         ["dashboard", "--serve", "--check", "--port", str(busy)]):
+                res = run_cli(*argv, db=self.db)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("available=False", res.stdout)
+            res = run_cli("dashboard", "--serve", "--check", "--fallback",
+                          "--port", str(busy), db=self.db)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("available=True", res.stdout)
+        finally:
+            held.close()
+
+    def _serve_and_cleanup(self, argv_prefix):
+        self._seed_two_leases()
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "kranial", "--db", str(self.db),
+             *argv_prefix, "--port", "0"],
+            stdout=subprocess.PIPE, text=True, cwd=str(ROOT))
+        try:
+            line = proc.stdout.readline()
+            self.assertIn("dashboard serving: http://", line)
+            port = int(__import__("re").search(
+                r"http://[^:]+:(\d+)", line).group(1))
+            self.assertGreater(port, 0)  # banner prints the actual bound URL
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/")
+            page = conn.getresponse().read().decode("utf-8")
+            self.assertIn('id="cleanup-btn"', page)
+            conn.request("GET", "/dashboard.json")
+            self.assertEqual(conn.getresponse().status, 200)
+            conn.request("POST", "/cleanup")
+            result = json.loads(conn.getresponse().read().decode("utf-8"))
+            self.assertEqual(result["released"], ["T-EXP1"])
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+        with k.db_conn(self.db) as conn:
+            rows = {r[0]: r[1] for r in conn.execute(
+                "SELECT ticket_id, released_at FROM lease")}
+        self.assertIsNotNone(rows["T-EXP1"])
+        self.assertIsNone(rows["T-LIVE1"])  # live lease untouched
+
+    def test_canonical_serve_cleanup_releases_only_expired(self):
+        self._serve_and_cleanup(["dashboard", "serve"])
+
+    def test_alias_serve_cleanup_releases_only_expired(self):
+        self._serve_and_cleanup(["dashboard", "--serve"])
+
+    def test_static_generation_unchanged(self):
+        self._seed_two_leases()
+        out = Path(self.tmp.name) / "d.html"
+        res = run_cli("dashboard", "--out", str(out), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        html = out.read_text(encoding="utf-8")
+        self.assertIn('id="cleanup-btn"', html)
+        self.assertIn('data-expired="T-EXP1"', html)
+        # No server: the button falls back to the equivalent CLI command.
+        self.assertIn("kranial sweep --release-expired --json", html)
+        with k.db_conn(self.db) as conn:
+            rows = {r[0]: r[1] for r in conn.execute(
+                "SELECT ticket_id, released_at FROM lease")}
+        self.assertIsNone(rows["T-EXP1"])  # static generation releases nothing
+        self.assertIsNone(rows["T-LIVE1"])
 
 
 class DashboardV2Tests(unittest.TestCase):

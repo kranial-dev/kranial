@@ -128,7 +128,7 @@ class ServeCleanupTests(unittest.TestCase):
             try:
                 line = proc.stdout.readline()
                 import re as _re
-                port = int(_re.search(r":(\d+) \(GET", line).group(1))
+                port = int(_re.search(r"http://[^:]+:(\d+)", line).group(1))
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 conn.request("GET", "/")
                 page = conn.getresponse().read().decode("utf-8")
