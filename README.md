@@ -357,6 +357,21 @@ python kranial.py setup                        # only this writes config + migra
    chosen harness/runtime/endpoint/engine/model, seeds profiles, and
    ends with a smoke ticket to verify the install end to end.
 
+The `kranial/guided_setup.py` module (stdlib only) sits on top of
+`detect` and `setup --plan`: it classifies the 5-layer stack gaps
+(harness / runtime / endpoint / engine / model — a runtime binary never
+implies an engine, and only `stack capture --harness` sets the harness),
+annotates each install step with a confirmation gate, a hash check
+(recorded at install time, never fabricated) and a hash-snapshot
+rollback, and injects the Soul pointer marker-delimited, idempotently
+and backup-first. It installs and writes nothing by itself. See
+[`docs/GUIDED_SETUP.md`](docs/GUIDED_SETUP.md) for the setup guide:
+
+```sh
+python -m kranial.guided_setup --self-test
+python -m kranial.guided_setup --detect detect.json --plan plan.json [--out REPORT.md]
+```
+
 `update` follows the same discipline: without `--confirm` it prints
 pending migrations and exits without changing anything; with
 `--confirm` it backs up first, migrates, verifies with
