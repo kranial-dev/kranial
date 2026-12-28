@@ -271,6 +271,53 @@ def inject_soul_block(soul_path, block=SOUL_BLOCK, backup_dir=None, dry_run=Fals
     return result
 
 
+def remove_soul_block(soul_path, backup_dir=None, dry_run=False):
+    """Inverse of inject_soul_block: remove exactly the marker-delimited
+    block, backup-first, verified after write, restored on failure.
+
+    Idempotent: a Soul without the marker reports NOT-INJECTED and is not
+    written. Returns a result dict; never writes on dry_run.
+    """
+    soul_path = Path(soul_path)
+    if not soul_path.is_file():
+        return {"status": "MISSING", "path": str(soul_path)}
+    text = soul_path.read_text(encoding="utf-8")
+    if MARKER_START not in text:
+        return {"status": "NOT-INJECTED", "path": str(soul_path),
+                "pre_sha256": sha256_file(soul_path)}
+    if text.count(MARKER_START) != 1 or text.count(MARKER_END) != 1:
+        return {"status": "FAILED", "path": str(soul_path),
+                "error": "marker present more than once — inspect by hand"}
+    cleaned = re.sub(
+        re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END) + r"\n?",
+        "", text, count=1, flags=re.DOTALL)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    result = {"path": str(soul_path),
+              "pre_sha256": hashlib.sha256(text.encode()).hexdigest(),
+              "dry_run": dry_run}
+    if dry_run:
+        result["status"] = "DRY-RUN (nothing written)"
+        result["post_sha256"] = hashlib.sha256(cleaned.encode()).hexdigest()
+        return result
+    backup_dir = Path(backup_dir) if backup_dir else soul_path.parent
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = backup_dir / f"{soul_path.name}.backup.{stamp}.md"
+    shutil.copyfile(soul_path, backup)
+    result["backup"] = str(backup)
+    try:
+        soul_path.write_text(cleaned, encoding="utf-8")
+        after = soul_path.read_text(encoding="utf-8")
+        if MARKER_START in after or MARKER_END in after or SOUL_BLOCK in after:
+            raise ValueError("post-write verification failed: block still present")
+    except Exception as exc:  # restore, never leave a half-removed Soul
+        shutil.copyfile(backup, soul_path)
+        result.update(status="APPLY FAILED — restored", error=str(exc))
+        return result
+    result.update(status="removed", post_sha256=sha256_file(soul_path))
+    return result
+
+
 def check_identity(repo="D:/Transcendence"):
     def _cfg(key):
         out = subprocess.run(["git", "-C", str(repo), "config", key],
@@ -373,6 +420,15 @@ def self_test(repo="D:/Transcendence"):
         r3 = inject_soul_block(bare, backup_dir=Path(tmp))
         check("no anchor -> append-at-end reported",
               r3["status"] == "injected" and "append-at-end" in r3["placement"])
+        r4 = remove_soul_block(soul, backup_dir=Path(tmp))
+        check("remove restores injected Soul",
+              r4["status"] == "removed"
+              and MARKER_START not in soul.read_text(encoding="utf-8")
+              and SOUL_BLOCK not in soul.read_text(encoding="utf-8")
+              and "# Test seat" in soul.read_text(encoding="utf-8"), str(r4))
+        r5 = remove_soul_block(soul, backup_dir=Path(tmp))
+        check("remove idempotent (NOT-INJECTED, no write)",
+              r5["status"] == "NOT-INJECTED" and r4["post_sha256"] == r5["pre_sha256"])
     print("identity:")
     ident = check_identity(repo)
     check("git identity Alauzhen", ident["ok"], str(ident))
