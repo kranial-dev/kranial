@@ -39,6 +39,10 @@ else $KRANIAL_PROJECT_DB (adopt an existing DB, e.g.
     python kranial.py dashboard [--out dashboard.html] [--json] [--limit N]
         [--heartbeat-threshold-minutes 30] [--age-threshold-hours 24] [--now ISO]
         [--serve] [--host 127.0.0.1] [--port 8765]
+    python kranial.py dashboard serve [--port 8080] [--host 127.0.0.1]
+        [--check] [--fallback] [--max-fallbacks 10] [--json]
+        # port: --port > $KRANIAL_DASHBOARD_PORT > config dashboard_port > 8080;
+        # regenerates the dashboard read-only per request; --check probes only.
     python kranial.py uninstall [--confirm|--dry-run] [--purge-db]
         [--keep-config] [--soul PATH] [--json]
     python kranial.py roles list | roles show --role <role>
@@ -73,6 +77,8 @@ import os
 import platform
 import re
 import shutil
+import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sqlite3
 import subprocess
 import sys
@@ -243,6 +249,8 @@ def default_config(home: Path, db: Path) -> dict:
         "heartbeat_threshold_minutes": 30,
         "age_threshold_hours": 24,
         "dashboard_out": str(home / "dashboard.html"),
+        "dashboard_port": 8080,
+        "dashboard_host": "127.0.0.1",
         "gate": "HUMAN",
         "gatekeeper_name": "HUMAN",
         "python_min": "3.10",
@@ -1604,6 +1612,19 @@ def _ro_conn(db: Path) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def _ro_conn_ctx(db: Path):
+    """Read-only connection that actually closes on exit (`with` on a
+    sqlite3.Connection commits, it does NOT close — a bare `with` leaks
+    the file handle on Windows, fatal in long-lived `dashboard serve`
+    handler threads)."""
+    conn = _ro_conn(db)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def _parse_iso(value):
     """Parse an ISO timestamp (naive values assumed SGT); None on failure."""
     if not value:
@@ -1628,7 +1649,7 @@ def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int 
                     age_threshold_hours: int = 24, now_iso: str | None = None) -> dict:
     now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
     now = _fmt_iso(now_dt)
-    with _ro_conn(db) as conn:
+    with _ro_conn_ctx(db) as conn:
         version = user_version(conn)
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         pending = [v for v, _ in MIGRATIONS if v > version]
@@ -2036,6 +2057,145 @@ def cmd_dashboard(args):
         print(f"dashboard written: {out}")
 
 
+# ---------------------------------------------------------------- dashboard serve
+
+DASHBOARD_PORT_MIN = 1
+DASHBOARD_PORT_MAX = 65535
+DASHBOARD_PORT_DEFAULT = 8080
+DASHBOARD_HOST_DEFAULT = "127.0.0.1"
+
+
+def resolve_dashboard_port(explicit=None, env_name="KRANIAL_DASHBOARD_PORT",
+                           config=None, default=DASHBOARD_PORT_DEFAULT, env=None):
+    """Port precedence: explicit --port > $KRANIAL_DASHBOARD_PORT > config
+    'dashboard_port' > built-in default (8080). Raises SystemExit on a
+    non-integer or out-of-range value from the winning source."""
+    port = resolve_setting("dashboard_port", explicit=explicit, env_name=env_name,
+                           config=config, default=default, env=env, cast=int)
+    if not isinstance(port, int) or not DASHBOARD_PORT_MIN <= port <= DASHBOARD_PORT_MAX:
+        raise SystemExit(
+            f"error: invalid dashboard port {port!r} "
+            f"(must be {DASHBOARD_PORT_MIN}..{DASHBOARD_PORT_MAX})")
+    return port
+
+
+def resolve_dashboard_host(explicit=None, env_name="KRANIAL_DASHBOARD_HOST",
+                           config=None, default=DASHBOARD_HOST_DEFAULT, env=None):
+    return resolve_setting("dashboard_host", explicit=explicit, env_name=env_name,
+                           config=config, default=default, env=env)
+
+
+def _port_available(host, port):
+    """Bind probe: True when (host, port) can be bound right now."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+
+
+def check_dashboard_port(host, port, max_fallbacks=0):
+    """Dynamic port check: report whether the resolved port is free; with
+    max_fallbacks > 0, walk upward from the requested port to the first
+    free one instead of failing on a busy port. Returns a dict with the
+    requested/resolved/final ports, availability, and every attempt."""
+    attempts = []
+    for candidate in range(port, min(port + max_fallbacks + 1, DASHBOARD_PORT_MAX + 1)):
+        free = _port_available(host, candidate)
+        attempts.append({"port": candidate, "available": free})
+        if free:
+            return {"host": host, "requested_port": port,
+                    "resolved_port": candidate, "available": True,
+                    "fallback_used": candidate != port, "attempts": attempts}
+    return {"host": host, "requested_port": port,
+            "resolved_port": None, "available": False,
+            "fallback_used": False, "attempts": attempts}
+
+
+def _dashboard_handler(render_html, render_json):
+    class DashboardHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path in ("/", "/index.html"):
+                body, ctype = render_html(), "text/html; charset=utf-8"
+            elif self.path == "/dashboard.json":
+                body, ctype = render_json(), "application/json; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
+            payload = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):  # keep stdout clean
+            pass
+
+    return DashboardHandler
+
+
+def dashboard_server(host, port, render_html, render_json):
+    """ThreadingHTTPServer bound to (host, port); port 0 picks an ephemeral
+    port (server_address then reports the real one)."""
+    return ThreadingHTTPServer((host, port),
+                               _dashboard_handler(render_html, render_json))
+
+
+def cmd_dashboard_serve(args):
+    db = _resolve_db(args)
+    config = _config_for_args(args)
+    host = resolve_dashboard_host(explicit=args.host, config=config)
+    requested = resolve_dashboard_port(explicit=args.port, config=config)
+    check = check_dashboard_port(
+        host, requested, max_fallbacks=args.max_fallbacks if args.fallback else 0)
+    if args.check:
+        if args.json:
+            print(json.dumps(check, indent=2, ensure_ascii=False))
+        else:
+            print(f"dashboard port check: {host}:{check['requested_port']} "
+                  f"available={check['available']} "
+                  f"resolved={check['resolved_port']}")
+        raise SystemExit(0 if check["available"] else 1)
+    if not check["available"]:
+        raise SystemExit(
+            f"error: no free dashboard port from {requested} "
+            f"({len(check['attempts'])} attempt(s) on {host}) — "
+            "pass --fallback or set a free --port")
+    port = check["resolved_port"]
+    thresholds = {
+        "heartbeat_threshold_minutes": resolve_setting(
+            "heartbeat_threshold_minutes",
+            explicit=args.heartbeat_threshold_minutes,
+            env_name="KRANIAL_HEARTBEAT_THRESHOLD_MINUTES", config=config,
+            default=30, cast=int),
+        "age_threshold_hours": resolve_setting(
+            "age_threshold_hours", explicit=args.age_threshold_hours,
+            env_name="KRANIAL_AGE_THRESHOLD_HOURS", config=config,
+            default=24, cast=int)}
+
+    def _data():
+        return _dashboard_data(db, limit=args.limit, now_iso=args.now, **thresholds)
+
+    def render_html():
+        return _render_dashboard(_data())
+
+    def render_json():
+        return json.dumps(_data(), indent=2, ensure_ascii=False)
+
+    server = dashboard_server(host, port, render_html, render_json)
+    print(f"dashboard serving: http://{host}:{server.server_address[1]} "
+          f"(db={db}, read-only, regenerated per request) — Ctrl+C to stop",
+          flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
 # ---------------------------------------------------------------- metrics
 def _metrics_data(db: Path, now_iso: str | None = None) -> dict:
     """Read-only lifecycle aggregates: sendbacks, resume coverage, takeover
@@ -2047,7 +2207,7 @@ def _metrics_data(db: Path, now_iso: str | None = None) -> dict:
     tickets whose latest checkpoint hash verifies and whose lease state is
     known (active, or released after a close)."""
     now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
-    with _ro_conn(db) as conn:
+    with _ro_conn_ctx(db) as conn:
         def grouped(sql):
             return [{"key": r[0], "count": r[1]} for r in conn.execute(sql)]
 
@@ -3631,6 +3791,28 @@ def build_parser():
                         "writing a file; enables the cleanup button (POST /cleanup)")
     a.add_argument("--host", default="127.0.0.1", help="with --serve (default: 127.0.0.1)")
     a.add_argument("--port", type=int, default=8765, help="with --serve (default: 8765)")
+    dash_sub = a.add_subparsers(dest="dashboard_cmd")
+    sv = dash_sub.add_parser("serve"); sv.set_defaults(fn=cmd_dashboard_serve)
+    sv.add_argument("--port", type=int, default=None,
+                    help="port (default: $KRANIAL_DASHBOARD_PORT > config "
+                         "dashboard_port > 8080)")
+    sv.add_argument("--host", default=None,
+                    help="bind host (default: $KRANIAL_DASHBOARD_HOST > config "
+                         "dashboard_host > 127.0.0.1)")
+    sv.add_argument("--check", action="store_true",
+                    help="resolve + probe the port, print the result, exit "
+                         "(0 = free, 1 = busy/no free fallback)")
+    sv.add_argument("--json", action="store_true", help="with --check: JSON report")
+    sv.add_argument("--fallback", action="store_true",
+                    help="if the resolved port is busy, use the next free port")
+    sv.add_argument("--max-fallbacks", type=int, default=10,
+                    help="ports to try upward when --fallback (default: 10)")
+    sv.add_argument("--limit", type=int, default=20)
+    sv.add_argument("--heartbeat-threshold-minutes", type=int, default=None,
+                    help="default: $KRANIAL_HEARTBEAT_THRESHOLD_MINUTES > config > 30")
+    sv.add_argument("--age-threshold-hours", type=int, default=None,
+                    help="default: $KRANIAL_AGE_THRESHOLD_HOURS > config > 24")
+    sv.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
 
     a = sub.add_parser("metrics"); a.set_defaults(fn=cmd_metrics)
     a.add_argument("--json", action="store_true")

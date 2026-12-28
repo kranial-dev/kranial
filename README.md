@@ -303,6 +303,14 @@ Verified against the current `main` branch (see "Evidence levels" below):
   (no external assets, no JS data fetches) with health, stalled work,
   agents, stack, tickets, leases, and gates. Read-only: the DB is opened
   `mode=ro` and never created or modified.
+  `dashboard serve` serves the same dashboard over HTTP, regenerating it
+  read-only on every request (`/` for HTML, `/dashboard.json` for data).
+  Port resolution is dynamic: `--port` > `$KRANIAL_DASHBOARD_PORT` >
+  config `dashboard_port` > 8080 (host likewise via `--host` >
+  `$KRANIAL_DASHBOARD_HOST` > config `dashboard_host` > `127.0.0.1`).
+  `dashboard serve --check` probes the resolved port (bind check, with
+  `--fallback` walking upward to the first free port) and exits 0/1
+  without serving; `--json` prints the check report.
 - **Stack detection** — `detect` and `stack capture` probe the local
   environment (endpoints, PATH binaries, config files) and record
   harness / runtime / endpoint / engine / model as separate layers,

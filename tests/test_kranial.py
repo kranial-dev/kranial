@@ -299,6 +299,130 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
 
+class DashboardServePortTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+        with k.db_conn(self.db) as conn:
+            conn.execute("INSERT INTO ticket (id, created_date, assignee)"
+                         " VALUES ('T-PORT', '2026-12-28', 'alice')")
+            conn.commit()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _free_port():
+        with __import__("socket").socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _occupy(port):
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", port))
+        sock.listen(1)
+        return sock
+
+    def test_port_resolution_precedence(self):
+        env = {"KRANIAL_DASHBOARD_PORT": "9001"}
+        cfg = {"dashboard_port": 9002}
+        self.assertEqual(k.resolve_dashboard_port(explicit=9000, config=cfg, env=env), 9000)
+        self.assertEqual(k.resolve_dashboard_port(config=cfg, env=env), 9001)
+        self.assertEqual(k.resolve_dashboard_port(config=cfg, env={}), 9002)
+        self.assertEqual(k.resolve_dashboard_port(env={}), 8080)
+        self.assertEqual(k.resolve_dashboard_port(explicit="bad", env={}, config={}), 8080)  # cast fall-through
+        for bad in (0, 65536, -1):
+            with self.assertRaises(SystemExit):
+                k.resolve_dashboard_port(explicit=bad, env={}, config={})
+
+    def test_host_resolution(self):
+        self.assertEqual(k.resolve_dashboard_host(explicit="0.0.0.0", env={}), "0.0.0.0")
+        self.assertEqual(k.resolve_dashboard_host(env={"KRANIAL_DASHBOARD_HOST": "0.0.0.0"}), "0.0.0.0")
+        self.assertEqual(k.resolve_dashboard_host(env={}, config={"dashboard_host": "0.0.0.0"}), "0.0.0.0")
+        self.assertEqual(k.resolve_dashboard_host(env={}), "127.0.0.1")
+
+    def test_check_free_and_busy(self):
+        free = self._free_port()
+        res = k.check_dashboard_port("127.0.0.1", free)
+        self.assertTrue(res["available"])
+        self.assertEqual(res["resolved_port"], free)
+        self.assertFalse(res["fallback_used"])
+        busy = self._free_port()
+        held = self._occupy(busy)
+        try:
+            res = k.check_dashboard_port("127.0.0.1", busy)
+            self.assertFalse(res["available"])
+            self.assertIsNone(res["resolved_port"])
+            res = k.check_dashboard_port("127.0.0.1", busy, max_fallbacks=3)
+            self.assertTrue(res["available"])
+            self.assertTrue(res["fallback_used"])
+            self.assertGreater(res["resolved_port"], busy)
+        finally:
+            held.close()
+
+    def test_serve_check_cli(self):
+        port = self._free_port()
+        res = run_cli("dashboard", "serve", "--check", "--json",
+                      "--port", str(port), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["requested_port"], port)
+        self.assertTrue(data["available"])
+        busy = self._free_port()
+        held = self._occupy(busy)
+        try:
+            res = run_cli("dashboard", "serve", "--check", "--port", str(busy), db=self.db)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("available=False", res.stdout)
+            res = run_cli("dashboard", "serve", "--check", "--fallback",
+                          "--port", str(busy), db=self.db)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("available=True", res.stdout)
+        finally:
+            held.close()
+
+    def test_serve_http_regenerates(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        before = self.db.read_bytes()
+        server = k.dashboard_server(
+            "127.0.0.1", 0,
+            lambda: k._render_dashboard(k._dashboard_data(self.db)),
+            lambda: json.dumps(k._dashboard_data(self.db)))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/"
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                page = resp.read().decode("utf-8")
+            self.assertIn("<h2>Tickets</h2>", page)
+            self.assertIn("T-PORT", page)
+            with urllib.request.urlopen(url + "dashboard.json", timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(data["table_counts"]["ticket"], 1)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(url + "nope", timeout=5)
+            self.assertEqual(cm.exception.code, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+            # Windows: handler thread may still hold the read-only DB open
+            # briefly after close; wait for the file lock to release.
+            import time
+            for _ in range(20):
+                try:
+                    with open(self.db, "a+b"):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+        self.assertEqual(self.db.read_bytes(), before)  # read-only per request
+
+
 class DashboardV2Tests(unittest.TestCase):
     NOW = "2026-12-26T13:00:00+08:00"
 
