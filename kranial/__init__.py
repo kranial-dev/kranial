@@ -68,8 +68,10 @@ History rows are copied verbatim; ticket rows are untouched.
 v8 adds ticket.original_instructions / original_instructions_sha256:
 the ticket's original instructions, stored verbatim by add-ticket and
 surfaced (bounded, paged) only on explicit resume / trigger.
+v9 adds the marker registry: registered seats and their managed
+#kranial block versions, used by `marker setup/patch/migrate`.
 
-Migrations live in migrations/ (v1..v8), applied forward-only and
+Migrations live in migrations/ (v1..v9), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 

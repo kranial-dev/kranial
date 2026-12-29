@@ -61,7 +61,10 @@
   </div>
   <p>Adoption is <strong>additive</strong>: keep your harness, runtime, endpoint, engine, and model; Kranial records them as separate layers and adds the ledger beside them. No existing tool needs to be replaced.</p>
 
-  <h2 id="demo">Demo</h2>
+  <h2 id="benchmark-memory">Memory-retention benchmark: 257/260 vs 25/260</h2>
+  <p>Over 52 chapters with the same model and a 262k context window, Kranial checkpoints preserved what chat-only state lost to compaction: Chad1 (no Kranial) scored 25/260 verbatim chapter facts in 22m 01s; Chad2 (Kranial) scored 257/260 in 37m 29s, with checkpoints identical to its final summary and a Kranial database of 282,624 bytes. This measures verbatim retention across compaction, not judgement or selection accuracy: the prompt's selection criteria were undefined (it did not define a main or authoritative selection, and did not warn about decoys). Warning: manually stop non-Kranial models after the second compaction or they may loop indefinitely. Full method and results: <a href="benchmark-compaction.md">benchmark-compaction.md</a>; reproduction kit: <a href="https://github.com/kranial-dev/kranial/tree/main/examples/benchmark">examples/benchmark</a>.</p>
+
+  <h2 id="demo">Demo (older synthetic)</h2>
   <figure>
     <img src="assets/demo-side-by-side.gif" alt="Side-by-side demo: without Kranial (A) vs with Kranial (B)">
     <figcaption>Side-by-side demo, rendered from recorded runs. Run A (in-memory only) redid 4 of 8 steps after a simulated wipe — 12 executions, 443.1&nbsp;s. Run B resumed from hash-verified checkpoints — 8 executions, 0 redone, 292.9&nbsp;s, identical final SHA-256. Synthetic workload; see the <a href="benchmark.html">full benchmark report</a>.</figcaption>

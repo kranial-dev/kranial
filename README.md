@@ -30,6 +30,33 @@ No existing tool needs to be replaced for Kranial to be useful.
 
 ## Demo & benchmark
 
+### Memory-retention benchmark: 257/260 vs 25/260
+
+Over 52 chapters with the same model and a 262k context window,
+Kranial checkpoints preserved what chat-only state lost to
+compaction:
+
+| Run | Verbatim chapter facts | Time |
+|---|---|---|
+| Chad1 (no Kranial) | 25/260 | 22m 01s |
+| Chad2 (Kranial) | 257/260 | 37m 29s |
+
+Chad2's checkpoints were identical to its final summary, and its
+Kranial database was 282,624 bytes. This measures verbatim
+retention across compaction, not judgement or selection accuracy:
+the prompt's selection criteria were undefined (it did not define a
+main or authoritative selection, and did not warn about decoys).
+Warning: manually stop non-Kranial models after the second
+compaction or they may loop indefinitely.
+
+Full method and results: [`docs/benchmark-compaction.md`](docs/benchmark-compaction.md)
+(live: [kranial.dev/benchmark-compaction.md](https://kranial.dev/benchmark-compaction.md)),
+reproduction kit: [`examples/benchmark`](examples/benchmark).
+
+---
+
+*Older synthetic demo below.*
+
 [![Kranial showcase (45 s) — watch on kranial.dev](docs/assets/showcase-thumbnail.jpg)](https://kranial.dev/#demo)
 
 Showcase (45 s): one local model on a single machine
@@ -44,8 +71,8 @@ thumbnail only; no video file is embedded here.
 
 ![Side-by-side demo: without Kranial (A) vs with Kranial (B)](docs/assets/demo-side-by-side.gif)
 
-Demo GIF and benchmark comparison are synthetic, rendered from recorded
-runs. Run A (in-memory only) redid 4 of 8 steps after
+Older synthetic demo: the demo GIF and benchmark comparison below are
+synthetic, rendered from recorded runs. Run A (in-memory only) redid 4 of 8 steps after
 a simulated wipe — 12 executions, 443.1 s. Run B resumed from
 hash-verified checkpoints — 8 executions, 0 redone, 292.9 s, identical
 final SHA-256. See [`docs/benchmark.md`](docs/benchmark.md) for the
@@ -101,7 +128,7 @@ fails, fix that step before continuing — do not skip ahead.
    kranial setup
    ```
 
-   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7]`.
+   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9]`.
    `--plan` (hardware/stack detection and the gated install plan)
    touches nothing and is not a substitute for `setup`. `setup` is
    idempotent: re-running fills only unset config defaults and never
