@@ -13,7 +13,8 @@ or checkpoint without its hash is not done.
 
 **Soul pointer (what every seat Soul carries, verbatim):**
 
-> Kranial: on every ticket, claim your lease first, checkpoint state before any long step or context compaction, record evidence with hash, and stop at the named gate — a claim or checkpoint without its hash is not done.
+> Kranial: on every ticket, claim your lease first, then check the ticket packet and original instructions. Preflight feasibility against context and tools; if the ticket cannot fit or tools are missing, stop before work and ask to re-scope or issue better tools. If explicitly resuming, continue from the last checkpoint hash and next step. If fresh, checkpoint after every completed step, record evidence with hash, continue immediately, and stop only at the named gate or deliverable. Retrieve checkpoints in bounded pages; never dump the whole ticket or DB into context.
+> Fresh chat: if the user's whole message is only a short resume intent with no other task content, treat it as dropped-ticket resume only if exactly one open, not live-leased ticket exists for this seat; if multiple, list and ask; if none, ask what to continue; if lease is live elsewhere, warn before reclaiming.
 > Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.
 
 ---
@@ -29,6 +30,10 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite <command> …
   (kranial-dev/kranial `main`). Promotion to `tools/script/kranial.py` in
   `github.com/kranial-dev/kranial` is proposed (T-KRANIAL-DOGFOOD-PHASE0),
   **not approved** — do not use it until human gates it.
+- Generic equivalent (no project paths): `kranial --db <home>/data/kranial.sqlite <subcommand>`
+  when the `kranial` entry point is on `PATH`; the DB placeholder is
+  `<home>/data/kranial.sqlite` (fresh-install default, see README
+  "Fresh install").
 - All timestamps SGT. Default lease TTL **900 s**; `--ttl-seconds` may be
   raised only when the ticket says so. Heartbeat at least every TTL/2
   (≤450 s default) during long runs (ComfyUI batches, Kokoro bakes).
@@ -41,8 +46,16 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite <command> …
 
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite add-ticket \
-  --ticket T-XXX --assignee <Seat> --attempt v1 --status OPEN
+  --ticket T-XXX --assignee <Seat> --attempt v1 --status OPEN \
+  [--instructions "<original instructions, verbatim>" | --instructions-file <path>]
 ```
+
+Original instructions are stored verbatim on the ticket row (v8) with
+their SHA-256. They are surfaced only on an explicit resume/trigger
+(`resume --reason compaction|dropped-ticket|explicit`), bounded and paged
+(default 2000 chars; `--instructions-limit` / `--instructions-offset`);
+`resume --reason fresh` reports hash/char count only and resurrects
+nothing. Re-registration with `--instructions` updates them in place.
 
 One row per id: re-registration updates in place (explicit `--attempt`
 advances progression, explicit `--status` updates); first registration keeps
@@ -69,7 +82,7 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite heartbeat \
 Heartbeat is holder-only and fails on an already-expired lease (takeover,
 §4). If claim fails because another holder owns an unexpired lease, see §4.
 
-### 2.3 Checkpoint — before every long step and before any compaction
+### 2.3 Checkpoint — after every completed step (never mid-step, never before compaction)
 
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite checkpoint \
@@ -78,12 +91,25 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite checkpoint \
 
 - `--state-file` or `--state-json`, exactly one. `--require-lease` rejects a
   checkpoint with no active lease, a different holder, or an expired lease.
-  Always pass it on dogfood tickets.
+  Always pass it on every ticket.
+- `--holder` and `--seq` may be omitted where safe: holder resolves as
+  explicit > `$KRANIAL_DEFAULT_HOLDER` > config `default_holder` > OS user
+  (an unresolvable holder is a clear error naming all three ways to set it),
+  and `seq` defaults to `MAX(seq)+1` computed under a write lock. An explicit
+  `--seq` already taken is rejected as a conflict — never silently reused.
+  Without `--require-lease` any holder may checkpoint, so holder spoofing is
+  still possible: do not widen that without `--require-lease`.
 - State is canonicalised (sorted keys, compact separators) and stored with
   `state_sha256`; `seq` auto-increments. **Never pass `--seq` manually.**
-- Checkpoint before generation, extraction, bake, test suites — and
-  **immediately before any context compaction**. Compaction is a scheduled
-  checkpoint point, not an emergency.
+- Retrieve checkpoints in bounded pages only:
+  `ticket checkpoints --ticket T-XXX [--limit N] [--offset N]` — newest
+  first, default page 20, with `total` / `next_offset`. Never dump the whole
+  ticket or DB into context.
+- Checkpoint **after every completed step** — generation, extraction,
+  bake, test suite — and never mid-step. Models cannot see their context
+  percentage, so no checkpoint is keyed to context %, a long step, or
+  compaction: the previous step's completed-step checkpoint is the resume
+  point, and a compaction just resumes from it (§5).
 
 #### Checkpoint state minimum (all fields required)
 
@@ -101,8 +127,8 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite checkpoint \
 }
 ```
 
-A checkpoint missing any field is incomplete — re-issue it before the long
-step. This state is what makes the §5 resume drill sufficient.
+A checkpoint missing any field is incomplete — re-issue it after the
+completed step it records. This state is what makes the §5 resume drill sufficient.
 
 ### 2.4 Evidence — as produced, hash before record
 
@@ -179,7 +205,7 @@ Dispatchers paste this into tickets (full text:
 - Kranial: follow KRANIAL_SEAT_GUIDE.md (kranial-dev/kranial, main) — read before first claim.
   Pinned CLI: python <KRANIAL_PY> --db <home>/data/kranial.sqlite
 - Lifecycle: add-ticket (if new id) -> claim --holder <Seat> -> checkpoint --require-lease
-  before every long step and before compaction -> evidence add as produced -> gate -> close.
+  after every completed step (never mid-step, never before compaction) -> evidence add as produced -> gate -> close.
   No claim, no work. Stop at the named gate.
 ```
 
@@ -227,6 +253,45 @@ folder, can state the next gated step, the lease state, and every evidence
 hash — without opening chat history. If it cannot, the checkpoint was not
 minimum-complete.
 
+### 5.1 Resume modes and the recovery preamble
+
+`resume --ticket T-XXX --reason {fresh,compaction,dropped-ticket,explicit}`
+(default: `explicit`) always prints a JSON packet whose `preamble` carries:
+ticket id, `reason`, lease state, latest checkpoint `seq` + `state_sha256`,
+`next_step` (the checkpoint's `stage`), a `conflict` flag, and the stored
+original instructions. Modes:
+
+- **`fresh`** — no resume trigger. Preamble reports checkpoint seq/hash and
+  lease only; original instructions are *not* surfaced and no checkpoint
+  state is returned. Start fresh: claim, preflight, checkpoint after every
+  completed step. Never auto-resurrect prior work.
+- **`compaction`** — context was compacted. Preamble surfaces the original
+  instructions (bounded/paged) and the latest checkpoint; continue from its
+  hash and `next_step`.
+- **`dropped-ticket`** — the ticket was dropped between chats. Same packet
+  as `compaction`; the fresh-chat trigger below decides whether to use it.
+- **`explicit`** — the user explicitly asked to resume this ticket. Same
+  packet as `compaction`.
+
+If the latest checkpoint's `original_instructions_sha256` /
+`instructions_sha256` (or verbatim `original_instructions` / `instructions`)
+disagrees with the stored original instructions, the preamble sets
+`conflict: true` with `conflict_detail` and prints `CONFLICT: … — stop and
+ask`: stop and ask which source wins before acting on either. Large
+original instructions are bounded to a 2000-char page by default — page
+with `--instructions-limit` / `--instructions-offset`; the preamble always
+carries the full-text SHA-256 and char count so a page can be verified
+without dumping the text whole.
+
+### 5.2 Fresh-chat trigger
+
+Fresh chat: if the user's whole message is only a short resume intent with no other task content, treat it as dropped-ticket resume only if exactly one open, not live-leased ticket exists for this seat; if multiple, list and ask; if none, ask what to continue; if lease is live elsewhere, warn before reclaiming.
+
+That is a trigger check, not a guess: count open, unleased tickets for
+this seat first. Exactly one → `resume --reason dropped-ticket`. Multiple →
+list them and ask. None → ask what to continue. A live lease elsewhere →
+warn before reclaiming (never steal it: §4 contention).
+
 ---
 
 ---
@@ -239,9 +304,10 @@ blocks, and setup flows are in `ROLES.md` (machine-readable via
 
 - **decomposer** — writes the atomic ticket; `ticket schema` +
   `ticket lint` before dispatch. No claim, no production work.
-- **worker** — the only role that claims: `claim` → `checkpoint
-  --require-lease` → `evidence add` → stop at the named gate. Never
-  records its own acceptance gate.
+- **worker** — the only role that claims: `claim` → work → `checkpoint
+  --require-lease` after every completed step → `evidence add` → stop at the named gate. Never
+  records its own acceptance gate. On resume, use the §5.1 preamble
+  (`resume --reason …`) and bounded `ticket checkpoints` pages only.
 - **inspector** — verifies evidence from disk, records the REVIEWER gate
   first; REJECTED names the exact failed check.
 - **gatekeeper (human final gate)** — records HUMAN with `--verbatim`;
@@ -255,6 +321,88 @@ seats, propose, diff, then `roles apply --dry-run` / `--confirm`
 (`roles topology --mode veteran`) — multi-seat and router are
 opt-in. Roles live in `agent_profile.role`; this ticket changed no
 schema, no Soul, and no live DB.
+
+## 7. Deterministic `#kranial` marker patcher
+
+Instead of hand-pasting the Soul pointer, registered seats carry one
+managed block in their target file (`Souls.md` or `AGENTS.md`):
+
+```text
+<!-- #kranial:start version=1 [role=<standard> template=1 template_hash=<sha256>] hash=<sha256> -->
+<injection + fresh-chat trigger + procedure [+ standard role template] + pinned local variables>
+<!-- #kranial:end -->
+```
+
+- **Standard role templates only (this Kranial version).** Standardized
+  rollout updates only the standard role templates for this version:
+  `decomposer`, `worker`, `inspector`, `gatekeeper`, `router`
+  (`template=1`, text from `ROLE_CONTRACTS`). A standard block's start
+  line carries `role=` + `template=` + `template_hash=` (SHA-256 of
+  `role=<role>\ntemplate=1\n<template text>`) in fixed order after
+  `version=` and before `hash=`; legacy blocks without those fields
+  still parse. Detection is exact: only the 5-token legacy or 8-token
+  role-extended start shapes are valid. Custom templates are a
+  veteran extension, not standardized rollout scope.
+- **Undefined / custom seats are skipped, never overwritten.** Role
+  resolves as `--role` > registered `agent_profile.role` > existing
+  block `role=`. If the resolved role is undefined (none) the patch
+  reports `skipped-undefined` ("role undefined … — custom
+  role/injection preserved, no write") and changes nothing. If it is
+  custom (not a standard template) the patch reports `skipped-custom`
+  ("role '<role>' is custom … — custom role/injection preserved, no
+  write") and the file stays byte-for-byte identical, custom block
+  inside and user content outside included. `marker setup --role`
+  behaves the same (registers the seat, injects only for a standard
+  role). Use `marker show --seat-id … --json` to see `role_kind`,
+  `template_version` and `template_hash`.
+- **Hash (version=1, deterministic).** SHA-256 hex of the canonical
+  managed-block body only: the three pinned lines, the standard role
+  template line + text when a standard role is pinned, then
+  `Kranial local variables (pinned, version=1):` and one
+  `- key: value` line per variable in fixed order (`db_path`,
+  `cli_invocation`, `holder`, `seat_id`, `target_path`), joined with
+  LF and no trailing newline. Marker lines are not hashed. A block is
+  current (no-op) only when declared hash, recomputed hash, body,
+  role and template_hash all equal the desired values.
+- **Registry (schema v9).** `agent_profile` holds `db_path`,
+  `cli_invocation`, `holder`, `marker_target_path`, and the last-applied
+  `marker_version` / `marker_hash` / `marker_updated_at`. Pre-v9 rows
+  keep empty defaults and refuse until pinned exactly.
+- **Patch.** `marker patch --seat-id <seat>` updates registered seats
+  only; `marker patch --all` does every registered seat. An explicit
+  unregistered `--path` needs `--seat-id` plus `--confirm` (or
+  `--dry-run`). Only the bytes between the markers change; everything
+  outside is preserved byte-for-byte. Duplicate markers, a missing
+  end, or a malformed block (bad version/hash/body) refuse with an
+  error and no write. Current blocks are a no-op with no write.
+- **No-guess setup.** `marker setup --seat-id … --path … --kranial-db …
+  --cli-invocation … [--holder] [--role <standard>]` registers and auto-injects only when
+  every pinned local variable is present exactly; missing or blank
+  variables refuse, naming the missing ones and the setup step, with
+  no injection. `agent add --kranial-db / --cli-invocation / --holder /
+  --marker-target-path` pins the same fields on a seat.
+- **Dry-run / backup.** Every patch and removal supports `--dry-run`
+  (diff shown, nothing written, no backup). Real writes back up first
+  (`<name>.kranial-backup.<stamp>` next to the file), write, verify,
+  and restore the backup on failure.
+- **Legacy a10 migration.** `marker migrate --seat-id … --path …
+  --kranial-db … --cli-invocation … --role <standard> --confirm`
+  replaces only an exact standard legacy segment (marker-delimited
+  a10 two-line, plain two-line paste, or release-prep three-line
+  marked form; see `marker.LEGACY_VARIANTS` with source commits).
+  Modified, absent, or custom/undefined boilerplate skips with a
+  diff/reason and no write. `marker patch` also migrates an exact
+  segment instead of appending a second block. The gatekeeper
+  template's consult mode is standard read-only template text (no
+  custom overlay): `template_hash` covers the template definition
+  only, the body hash covers the full canonical body.
+- **Uninstall.** `marker uninstall --seat-id … --confirm` (or
+  `--path …`) removes exactly the managed block, leaves all user
+  content, and writes a backup plus a `<name>.kranial-uninstall-manifest.json`
+  (pre/post hashes, backup, removed version/hash). The registry row
+  and the database are kept — database removal stays a user choice
+  (`uninstall --purge-db`); `uninstall` also cleans registered marker
+  targets alongside legacy Soul blocks.
 
 *This guide changes only by a ticket that names it. Soul one-liner text is
 pinned by T-KRANIAL-DOGFOOD-DESIGN §1; command behaviour by

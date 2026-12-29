@@ -65,8 +65,11 @@ v7 adds gatekeeper_profile (singleton: the configured final-gate person
 name, default 'HUMAN') and relaxes ticket_gate: outcome gains REJECTED /
 BLOCKED, inspector is free-form so `gate` can store the configured name.
 History rows are copied verbatim; ticket rows are untouched.
+v8 adds ticket.original_instructions / original_instructions_sha256:
+the ticket's original instructions, stored verbatim by add-ticket and
+surfaced (bounded, paged) only on explicit resume / trigger.
 
-Migrations live in migrations/ (v1..v7), applied forward-only and
+Migrations live in migrations/ (v1..v8), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 
@@ -98,7 +101,15 @@ MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
               (4, SQL_DIR / "0004_leases_checkpoints.sql"),
               (5, SQL_DIR / "0005_agents_stack.sql"),
               (6, SQL_DIR / "0006_layered_stack.sql"),
-              (7, SQL_DIR / "0007_gatekeeper_profile.sql")]
+              (7, SQL_DIR / "0007_gatekeeper_profile.sql"),
+              (8, SQL_DIR / "0008_original_instructions.sql"),
+              (9, SQL_DIR / "0009_marker_registry.sql")]
+# Default bound for original-instructions surfacing on resume (chars).
+# Pages are requested with --instructions-offset / --instructions-limit;
+# the full text is never dumped whole by default.
+ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS = 2000
+# Default page size for bounded checkpoint retrieval.
+CHECKPOINT_PAGE_SIZE = 20
 SGT = timezone(timedelta(hours=8))
 
 LAYER_NAMES = ("harness", "runtime", "endpoint", "engine", "model")
@@ -1338,8 +1349,9 @@ def cmd_agent_add(args):
         conn.execute(
             "INSERT INTO agent_profile (seat_id, display_name, role, harness, model,"
             " runtime, runtime_version, endpoint_url, endpoint_protocol, engine,"
-            " engine_version, layers_json, soul_path, agents_path, status, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " engine_version, layers_json, soul_path, agents_path, db_path, "
+            " cli_invocation, holder, marker_target_path, status, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(seat_id) DO UPDATE SET"
             " display_name=" + keep.format(c="display_name") + ","
             " role=" + keep.format(c="role") + ","
@@ -1353,6 +1365,10 @@ def cmd_agent_add(args):
             " engine_version=" + keep.format(c="engine_version") + ","
             " soul_path=" + keep.format(c="soul_path") + ","
             " agents_path=" + keep.format(c="agents_path") + ","
+            " db_path=" + keep.format(c="db_path") + ","
+            " cli_invocation=" + keep.format(c="cli_invocation") + ","
+            " holder=" + keep.format(c="holder") + ","
+            " marker_target_path=" + keep.format(c="marker_target_path") + ","
             " layers_json=CASE WHEN excluded.layers_json != '{}'"
             " THEN excluded.layers_json ELSE agent_profile.layers_json END,"
             " status=excluded.status, updated_at=excluded.updated_at",
@@ -1365,7 +1381,12 @@ def cmd_agent_add(args):
              getattr(args, "engine", None) or "",
              getattr(args, "engine_version", None) or "",
              json.dumps(layers, ensure_ascii=False),
-             args.soul_path or "", args.agents_path or "", args.status, now_sgt()))
+             args.soul_path or "", args.agents_path or "",
+             getattr(args, "kranial_db", None) or "",
+             getattr(args, "cli_invocation", None) or "",
+             getattr(args, "holder", None) or "",
+             getattr(args, "marker_target_path", None) or "",
+             args.status, now_sgt()))
         conn.commit()
     print(f"agent {args.seat_id} saved")
 
@@ -2513,19 +2534,50 @@ def _known_soul_paths(db: Path, explicit=()):
     return paths
 
 
+def _known_marker_paths(db: Path):
+    """Registered marker_target_path rows (v9). Missing/old DB -> []."""
+    paths = []
+    try:
+        if db and Path(db).is_file():
+            conn = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")}
+                if "marker_target_path" in cols:
+                    for (target,) in conn.execute(
+                            "SELECT marker_target_path FROM agent_profile "
+                            "WHERE marker_target_path IS NOT NULL "
+                            "AND marker_target_path <> ''"):
+                        if target not in paths:
+                            paths.append(target)
+            finally:
+                conn.close()
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return paths
+
+
 def _uninstall(home: Path, db: Path | None, *, soul_paths=(), dry_run=False,
-               keep_config=False, purge_db=False) -> dict:
+               keep_config=False, purge_db=False, marker_paths=None) -> dict:
     """Remove injected Soul blocks + <home>/config.json. No scheduler is
     involved (T-KRANIAL-NO-CRON: cron is gone; cleanup is the dashboard
     button / `sweep --release-expired`). The DB is data, not config:
     kept unless --purge-db. dry_run writes nothing, anywhere."""
     from .guided_setup import remove_soul_block
+    from . import marker as _marker
 
     report = {"home": str(home), "db": str(db) if db else None,
-              "dry_run": dry_run, "souls": [], "config": None,
+              "dry_run": dry_run, "souls": [], "markers": [], "config": None,
               "db_removed": False}
     for soul in soul_paths:
         report["souls"].append(remove_soul_block(soul, dry_run=dry_run))
+    for target in (marker_paths if marker_paths is not None else _known_marker_paths(db)):
+        if target in soul_paths:
+            continue
+        try:
+            report["markers"].append(_marker.remove_file(target, dry_run=dry_run))
+        except _marker.MarkerError as exc:
+            report["markers"].append({"status": "refused", "path": str(target),
+                                       "error": str(exc), "dry_run": dry_run})
     config = home / "config.json"
     if keep_config:
         report["config"] = "kept (--keep-config)"
@@ -2564,6 +2616,8 @@ def cmd_uninstall(args):
         print(f"uninstall dry_run={report['dry_run']} home={home}")
         for soul in report["souls"]:
             print(f"  soul: {soul.get('status')} {soul.get('path')}")
+        for item in report.get("markers", []):
+            print(f"  marker: {item.get('status')} {item.get('path')}")
         print(f"  config: {report['config']}")
         if report["db_removed"]:
             print(f"  db: {report['db_removed']}")
@@ -2597,6 +2651,10 @@ def cmd_guide_show(args):
     src = _guide_source()
     if not src.is_file():
         raise SystemExit(f"error: bundled guide not found: {src}")
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     print(src.read_text(encoding="utf-8"))
 
 
@@ -2605,11 +2663,73 @@ def cmd_guide_path(args):
     print(f"destination: {_guide_dest(args.home)}")
 
 
+def _resolve_holder(args):
+    """Holder default: explicit --holder > $KRANIAL_DEFAULT_HOLDER > config
+    default_holder > OS user. A resolution that lands on 'unknown' is not
+    safe to checkpoint under, so fail with how to set it."""
+    holder = (getattr(args, "holder", None) or "").strip()
+    if holder:
+        return holder
+    resolved = resolve_setting(
+        "default_holder", env_name="KRANIAL_DEFAULT_HOLDER",
+        config=_config_for_args(args), default=_default_holder())
+    if not resolved or resolved == "unknown":
+        raise SystemExit(
+            "error: holder could not be inferred safely — pass --holder "
+            "<seat>, set $KRANIAL_DEFAULT_HOLDER, or set config default_holder")
+    return resolved
+
+
+def _bound_instructions(text, limit=ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS,
+                        offset=0):
+    """Bounded, paged view of stored original instructions. Returns the
+    full verbatim text only when it fits the limit; otherwise a slice with
+    hash/char counts and a next_offset for the following page."""
+    text = text or ""
+    limit = max(1, int(limit))
+    offset = max(0, int(offset))
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+    excerpt = text[offset:offset + limit]
+    nxt = offset + len(excerpt) if offset + len(excerpt) < len(text) else None
+    return {"present": bool(text), "sha256": digest, "chars": len(text),
+            "surfaced": True, "truncated": bool(text) and len(text) > limit,
+            "offset": offset, "limit": limit, "next_offset": nxt,
+            "excerpt": excerpt}
+
+
+def _instructions_conflict(stored_text, stored_hash, state):
+    """Conflict = latest checkpoint disagrees with the stored original
+    instructions. Recognised checkpoint markers: a stored hash under
+    original_instructions_sha256 / instructions_sha256, or verbatim text
+    under original_instructions / instructions. Returns (bool, detail)."""
+    if not isinstance(state, dict) or not stored_text:
+        return False, ""
+    for key in ("original_instructions_sha256", "instructions_sha256"):
+        value = state.get(key)
+        if value and stored_hash and str(value).lower() != stored_hash.lower():
+            return True, (f"checkpoint {key}={value} != stored "
+                          f"original_instructions_sha256={stored_hash}")
+    for key in ("original_instructions", "instructions"):
+        value = state.get(key)
+        if isinstance(value, str) and value and value != stored_text:
+            return True, (f"checkpoint {key} differs from stored "
+                          "original instructions (verbatim)")
+    return False, ""
+
+
 def cmd_add_ticket(args):
     # Single row per ticket id (design §2.1): re-registration updates the
     # attempt progression in place — never a second row, never a duplicate
     # error. created_date/assignee of the first registration stand; an
     # explicit --attempt advances the row, an explicit --status updates it.
+    instructions = getattr(args, "instructions", None)
+    if getattr(args, "instructions_file", None):
+        instructions = Path(args.instructions_file).read_text(encoding="utf-8")
+    if instructions is not None:
+        instructions_hash = hashlib.sha256(
+            instructions.encode("utf-8")).hexdigest()
+    else:
+        instructions_hash = None
     with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "ticket")
         if conn.execute("SELECT 1 FROM ticket WHERE id = ?", (args.ticket,)).fetchone():
@@ -2618,6 +2738,10 @@ def cmd_add_ticket(args):
                 sets.append("attempt = ?"); params.append(args.attempt)
             if args.status is not None:
                 sets.append("status = ?"); params.append(args.status)
+            if instructions is not None:
+                sets.append("original_instructions = ?"); params.append(instructions)
+                sets.append("original_instructions_sha256 = ?")
+                params.append(instructions_hash)
             if sets:
                 conn.execute(f"UPDATE ticket SET {', '.join(sets)} WHERE id = ?",
                              (*params, args.ticket))
@@ -2627,11 +2751,20 @@ def cmd_add_ticket(args):
             else:
                 print(f"ticket {args.ticket} already exists (single row, unchanged)")
             return
-        conn.execute(
-            "INSERT INTO ticket (id, created_date, assignee, attempt, status)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (args.ticket, args.created_date or now_sgt()[:10],
-             args.assignee, args.attempt or "v1", args.status or "OPEN"))
+        if instructions is not None:
+            conn.execute(
+                "INSERT INTO ticket (id, created_date, assignee, attempt, status,"
+                " original_instructions, original_instructions_sha256)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.created_date or now_sgt()[:10],
+                 args.assignee, args.attempt or "v1", args.status or "OPEN",
+                 instructions, instructions_hash))
+        else:
+            conn.execute(
+                "INSERT INTO ticket (id, created_date, assignee, attempt, status)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (args.ticket, args.created_date or now_sgt()[:10],
+                 args.assignee, args.attempt or "v1", args.status or "OPEN"))
         conn.commit()
     print(f"added ticket {args.ticket} for {args.assignee}")
 
@@ -2688,13 +2821,29 @@ def cmd_heartbeat(args):
 
 
 def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None):
-    """Insert one canonical, hashed checkpoint row; returns (seq, digest)."""
+    """Insert one canonical, hashed checkpoint row; returns (seq, digest).
+    seq defaults to next = MAX(seq)+1 computed under BEGIN IMMEDIATE so
+    concurrent writers cannot pick the same seq; an explicit seq that is
+    already taken is a clear conflict error, not a silent overwrite."""
     canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     if seq is None:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            pass  # already inside a transaction (e.g. close)
         seq = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM checkpoint WHERE ticket_id = ?",
             (ticket_id,)).fetchone()[0]
+    else:
+        if seq < 1:
+            raise SystemExit(f"error: --seq must be >= 1, got {seq}")
+        if conn.execute(
+                "SELECT 1 FROM checkpoint WHERE ticket_id = ? AND seq = ?",
+                (ticket_id, seq)).fetchone():
+            raise SystemExit(
+                f"error: seq {seq} already exists for {ticket_id} — "
+                "omit --seq for the next seq, or pick a free one")
     conn.execute(
         "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
         " created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2703,6 +2852,7 @@ def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None):
 
 
 def cmd_release(args):
+    args.holder = _resolve_holder(args)
     at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
@@ -2721,6 +2871,7 @@ def cmd_close(args):
     gate/closed_date update + lease release, in one transaction.
     Guards: holder must hold an unexpired lease, a checkpoint must already
     exist, and at least one gate row must be recorded."""
+    args.holder = _resolve_holder(args)
     at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
@@ -2762,6 +2913,7 @@ def cmd_close(args):
 
 
 def cmd_checkpoint(args):
+    args.holder = _resolve_holder(args)
     if bool(args.state_file) == bool(args.state_json):
         raise SystemExit("error: exactly one of --state-file / --state-json is required")
     raw = (Path(args.state_file).read_text(encoding="utf-8")
@@ -2790,23 +2942,106 @@ def cmd_checkpoint(args):
 
 
 def cmd_resume(args):
+    reason = getattr(args, "reason", None) or "explicit"
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
+        ticket_row = conn.execute(
+            "SELECT original_instructions, original_instructions_sha256"
+            " FROM ticket WHERE id = ?", (args.ticket,)).fetchone()
+        stored_text = ticket_row["original_instructions"] if ticket_row else ""
+        stored_hash = ticket_row["original_instructions_sha256"] if ticket_row else ""
         lease = _active_lease(conn, args.ticket)
         row = conn.execute(
             "SELECT * FROM checkpoint WHERE ticket_id = ? ORDER BY seq DESC LIMIT 1",
             (args.ticket,)).fetchone()
-        out = {"ticket": args.ticket, "lease": dict(lease) if lease else None,
-               "checkpoint": None}
+        if lease:
+            lease_state = (f"held by {lease['holder']} until {lease['expires_at']}"
+                           if datetime.fromisoformat(lease['expires_at']) > datetime.now(SGT)
+                           else f"expired: held by {lease['holder']} until {lease['expires_at']}")
+        else:
+            lease_state = "none"
+        preamble = {"reason": reason, "ticket": args.ticket,
+                    "lease_state": lease_state, "conflict": False,
+                    "conflict_detail": "", "next_step": None,
+                    "latest_checkpoint_seq": None,
+                    "latest_checkpoint_sha256": None,
+                    "original_instructions": None}
+        out = {"ticket": args.ticket, "reason": reason, "preamble": preamble,
+               "lease": dict(lease) if lease else None, "checkpoint": None}
         if row:
+            preamble["latest_checkpoint_seq"] = row["seq"]
+            preamble["latest_checkpoint_sha256"] = row["state_sha256"]
             ok = hashlib.sha256(row["state_json"].encode("utf-8")).hexdigest() == row["state_sha256"]
-            out["checkpoint"] = {"id": row["id"], "holder": row["holder"], "seq": row["seq"],
-                                 "created_at": row["created_at"], "sha256_ok": ok,
-                                 "state": json.loads(row["state_json"])}
             if not ok:
                 print(f"warning: checkpoint seq={row['seq']} sha256 mismatch", file=sys.stderr)
+            if reason == "fresh":
+                # Fresh chat, no resume trigger: report seq/hash + lease
+                # only. Do not resurrect prior state or original
+                # instructions into context.
+                preamble["original_instructions"] = {
+                    "present": bool(stored_text), "sha256": stored_hash,
+                    "chars": len(stored_text), "surfaced": False}
+                out["checkpoint"] = {"id": row["id"], "holder": row["holder"],
+                                     "seq": row["seq"],
+                                     "created_at": row["created_at"],
+                                     "sha256_ok": ok}
+            else:
+                state = json.loads(row["state_json"])
+                conflict, detail = _instructions_conflict(stored_text, stored_hash, state)
+                preamble["conflict"] = conflict
+                preamble["conflict_detail"] = detail
+                if conflict:
+                    print(f"CONFLICT: {detail} — stop and ask", file=sys.stderr)
+                preamble["next_step"] = state.get("stage") if isinstance(state, dict) else None
+                preamble["original_instructions"] = _bound_instructions(
+                    stored_text, limit=getattr(args, "instructions_limit", None)
+                    or ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS,
+                    offset=getattr(args, "instructions_offset", 0) or 0)
+                out["checkpoint"] = {"id": row["id"], "holder": row["holder"], "seq": row["seq"],
+                                     "created_at": row["created_at"], "sha256_ok": ok,
+                                     "state": state}
+        else:
+            if reason == "fresh":
+                preamble["original_instructions"] = {
+                    "present": bool(stored_text), "sha256": stored_hash,
+                    "chars": len(stored_text), "surfaced": False}
+            else:
+                preamble["original_instructions"] = _bound_instructions(
+                    stored_text,
+                    limit=getattr(args, "instructions_limit", None)
+                    or ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS,
+                    offset=getattr(args, "instructions_offset", 0) or 0)
         print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_ticket_checkpoints(args):
+    """Bounded checkpoint retrieval: newest first, --limit/--offset pages.
+    Never dumps the whole ticket/DB by default (page size 20)."""
+    limit = max(1, int(getattr(args, "limit", None) or CHECKPOINT_PAGE_SIZE))
+    offset = max(0, int(getattr(args, "offset", 0) or 0))
+    with db_conn(_resolve_db(args)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "checkpoint")
+        total = conn.execute(
+            "SELECT COUNT(*) FROM checkpoint WHERE ticket_id = ?",
+            (args.ticket,)).fetchone()[0]
+        rows = conn.execute(
+            "SELECT seq, holder, created_at, state_sha256, state_json"
+            " FROM checkpoint WHERE ticket_id = ? ORDER BY seq DESC"
+            " LIMIT ? OFFSET ?", (args.ticket, limit, offset)).fetchall()
+    out = {"ticket": args.ticket, "total": total, "limit": limit,
+           "offset": offset,
+           "next_offset": offset + len(rows) if offset + len(rows) < total else None,
+           "checkpoints": []}
+    for r in rows:
+        out["checkpoints"].append({
+            "seq": r["seq"], "holder": r["holder"], "created_at": r["created_at"],
+            "sha256": r["state_sha256"],
+            "sha256_ok": hashlib.sha256(r["state_json"].encode("utf-8")).hexdigest()
+                         == r["state_sha256"],
+            "state": json.loads(r["state_json"])})
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 def cmd_evidence_add(args):
@@ -2931,8 +3166,8 @@ ROLE_CONTRACTS = {
         "optional": False,
         "summary": "Executes exactly one self-contained ticket as written; "
                    "returns evidence, not approval.",
-        "does": ["Claim the lease first, checkpoint before every long step "
-                 "and before compaction",
+        "does": ["Claim the lease first, checkpoint after every "
+                 "completed step (never mid-step, never before compaction)",
                  "Produce the ticket's deliverable and hash-recorded evidence",
                  "Stop at the named gate and return to inspection"],
         "does_not": ["Record its own acceptance gate",
@@ -2947,11 +3182,12 @@ ROLE_CONTRACTS = {
                       "-> evidence add -> stop at named gate"],
         "soul_block": (
             "Worker: execute exactly the ticket as written. Claim your "
-            "lease first, checkpoint before any long step or compaction, "
-            "record evidence with hash, stop at the named gate. A claim or "
-            "checkpoint without its hash is not done. Never record your "
-            "own acceptance gate, change the approved method, or invent "
-            "inputs the ticket did not name."),
+            "lease first, checkpoint after every completed step, never "
+            "mid-step and never before compaction, record evidence with "
+            "hash, stop at the named gate. A claim or checkpoint without "
+            "its hash is not done. Never record your own acceptance gate, "
+            "change the approved method, or invent inputs the ticket did "
+            "not name."),
     },
     "inspector": {
         "optional": False,
@@ -3002,7 +3238,12 @@ ROLE_CONTRACTS = {
             "approval, batch, promotion, spending, and merge are yours "
             "alone. Decide only from inspected evidence; record the "
             "HUMAN gate row with the decision word-for-word. Nothing "
-            "promotes, batches, or merges before your gate passes."),
+            "promotes, batches, or merges before your gate passes. "
+            "Consult mode (read-only): when consulted for method/QA only, "
+            "check tickets, leases and checkpoints through the pinned "
+            "CLI/DB, preflight feasibility and challenge wrong assumptions "
+            "early, and never claim a lease or commit unless ticketed; "
+            "method/QA consultation only, stop at the named gate."),
     },
     "router": {
         "optional": True,
@@ -3712,6 +3953,364 @@ def cmd_ticket_lint(args):
         raise SystemExit(1)
 
 
+# ---------------------------------------------------------------- marker
+# Deterministic #kranial managed-block patcher. Registered seats only
+# (agent_profile v9: db_path, cli_invocation, holder, marker_target_path)
+# for updates; explicit --path patching requires --confirm or --dry-run.
+# Auto-inject on registration happens only when every pinned local
+# variable is present exactly; missing variables refuse, never guess.
+
+def _marker_row(db, seat_id):
+    with db_conn(db) as conn:
+        _require_table(conn, "agent_profile")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")}
+        if "marker_target_path" not in cols:
+            raise SystemExit("error: marker registry needs migration v9 — run `migrate` first")
+        row = conn.execute("SELECT * FROM agent_profile WHERE seat_id = ?",
+                           (seat_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _marker_variables_from_row(row, overrides=None):
+    overrides = overrides or {}
+    values = {
+        "db_path": row.get("db_path") or "",
+        "cli_invocation": row.get("cli_invocation") or "",
+        "holder": row.get("holder") or row.get("seat_id") or "",
+        "seat_id": row.get("seat_id") or "",
+        "target_path": row.get("marker_target_path") or "",
+    }
+    for key, flag in (("db_path", "kranial_db"), ("cli_invocation", "cli_invocation"),
+                      ("holder", "holder"), ("target_path", "path")):
+        if overrides.get(flag):
+            values[key] = overrides[flag]
+    return values
+
+
+def _existing_block_role(path):
+    """Role carried by the file's existing marker block, or None."""
+    try:
+        from . import marker as _marker
+        if not path or not Path(path).is_file():
+            return None
+        return _marker.parse_block(Path(path).read_bytes()).get("role")
+    except Exception:
+        return None
+
+
+def _resolve_marker_role(args, row, target_path=None):
+    """Explicit --role > registered role > existing block role.
+    Returns (role or None, source). None = undefined under rollout."""
+    if getattr(args, "role", None):
+        return args.role, "--role"
+    if row and row.get("role"):
+        return row["role"], "registry"
+    existing = _existing_block_role(target_path or (row or {}).get("marker_target_path"))
+    if existing:
+        return existing, "existing-block"
+    return None, None
+
+
+def _save_marker_registry(db, seat_id, variables, role=None):
+    """Record pinned variables + last-applied marker state (v9)."""
+    with db_conn(db) as conn:
+        _require_table(conn, "agent_profile")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")}
+        if "marker_target_path" not in cols:
+            raise SystemExit("error: marker registry needs migration v9 — run `migrate` first")
+        conn.execute(
+            "INSERT INTO agent_profile (seat_id, holder, db_path, cli_invocation,"
+            " marker_target_path, marker_version, marker_hash, marker_updated_at,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(seat_id) DO UPDATE SET holder=excluded.holder,"
+            " db_path=excluded.db_path, cli_invocation=excluded.cli_invocation,"
+            " marker_target_path=excluded.marker_target_path,"
+            " marker_version=excluded.marker_version, marker_hash=excluded.marker_hash,"
+            " marker_updated_at=excluded.marker_updated_at, updated_at=excluded.updated_at",
+            (seat_id, variables.get("holder", ""), variables.get("db_path", ""),
+             variables.get("cli_invocation", ""), variables.get("target_path", ""),
+             (1 if variables.get("_hash") else 0), variables.get("_hash", ""), now_sgt(), now_sgt()))
+        conn.commit()
+        if role is not None:
+            conn.execute("UPDATE agent_profile SET role=? WHERE seat_id=?", (role, seat_id))
+            conn.commit()
+
+
+def _print_marker_result(result, json_mode=False):
+    if json_mode:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"{result.get('status')}: {result.get('path')} "
+              f"version={result.get('version')} hash={result.get('hash')}"
+              + (f" role={result['role']} template={result.get('template_version')}"
+                 if result.get('role') else ""))
+        if result.get("reason"):
+            print(f"  {result['reason']}")
+        if result.get("legacy_variant"):
+            print(f"  legacy_variant: {result['legacy_variant']}")
+        if result.get("backup"):
+            print(f"  backup: {result['backup']}")
+        if result.get("diff"):
+            print(result["diff"], end="" if result["diff"].endswith("\n") else "\n")
+        if result.get("error"):
+            print(f"  error: {result['error']}", file=sys.stderr)
+        if result.get("missing"):
+            print("  missing: " + ", ".join(result["missing"]))
+
+
+def cmd_marker_show(args):
+    from . import marker as _marker
+    row = _marker_row(_resolve_db(args), args.seat_id)
+    if not row:
+        raise SystemExit(f"error: unknown registered seat {args.seat_id!r} — register it first (agent add / marker setup)")
+    variables = _marker_variables_from_row(row)
+    role, role_source = _resolve_marker_role(args, row)
+    if role:
+        variables = dict(variables, role=role)
+    report = {"seat_id": args.seat_id, "registered": row,
+              "role": role, "role_source": role_source,
+              "role_kind": ("standard" if _marker.is_standard_role(role)
+                            else "custom" if role else "undefined"),
+              "template_version": _marker.TEMPLATE_VERSION if _marker.is_standard_role(role) else None,
+              "template_hash": _marker.role_template_hash(role) if _marker.is_standard_role(role) else None,
+              "variables": variables, "missing": [], "hash": None, "body": None}
+    try:
+        _marker.validate_variables(variables)
+        if not role:
+            report["hash"] = _marker.body_hash(_marker.canonical_body(variables))
+            report["body"] = _marker.canonical_body(variables)
+        elif _marker.is_standard_role(role):
+            report["hash"] = _marker.body_hash(_marker.canonical_body(variables))
+            report["body"] = _marker.canonical_body(variables)
+        else:
+            report["note"] = f"role {role!r} is custom — standardized rollout skips this seat; no standard template hash"
+    except _marker.MarkerVariablesMissing as exc:
+        report["missing"] = exc.missing
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(f"seat {args.seat_id}: target={row.get('marker_target_path') or '(unset)'} "
+              f"marker_version={row.get('marker_version')} hash={row.get('marker_hash') or '(none)'} "
+              f"role={role or '(undefined)'} ({report['role_kind']}) template={report['template_version']}")
+        if report["missing"]:
+            print("missing pinned local variables: " + ", ".join(report["missing"])
+                  + " — patch will refuse until supplied exactly")
+        elif not role:
+            print("role undefined under standardized rollout — patch will skip this seat, preserving any custom role/injection")
+        elif not _marker.is_standard_role(role):
+            print(f"role {role!r} is custom (veteran extension) — patch will skip this seat, preserving custom role/injection byte-for-byte")
+        else:
+            print(f"desired hash: {report['hash']} template_hash: {report['template_hash']}")
+
+
+def cmd_marker_setup(args):
+    from . import marker as _marker
+    variables = {"db_path": args.kranial_db or "",
+                 "cli_invocation": args.cli_invocation or "",
+                 "holder": args.holder or args.seat_id,
+                 "seat_id": args.seat_id,
+                 "target_path": args.path or ""}
+    db = _resolve_db(args)
+    try:
+        _marker.validate_variables(variables)
+    except _marker.MarkerVariablesMissing as exc:
+        report = {"status": "missing-variables", "seat_id": args.seat_id,
+                  "missing": exc.missing, "path": args.path or None,
+                  "setup_step": "supply each missing variable exactly "
+                  "(--kranial-db, --cli-invocation, --holder, --path) and re-run marker setup"}
+        _print_marker_result(report, args.json)
+        raise SystemExit(1)
+    if not args.dry_run and not args.confirm:
+        print("marker setup gated: registers the seat and injects the block. "
+              "Re-run with --confirm to apply, or --dry-run to preview.")
+        raise SystemExit(2)
+    role = getattr(args, "role", None) or None
+    if role:
+        variables = dict(variables, role=role)
+    if not role:
+        # Undefined under standardized rollout: register variables, inject
+        # nothing, preserve any existing custom role/injection.
+        result = {"status": "skipped-undefined", "path": args.path, "dry_run": args.dry_run,
+                  "version": _marker.MARKER_VERSION, "hash": None, "role": None,
+                  "reason": f"skipped: seat {args.seat_id!r} role undefined "
+                            "(no standard role template for this Kranial version) "
+                            "— custom role/injection preserved, no write",
+                  "changed": False}
+        if not args.dry_run:
+            _save_marker_registry(db, args.seat_id, variables)
+        _print_marker_result(result, args.json)
+        return
+    if args.dry_run:
+        try:
+            result = _marker.patch_file(args.path, variables, dry_run=True)
+        except _marker.MarkerError as exc:
+            raise SystemExit(f"error: {exc}")
+        _print_marker_result(result, args.json)
+        return
+    result = _marker.patch_file(args.path, variables, dry_run=False)
+    if result.get("status") == "failed-restored":
+        raise SystemExit(f"error: patch failed, restored from backup: {result.get('error')}")
+    if result.get("status") == "skipped-custom":
+        _save_marker_registry(db, args.seat_id, variables, role=role)
+        _print_marker_result(result, args.json)
+        return
+    _save_marker_registry(db, args.seat_id, dict(variables, _hash=result["hash"]), role=role)
+    _print_marker_result(result, args.json)
+
+
+def cmd_marker_patch(args):
+    from . import marker as _marker
+    db = _resolve_db(args)
+    explicit = bool(getattr(args, "path", None))
+    if explicit and not args.dry_run and not args.confirm:
+        print("explicit-path patch gated: unregistered files are patched only "
+              "with --confirm (or --dry-run to preview). Nothing written.")
+        raise SystemExit(2)
+    seats = []
+    if args.all_registered:
+        with db_conn(db) as conn:
+            _require_table(conn, "agent_profile")
+            seats = [r[0] for r in conn.execute(
+                "SELECT seat_id FROM agent_profile ORDER BY seat_id")]
+    elif explicit:
+        seats = [args.seat_id] if args.seat_id else []
+        if not seats:
+            raise SystemExit("error: explicit --path patch needs --seat-id (the pinned seat)")
+    elif args.seat_id:
+        seats = [args.seat_id]
+    else:
+        raise SystemExit("error: marker patch needs --seat-id, --all, or --path with --seat-id")
+    results, failed = [], False
+    for seat_id in seats:
+        row = _marker_row(db, seat_id)
+        if not row and not explicit:
+            results.append({"status": "unregistered", "seat_id": seat_id,
+                            "error": f"seat {seat_id!r} is not registered — no file patched"})
+            failed = True
+            continue
+        variables = _marker_variables_from_row(row or {}, vars(args))
+        if explicit:
+            variables = dict(variables, seat_id=seat_id,
+                             target_path=args.path,
+                             db_path=args.kranial_db or variables["db_path"],
+                             cli_invocation=args.cli_invocation or variables["cli_invocation"],
+                             holder=args.holder or variables["holder"] or seat_id)
+        role, _source = _resolve_marker_role(args, row, variables.get("target_path"))
+        if not role:
+            results.append({"status": "skipped-undefined", "seat_id": seat_id,
+                            "path": variables.get("target_path") or None, "role": None,
+                            "reason": f"skipped: seat {seat_id!r} role undefined "
+                                      "(no standard role template for this Kranial version) "
+                                      "— custom role/injection preserved, no write",
+                            "changed": False})
+            continue
+        variables = dict(variables, role=role)
+        try:
+            _marker.validate_variables(variables)
+        except _marker.MarkerVariablesMissing as exc:
+            results.append({"status": "missing-variables", "seat_id": seat_id,
+                            "path": variables.get("target_path") or None,
+                            "missing": exc.missing,
+                            "error": "refused: supply each missing variable exactly; nothing written"})
+            failed = True
+            continue
+        try:
+            result = _marker.patch_file(variables["target_path"], variables, dry_run=args.dry_run)
+        except _marker.MarkerError as exc:
+            results.append({"status": "refused", "seat_id": seat_id,
+                            "path": variables.get("target_path"), "error": str(exc)})
+            failed = True
+            continue
+        result = dict(result, seat_id=seat_id)
+        if not args.dry_run and result.get("status") in ("injected", "patched"):
+            _save_marker_registry(db, seat_id, dict(variables, _hash=result["hash"]), role=role)
+        elif not args.dry_run and result.get("status") == "skipped-custom":
+            _save_marker_registry(db, seat_id, variables, role=role)
+        if result.get("status") == "failed-restored":
+            failed = True
+        results.append(result)
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        for result in results:
+            _print_marker_result(result, False)
+    if failed:
+        raise SystemExit(1)
+
+
+def cmd_marker_migrate(args):
+    from . import marker as _marker
+    variables = {"db_path": args.kranial_db or "",
+                 "cli_invocation": args.cli_invocation or "",
+                 "holder": args.holder or args.seat_id,
+                 "seat_id": args.seat_id, "target_path": args.path or ""}
+    db = _resolve_db(args)
+    try:
+        _marker.validate_variables(variables)
+    except _marker.MarkerVariablesMissing as exc:
+        report = {"status": "missing-variables", "seat_id": args.seat_id,
+                  "missing": exc.missing, "path": args.path or None,
+                  "setup_step": "supply each missing variable exactly "
+                  "(--kranial-db, --cli-invocation, --holder, --path) and re-run marker migrate"}
+        _print_marker_result(report, args.json)
+        raise SystemExit(1)
+    if not args.dry_run and not args.confirm:
+        print("marker migrate gated: replaces only an exact standard legacy "
+              "boilerplate segment. Re-run with --confirm to apply, or "
+              "--dry-run to preview.")
+        raise SystemExit(2)
+    role = getattr(args, "role", None) or None
+    if role:
+        variables = dict(variables, role=role)
+    try:
+        result = _marker.migrate_legacy_file(args.path, variables, dry_run=args.dry_run)
+    except _marker.MarkerError as exc:
+        raise SystemExit(f"error: {exc}")
+    if result.get("status") == "failed-restored":
+        raise SystemExit(f"error: migrate failed, restored from backup: {result.get('error')}")
+    if not args.dry_run and result.get("status") in ("migrated", "marker-no-op", "patched"):
+        _save_marker_registry(db, args.seat_id, dict(variables, _hash=result["hash"]), role=role)
+    elif not args.dry_run and result.get("status") == "skipped-custom" and role:
+        _save_marker_registry(db, args.seat_id, variables, role=role)
+    _print_marker_result(result, args.json)
+
+
+def cmd_marker_uninstall(args):
+    from . import marker as _marker
+    db = _resolve_db(args)
+    if not args.dry_run and not args.confirm:
+        print("marker uninstall gated: removes exactly the managed block "
+              "(backup + manifest written; database kept). "
+              "Re-run with --confirm to apply, or --dry-run to preview.")
+        raise SystemExit(2)
+    if getattr(args, "path", None):
+        targets = [args.path]
+    elif args.seat_id:
+        row = _marker_row(db, args.seat_id)
+        if not row or not row.get("marker_target_path"):
+            raise SystemExit(f"error: seat {args.seat_id!r} has no registered marker_target_path")
+        targets = [row["marker_target_path"]]
+    else:
+        raise SystemExit("error: marker uninstall needs --seat-id or --path")
+    results = []
+    for target in targets:
+        try:
+            result = _marker.remove_file(target, dry_run=args.dry_run)
+        except _marker.MarkerError as exc:
+            result = {"status": "refused", "path": target, "error": str(exc), "dry_run": args.dry_run}
+        results.append(result)
+        if not args.dry_run and result.get("status") == "removed" and args.seat_id and not args.path:
+            with db_conn(db) as conn:
+                conn.execute("UPDATE agent_profile SET marker_version=0, marker_hash='',"
+                             " marker_updated_at=? WHERE seat_id=?", (now_sgt(), args.seat_id))
+                conn.commit()
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        for result in results:
+            _print_marker_result(result, False)
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="kranial alpha CLI")
     p.add_argument("--db", default=None,
@@ -3845,6 +4444,10 @@ def build_parser():
     a.add_argument("--engine-version"); a.add_argument("--model-version")
     a.add_argument("--layers-json")
     a.add_argument("--soul-path"); a.add_argument("--agents-path")
+    a.add_argument("--kranial-db", help="pinned Kranial DB location (marker registry, v9)")
+    a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command (marker registry, v9)")
+    a.add_argument("--holder", help="pinned holder for this seat (marker registry, v9)")
+    a.add_argument("--marker-target-path", help="Souls.md or AGENTS.md path the marker patcher manages (v9)")
     a.add_argument("--status", default="ACTIVE",
                    choices=["ACTIVE", "IDLE", "PAUSED", "ARCHIVED"])
     a = ag_sub.add_parser("list"); a.set_defaults(fn=cmd_agent_list)
@@ -3873,6 +4476,12 @@ def build_parser():
     a.add_argument("--status",
                    choices=["OPEN", "PASS", "FAIL", "BLOCKED", "HOLD"],
                    help="new ticket: default OPEN; re-registration: update the single row")
+    a.add_argument("--instructions",
+                   help="original instructions, stored verbatim (surfaced "
+                        "bounded only on explicit resume); re-registration updates them")
+    a.add_argument("--instructions-file",
+                   help="file with original instructions, stored verbatim "
+                        "(wins over --instructions)")
 
     a = sub.add_parser("claim"); a.set_defaults(fn=cmd_claim)
     a.add_argument("--ticket", required=True)
@@ -3891,21 +4500,35 @@ def build_parser():
     a.add_argument("--at")
 
     a = sub.add_parser("release"); a.set_defaults(fn=cmd_release)
-    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
+                                    "default_holder > OS user")
     a.add_argument("--at")
 
     a = sub.add_parser("close"); a.set_defaults(fn=cmd_close)
-    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
+                                    "default_holder > OS user")
     a.add_argument("--outcome", required=True, choices=["PASS", "FAIL", "BLOCKED"])
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--at")
 
     a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
-    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
+                                    "default_holder > OS user")
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--seq", type=int)
     a.add_argument("--require-lease", action="store_true")
 
     a = sub.add_parser("resume"); a.set_defaults(fn=cmd_resume)
     a.add_argument("--ticket", required=True)
+    a.add_argument("--reason", choices=["fresh", "compaction", "dropped-ticket", "explicit"],
+                   default=None, help="resume mode (default: explicit); fresh "
+                   "surfaces no prior state or original instructions")
+    a.add_argument("--instructions-limit", type=int, default=None,
+                   help=f"original-instructions page size in chars "
+                        f"(default: {ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS})")
+    a.add_argument("--instructions-offset", type=int, default=0,
+                   help="char offset into stored original instructions")
 
     ev = sub.add_parser("evidence")
     ev_sub = ev.add_subparsers(dest="ev_cmd", required=True)
@@ -3958,6 +4581,45 @@ def build_parser():
     a.add_argument("--confirm", action="store_true",
                    help="write the proposed roles to agent_profile")
 
+    mk = sub.add_parser("marker")
+    mk_sub = mk.add_subparsers(dest="marker_cmd", required=True)
+    a = mk_sub.add_parser("show"); a.set_defaults(fn=cmd_marker_show)
+    a.add_argument("--seat-id", required=True); a.add_argument("--json", action="store_true")
+    a = mk_sub.add_parser("setup"); a.set_defaults(fn=cmd_marker_setup)
+    a.add_argument("--seat-id", required=True)
+    a.add_argument("--path", required=True, help="target Souls.md or AGENTS.md path")
+    a.add_argument("--kranial-db", help="pinned Kranial DB location (missing -> refused, named)")
+    a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command (missing -> refused, named)")
+    a.add_argument("--holder", help="pinned holder (default: seat id)")
+    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router); custom roles are preserved/skipped")
+    a.add_argument("--confirm", action="store_true")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--json", action="store_true")
+    a = mk_sub.add_parser("patch"); a.set_defaults(fn=cmd_marker_patch)
+    a.add_argument("--seat-id")
+    a.add_argument("--all", dest="all_registered", action="store_true", help="patch every registered seat")
+    a.add_argument("--path", help="explicit target path (needs --seat-id and --confirm or --dry-run)")
+    a.add_argument("--kranial-db"); a.add_argument("--cli-invocation"); a.add_argument("--holder")
+    a.add_argument("--role", help="standard role template override; custom roles are preserved/skipped")
+    a.add_argument("--confirm", action="store_true")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--json", action="store_true")
+    a = mk_sub.add_parser("migrate"); a.set_defaults(fn=cmd_marker_migrate)
+    a.add_argument("--seat-id", required=True)
+    a.add_argument("--path", required=True, help="target Souls.md or AGENTS.md path")
+    a.add_argument("--kranial-db", help="pinned Kranial DB location (missing -> refused, named)")
+    a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command (missing -> refused, named)")
+    a.add_argument("--holder", help="pinned holder (default: seat id)")
+    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router); custom roles are preserved/skipped")
+    a.add_argument("--confirm", action="store_true")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--json", action="store_true")
+    a = mk_sub.add_parser("uninstall"); a.set_defaults(fn=cmd_marker_uninstall)
+    a.add_argument("--seat-id"); a.add_argument("--path")
+    a.add_argument("--confirm", action="store_true")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--json", action="store_true")
+
     tk = sub.add_parser("ticket")
     tk_sub = tk.add_subparsers(dest="ticket_cmd", required=True)
     a = tk_sub.add_parser("schema"); a.set_defaults(fn=cmd_ticket_schema)
@@ -3965,6 +4627,11 @@ def build_parser():
     a = tk_sub.add_parser("lint"); a.set_defaults(fn=cmd_ticket_lint)
     a.add_argument("--file", required=True)
     a.add_argument("--json", action="store_true")
+    a = tk_sub.add_parser("checkpoints"); a.set_defaults(fn=cmd_ticket_checkpoints)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--limit", type=int, default=None,
+                   help=f"page size (default: {CHECKPOINT_PAGE_SIZE})")
+    a.add_argument("--offset", type=int, default=0)
     return p
 
 

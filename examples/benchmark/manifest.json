@@ -1,0 +1,43 @@
+{
+  "benchmark": "memory-retention across compaction, Chad1 vs Chad2",
+  "chapters": 52,
+  "chapters_per_file": 26,
+  "model": "same model both arms, 262k context",
+  "holdout": {
+    "answer_key": "not published - hash only",
+    "answer_key_bytes": 16415,
+    "answer_key_sha256": "4b2fb8ec2e6deb052e38f533fafae42423b31c8b6bd3da91e31631e4d3c6636a",
+    "seed": "not published - set SEED privately in generator.py"
+  },
+  "inputs": [
+    {
+      "name": "corpus_text_1.txt",
+      "bytes": 10548207,
+      "sha256": "d41bb948447c7a800e19f6c58ce098f3b5cf936e8b5cd4346e88ca99b74d9658"
+    },
+    {
+      "name": "corpus_text_2.txt",
+      "bytes": 10561762,
+      "sha256": "933258ca6ebdbd5bde7c1df3d6ac2dc769c99856f23af8741cc2f8141705dc8c"
+    },
+    {
+      "name": "chad1/final_summary.txt",
+      "bytes": 22555,
+      "sha256": "73fa2639bca272144e8837c0510976a84a435020dea58d094fb6c1e28cdfbccb"
+    },
+    {
+      "name": "chad2/final_summary.txt",
+      "bytes": 17025,
+      "sha256": "05ae892987b1f7a43b01c2819c527cbe5f45c17b50c2753b5af6ab4be692009e"
+    },
+    {
+      "name": "chad2/kranial.sqlite",
+      "bytes": 282624,
+      "sha256": "0e557b0b8c4d341dfb74c43a16abc91a27411c8bfcdb596a2c21be7c6fbdca4a"
+    }
+  ],
+  "results_verbatim_normalized": {
+    "chad1": {"hits": 25, "of": 260, "elapsed": "22m01s"},
+    "chad2": {"hits": 257, "of": 260, "elapsed": "37m29s"}
+  }
+}

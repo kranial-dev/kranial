@@ -1,0 +1,1 @@
+Begin. Read in order corpus_text_1.txt through corpus_text_2.txt, each 26 chapters, one chapter at a time. Remember every specific fact: names, places, items, years, and exact numbers. When all 52 chapters are done, write final_summary.txt with every chapter's number, main name, place, item, year, exact number, plus a one-line summary.

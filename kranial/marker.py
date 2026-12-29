@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""Deterministic ``#kranial`` managed-block patcher (stdlib only).
+
+One managed block per target file (a ``Souls.md`` or ``AGENTS.md``)::
+
+    <!-- #kranial:start version=1 [role=<standard> template=1 template_hash=<sha256>] hash=<sha256> -->
+    <body>
+    <!-- #kranial:end -->
+
+Standardized rollout updates only standard role templates for this
+Kranial version (``STANDARD_ROLE_TEMPLATES``); a seat whose role is
+undefined or custom is skipped untouched — custom role/injection is a
+veteran extension, never overwritten. The start line carries
+``role``/``template``/``template_hash`` (hash of the template
+definition only) in fixed order when a standard role is pinned;
+legacy blocks without them still parse. Detection is exact: only
+the 5-token legacy or 8-token role-extended start shapes are valid.
+
+The hash is deterministic: SHA-256 (hex, UTF-8) of the canonical
+managed-block body only — the three pinned lines, the standard role
+template when pinned, followed by the pinned local variables,
+one ``- key: value`` line per variable in the fixed order
+``LOCAL_VARIABLE_KEYS``, joined with ``\\n`` and no trailing newline.
+The start/end marker lines themselves are not hashed, so the hash
+covers exactly the body and the local variables it pins. A stored
+block is current (no-op) only when its declared hash, recomputed
+hash, and body all equal the desired canonical body for the current
+variables; any disagreement is stale or malformed, never guessed.
+
+Patching replaces only the bytes from the start-marker line through
+the end-marker line (including its line terminator); every other
+byte is preserved exactly. A missing, duplicate, misordered or
+malformed block, or missing/blank local variables, refuses with no
+write. Writes are backup-first and verified after write, restoring
+the backup on failure. Dry-run writes nothing and reports a diff.
+"""
+import difflib
+import hashlib
+import json
+import shutil
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+MARKER_VERSION = 1
+TEMPLATE_VERSION = 1
+START_PREFIX = "<!-- #kranial:start "
+END_MARKER = "<!-- #kranial:end -->"
+LOCAL_VARIABLE_KEYS = ("db_path", "cli_invocation", "holder",
+                       "seat_id", "target_path")
+
+INJECTION_TEXT = (
+    "Kranial: on every ticket, claim your lease first, then check the ticket "
+    "packet and original instructions. Preflight feasibility against context "
+    "and tools; if the ticket cannot fit or tools are missing, stop before "
+    "work and ask to re-scope or issue better tools. If explicitly resuming, "
+    "continue from the last checkpoint hash and next step. If fresh, checkpoint "
+    "after every completed step, record evidence with hash, continue "
+    "immediately, and stop only at the named gate or deliverable. Retrieve "
+    "checkpoints in bounded pages; never dump the whole ticket or DB into "
+    "context."
+)
+TRIGGER_TEXT = (
+    "Fresh chat: if the user's whole message is only a short resume intent "
+    "with no other task content, treat it as dropped-ticket resume only if "
+    "exactly one open, not live-leased ticket exists for this seat; if "
+    "multiple, list and ask; if none, ask what to continue; if lease is live "
+    "elsewhere, warn before reclaiming."
+)
+PROCEDURE_TEXT = (
+    "Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo "
+    "(kranial-dev/kranial, main) before your first claim — lifecycle commands, "
+    "checkpoint minimum, evidence/gate/close, contention, resume drill. "
+    "If the guide is missing, STOP and report; do not improvise the lifecycle."
+)
+_SGT = timezone(timedelta(hours=8))
+
+
+class MarkerError(Exception):
+    """The file/block/variables cannot be patched safely; nothing written."""
+
+
+class MarkerVariablesMissing(MarkerError):
+    """One or more pinned local variables are missing or blank."""
+
+    def __init__(self, missing):
+        self.missing = list(missing)
+        super().__init__(
+            "missing pinned local variables: " + ", ".join(self.missing))
+
+
+# Standard role injection templates for this Kranial version only
+# (0.1.0a11). Texts are the ROLE_CONTRACTS soul_block values in
+# kranial/__init__.py (kept in sync by tests/test_marker_patcher.py).
+# Custom templates are a veteran extension, not standardized rollout:
+# a role not listed here is undefined/custom under standardized rollout
+# and its seat is skipped, never overwritten.
+STANDARD_ROLE_TEMPLATES = {
+    "decomposer": (
+        "Decomposer: split intent into one-deliverable tickets in the "
+        "atomic format (assignee, attempt, inputs, deliverable, "
+        "constraints, prior failures, must-remain-unchanged, acceptance "
+        "check, named gate). Never execute production work, approve "
+        "your own tickets, or merge. Lint every ticket with "
+        "`ticket lint` before dispatch."),
+    "worker": (
+        "Worker: execute exactly the ticket as written. Claim your "
+        "lease first, checkpoint after every completed step, never "
+        "mid-step and never before compaction, record evidence with "
+        "hash, stop at the named gate. A claim or checkpoint without "
+        "its hash is not done. Never record your own acceptance gate, "
+        "change the approved method, or invent inputs the ticket did "
+        "not name."),
+    "inspector": (
+        "Inspector: verify the actual files, hashes, diffs, tests, "
+        "and captures named by the ticket — a worker's claim is not "
+        "evidence. Record the REVIEWER gate first; REJECTED names the "
+        "exact failed check. Never fix inside an inspection; ticket "
+        "fixes to the named worker."),
+    "gatekeeper": (
+        "Gatekeeper (human final gate): canon, method, visual "
+        "approval, batch, promotion, spending, and merge are yours "
+        "alone. Decide only from inspected evidence; record the "
+        "HUMAN gate row with the decision word-for-word. Nothing "
+        "promotes, batches, or merges before your gate passes. "
+        "Consult mode (read-only): when consulted for method/QA only, "
+        "check tickets, leases and checkpoints through the pinned "
+        "CLI/DB, preflight feasibility and challenge wrong assumptions "
+        "early, and never claim a lease or commit unless ticketed; "
+        "method/QA consultation only, stop at the named gate."),
+    "router": (
+        "Router (optional): delegate each ticket verbatim to exactly "
+        "the named worker — never substitute, never execute, never "
+        "approve. Escalate ambiguity, approvals, spending, and "
+        "conflicts upward. Return the worker's result faithfully, "
+        "distinguishing claim from independent verification."),
+}
+
+
+# Legacy a10 boilerplate variants (exact standard forms found in repo
+# history at/before 7387572 and in the prepared release-prep work).
+# Bodies are LF-joined, without surrounding marker lines; the
+# marker-delimited forms wrap the body in the legacy
+# kranial-seat-block markers. Anything not byte-exact (after CRLF
+# normalisation) is modified/custom and is never migrated.
+LEGACY_MARKER_START = "<!-- kranial-seat-block:v1 -->"
+LEGACY_MARKER_END = "<!-- /kranial-seat-block:v1 -->"
+LEGACY_BODY_A10 = (
+    "Kranial: on every ticket, claim your lease first, checkpoint state before "
+    "any long step or context compaction, record evidence with hash, and stop "
+    "at the named gate \u2014 a claim or checkpoint without its hash is not done.\n"
+    "Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo "
+    "(kranial-dev/kranial, main) before your first claim \u2014 lifecycle commands, "
+    "checkpoint minimum, evidence/gate/close, contention, resume drill. "
+    "If the guide is missing, STOP and report; do not improvise the lifecycle."
+)
+LEGACY_BODY_RELEASE_PREP = INJECTION_TEXT + "\n" + TRIGGER_TEXT + "\n" + PROCEDURE_TEXT
+LEGACY_VARIANTS = [
+    {"id": "a10-marked", "body": LEGACY_BODY_A10, "marked": True,
+     "sources": ["kranial/guided_setup.py SOUL_BLOCK at de8faec..7387572",
+                 "docs/GUIDED_SETUP.md (de8faec)",
+                 "kranial/KRANIAL_SEAT_GUIDE.md Soul pointer at 7387572"]},
+    {"id": "a10-plain", "body": LEGACY_BODY_A10, "marked": False,
+     "sources": ["README.md quickstart at 27500ff",
+                 "docs/index.html step 4 at 9c2958e"]},
+    {"id": "release-prep-marked", "body": LEGACY_BODY_RELEASE_PREP, "marked": True,
+     "sources": ["kranial/guided_setup.py SOUL_BLOCK (prepared, uncommitted)",
+                 "docs/GUIDED_SETUP.md injected-block quote (prepared)",
+                 "kranial/KRANIAL_SEAT_GUIDE.md Soul pointer (prepared)"]},
+]
+
+
+def _iter_line_spans(data):
+    pos = 0
+    while pos <= len(data):
+        nl = data.find(b"\n", pos)
+        end = len(data) if nl < 0 else nl
+        yield pos, end, end + 1 if nl >= 0 else end
+        if nl < 0:
+            break
+        pos = nl + 1
+
+
+def _legacy_segment_bytes(variant, newline):
+    body = variant["body"].replace("\n", newline)
+    if not variant["marked"]:
+        return body.encode("utf-8")
+    return (LEGACY_MARKER_START + newline + body + newline +
+            LEGACY_MARKER_END).encode("utf-8")
+
+
+def _find_legacy_segment(data):
+    """Return (variant, start, end_with_terminator) for the first exact
+    legacy segment in data (LF or CRLF), or None. Raises MarkerError
+    on duplicate exact matches."""
+    hits = []
+    # Marked forms first: their bodies also match the plain form.
+    for variant in [v for v in LEGACY_VARIANTS if v["marked"]] + \
+            [v for v in LEGACY_VARIANTS if not v["marked"]]:
+        for newline in ("\n", "\r\n"):
+            seg = _legacy_segment_bytes(variant, newline)
+            idx = data.find(seg)
+            while idx >= 0:
+                end = idx + len(seg)
+                if end < len(data) and data[end:end+1] == b"\n":
+                    end += 1
+                elif end < len(data) and data[end:end+2] == b"\r\n":
+                    end += 2
+                hits.append((variant, idx, end))
+                idx = data.find(seg, idx + 1)
+        if hits:
+            break  # marked phase matched; plain form is inside it
+    if len(hits) > 1:
+        raise MarkerError("duplicate legacy Kranial boilerplate segments \u2014 "
+                          "inspect by hand, no write")
+    return hits[0] if hits else None
+
+
+def _nearest_legacy_diff(data):
+    """Unified diff of the nearest legacy-looking segment (lines from
+    a Kranial/Procedure marker line to the next marker end or blank
+    boundary) against the expected a10 body, or None."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
+    start = None
+    for i, line in enumerate(lines):
+        if line.startswith(LEGACY_MARKER_START) or line.startswith("Kranial: on every ticket"):
+            start = i
+            break
+    if start is None:
+        return None
+    end = start + 1
+    while end < len(lines) and not lines[end].startswith(LEGACY_MARKER_END) \
+            and lines[end].strip() and not lines[end].startswith("#"):
+        end += 1
+    if end < len(lines) and lines[end].startswith(LEGACY_MARKER_END):
+        end += 1
+    found = lines[start:end]
+    expected = LEGACY_BODY_A10.splitlines(keepends=True)
+    if found == expected:
+        return None
+    return "".join(difflib.unified_diff(
+        found, expected, fromfile="found boilerplate", tofile="expected a10 boilerplate"))
+
+
+def is_standard_role(role):
+    return bool(role) and role in STANDARD_ROLE_TEMPLATES
+
+
+def role_template_hash(role):
+    """Hash over the standard template definition only."""
+    if not is_standard_role(role):
+        raise MarkerError(f"no standard role template for role {role!r}")
+    return hashlib.sha256(
+        f"role={role}\ntemplate={TEMPLATE_VERSION}\n"
+        f"{STANDARD_ROLE_TEMPLATES[role]}".encode("utf-8")).hexdigest()
+
+
+def validate_variables(variables):
+    """Return a normalized variables dict (stripped values, fixed key
+    order), or raise MarkerVariablesMissing / MarkerError. Never guesses:
+    every key must be present, non-blank, and single-line."""
+    if not isinstance(variables, dict):
+        raise MarkerError("local variables must be a mapping")
+    missing = [key for key in LOCAL_VARIABLE_KEYS
+               if not str(variables.get(key) or "").strip()]
+    if missing:
+        raise MarkerVariablesMissing(missing)
+    out = {}
+    for key in LOCAL_VARIABLE_KEYS:
+        value = str(variables[key]).strip()
+        if "\n" in value or "\r" in value:
+            raise MarkerError(f"local variable {key!r} must be single-line")
+        out[key] = value
+    # Optional role: absent/blank = legacy (no role template); present
+    # must be single-line. Standard vs custom is decided by callers
+    # (patch_file skips custom roles; see is_standard_role).
+    role = str(variables.get("role") or "").strip()
+    if role:
+        if "\n" in role or "\r" in role:
+            raise MarkerError("role must be single-line")
+        out["role"] = role
+    return out
+
+
+def canonical_body(variables):
+    """The exact body text hashed and written between the markers."""
+    variables = validate_variables(variables)
+    lines = [INJECTION_TEXT, TRIGGER_TEXT, PROCEDURE_TEXT]
+    if variables.get("role"):
+        if not is_standard_role(variables["role"]):
+            raise MarkerError(
+                f"role {variables['role']!r} is custom: no standard template "
+                "for this Kranial version (veteran extension only)")
+        lines.append(
+            f"Role template (standard, role={variables['role']}, "
+            f"template={TEMPLATE_VERSION}):")
+        lines.append(STANDARD_ROLE_TEMPLATES[variables["role"]])
+    lines.append("Kranial local variables (pinned, version=1):")
+    lines += [f"- {key}: {variables[key]}" for key in LOCAL_VARIABLE_KEYS]
+    return "\n".join(lines)
+
+
+def body_hash(body):
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def render_block(variables):
+    """Full managed block as bytes (no trailing newline).
+
+    Start line is ``version=1 hash=…`` for legacy blocks, or
+    ``version=1 role=<standard> template=1 template_hash=… hash=…``
+    when a standard role is pinned. Field order is fixed; the parser
+    accepts both shapes and nothing else."""
+    body = canonical_body(variables)
+    fields = [f"version={MARKER_VERSION}"]
+    if variables.get("role"):
+        fields.append(f"role={variables['role']}")
+        fields.append(f"template={TEMPLATE_VERSION}")
+        fields.append(f"template_hash={role_template_hash(variables['role'])}")
+    fields.append(f"hash={body_hash(body)}")
+    start = "<!-- #kranial:start " + " ".join(fields) + " -->"
+    return f"{start}\n{body}\n{END_MARKER}".encode("utf-8")
+
+
+def _line_spans(data, prefix_bytes):
+    """(line_start, line_end_without_newline, line_end_with_newline) for
+    every line whose first bytes match prefix_bytes."""
+    spans = []
+    pos = 0
+    while pos <= len(data):
+        nl = data.find(b"\n", pos)
+        end = len(data) if nl < 0 else nl
+        line = data[pos:end]
+        if line.startswith(prefix_bytes):
+            spans.append((pos, end, end + 1 if nl >= 0 else end))
+        if nl < 0:
+            break
+        pos = nl + 1
+    return spans
+
+
+def parse_block(data):
+    """Parse the managed block in ``data`` (bytes).
+
+    Returns None when no marker line exists. Otherwise a dict with
+    ``version``, ``hash``, ``body``, ``segment_start``/``segment_end``
+    (segment_end includes the end-marker line's terminator). Raises
+    MarkerError for duplicate, missing-end, misordered, malformed,
+    unsupported-version, non-UTF-8 or hash-mismatched blocks.
+    """
+    starts = _line_spans(data, b"<!-- #kranial:start")
+    ends = _line_spans(data, b"<!-- #kranial:end")
+    if not starts and not ends:
+        return None
+    if len(starts) > 1 or len(ends) > 1:
+        raise MarkerError(
+            "duplicate #kranial markers: "
+            f"{len(starts)} start line(s), {len(ends)} end line(s) — inspect by hand, no write")
+    if not starts:
+        raise MarkerError("malformed #kranial block: end marker without start — inspect by hand, no write")
+    if not ends:
+        raise MarkerError("missing #kranial end marker — inspect by hand, no write")
+    s_start, s_content_end, s_next = starts[0]
+    e_start, e_content_end, e_next = ends[0]
+    if e_start <= s_start:
+        raise MarkerError("malformed #kranial block: end marker before start marker — inspect by hand, no write")
+    start_line = data[s_start:s_content_end].decode("utf-8", errors="replace").rstrip("\r")
+    end_line = data[e_start:e_content_end].decode("utf-8", errors="replace").rstrip("\r")
+    # Exact shapes only: legacy (5 tokens) or role-extended (9 tokens)
+    # in fixed field order. Anything else is malformed, never guessed.
+    parts = start_line.split()
+    fields = {}
+    if len(parts) in (5, 8) and parts[0] == "<!--" and parts[1] == "#kranial:start" and parts[-1] == "-->":
+        for token in parts[2:-1]:
+            key, sep, value = token.partition("=")
+            if not sep or not key or not value or key in fields:
+                fields = {}
+                break
+            fields[key] = value
+    expected = ["version", "hash"] if len(parts) == 5 else \
+        ["version", "role", "template", "template_hash", "hash"]
+    if not fields or list(fields) != expected:
+        raise MarkerError(f"malformed #kranial start marker: {start_line!r} — no write")
+    version_text, hash_text = fields["version"], fields["hash"]
+    if not version_text.isdigit() or len(hash_text) != 64 or any(c not in "0123456789abcdef" for c in hash_text):
+        raise MarkerError(f"malformed #kranial start marker: {start_line!r} — no write")
+    if int(version_text) != MARKER_VERSION:
+        raise MarkerError(f"unsupported #kranial version={version_text} (expected {MARKER_VERSION}) — no write")
+    role = fields.get("role")
+    template_version = None
+    template_hash = None
+    if role is not None:
+        if not role or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in role):
+            raise MarkerError(f"malformed #kranial start marker role: {start_line!r} — no write")
+        if not fields["template"].isdigit() or int(fields["template"]) != TEMPLATE_VERSION:
+            raise MarkerError(f"unsupported #kranial template={fields['template']} (expected {TEMPLATE_VERSION}) — no write")
+        if len(fields["template_hash"]) != 64 or any(c not in "0123456789abcdef" for c in fields["template_hash"]):
+            raise MarkerError(f"malformed #kranial start marker template_hash: {start_line!r} — no write")
+        template_version, template_hash = int(fields["template"]), fields["template_hash"]
+        if is_standard_role(role) and template_hash != role_template_hash(role):
+            raise MarkerError(f"malformed #kranial block: template_hash mismatch for standard role {role!r} — no write")
+    if end_line.rstrip("\r") != END_MARKER:
+        raise MarkerError(f"malformed #kranial end marker: {end_line!r} — no write")
+    try:
+        body = data[s_next:e_start].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MarkerError(f"malformed #kranial block body (not UTF-8): {exc} — no write") from exc
+    # Hash is over the LF-canonical body: a file edited with CRLF line
+    # endings still verifies, and only its line endings differ.
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    if body.endswith("\n"):
+        body = body[:-1]
+    computed = body_hash(body)
+    if computed != hash_text:
+        raise MarkerError(
+            f"malformed #kranial block: declared hash {hash_text} != recomputed {computed} — no write")
+    return {"version": int(version_text), "hash": hash_text, "body": body,
+            "role": role, "template_version": template_version,
+            "template_hash": template_hash,
+            "segment_start": s_start, "segment_end": e_next,
+            "had_terminator": e_next > e_content_end}
+
+
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_backup(path, backup_dir=None):
+    backup_dir = Path(backup_dir) if backup_dir else Path(path).parent
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(_SGT).strftime("%Y%m%d-%H%M%S")
+    candidate = backup_dir / f"{Path(path).name}.kranial-backup.{stamp}"
+    counter = 1
+    while candidate.exists():
+        candidate = backup_dir / f"{Path(path).name}.kranial-backup.{stamp}-{counter}"
+        counter += 1
+    shutil.copyfile(path, candidate)
+    return candidate
+
+
+def _diff(old_bytes, new_bytes, name):
+    try:
+        old = old_bytes.decode("utf-8").splitlines(keepends=True)
+        new = new_bytes.decode("utf-8").splitlines(keepends=True)
+    except UnicodeDecodeError:
+        return "(binary or non-UTF-8 content: diff unavailable)"
+    return "".join(difflib.unified_diff(old, new, fromfile=f"{name} (before)",
+                                        tofile=f"{name} (after)"))
+
+
+def migrate_legacy_file(path, variables, dry_run=False, backup_dir=None):
+    """Replace an exact standard legacy a10 boilerplate segment with the
+    current #kranial marker block, preserving all outside bytes.
+
+    Statuses: ``migrated`` / ``dry-run`` (exact match), ``marker-no-op``
+    (current block already present), ``skipped-no-boilerplate``,
+    ``skipped-modified``, ``skipped-custom``, ``skipped-undefined``
+    (no write, diff/reason included). Missing/ambiguous variables
+    refuse via MarkerVariablesMissing; duplicate segments raise
+    MarkerError. Writes are backup-first and verified, restoring the
+    backup on failure."""
+    variables = validate_variables(variables)
+    path = Path(path)
+    role = variables.get("role")
+    if role and not is_standard_role(role):
+        return {"status": "skipped-custom", "path": str(path), "dry_run": dry_run,
+                "version": MARKER_VERSION, "hash": None, "role": role,
+                "reason": f"skipped: role {role!r} is custom "
+                          "(no standard role template for this Kranial version) "
+                          "\u2014 custom role/injection preserved, no write",
+                "pre_sha256": _sha256_bytes(path.read_bytes()) if path.is_file() else None,
+                "post_sha256": _sha256_bytes(path.read_bytes()) if path.is_file() else None,
+                "changed": False}
+    if not path.is_file():
+        raise MarkerError(f"target file not found: {path} \u2014 no write (create it first, or fix target_path)")
+    data = path.read_bytes()
+    pre_sha = _sha256_bytes(data)
+    parsed = parse_block(data)
+    if parsed is not None:
+        if not role:
+            return {"status": "skipped-undefined", "path": str(path), "dry_run": dry_run,
+                    "version": MARKER_VERSION, "hash": parsed["hash"], "role": None,
+                    "reason": "skipped: role undefined \u2014 existing block preserved, no write",
+                    "pre_sha256": pre_sha, "post_sha256": pre_sha, "changed": False}
+        result = patch_file(path, variables, dry_run=dry_run, backup_dir=backup_dir)
+        if result.get("status") == "no-op":
+            result["status"] = "marker-no-op"
+        return result
+    if not role:
+        return {"status": "skipped-undefined", "path": str(path), "dry_run": dry_run,
+                "version": MARKER_VERSION, "hash": None, "role": None,
+                "reason": "skipped: role undefined (no standard role template for "
+                          "this Kranial version) \u2014 custom role/injection preserved, no write",
+                "pre_sha256": pre_sha, "post_sha256": pre_sha, "changed": False}
+    desired_body = canonical_body(variables)
+    desired_hash = body_hash(desired_body)
+    block = render_block(variables)
+    hit = _find_legacy_segment(data)
+    if hit is None:
+        near = _nearest_legacy_diff(data)
+        if near is not None:
+            return {"status": "skipped-modified", "path": str(path), "dry_run": dry_run,
+                    "version": MARKER_VERSION, "hash": None, "role": role,
+                    "reason": "skipped: legacy boilerplate present but modified \u2014 "
+                              "no exact standard variant, no write",
+                    "diff": near, "pre_sha256": pre_sha, "post_sha256": pre_sha,
+                    "changed": False}
+        new_data = data + (b"\n" if data.endswith(b"\n") else b"\n\n") + block + b"\n" \
+            if data else block + b"\n"
+        return {"status": "skipped-no-boilerplate", "path": str(path), "dry_run": dry_run,
+                "version": MARKER_VERSION, "hash": None, "role": role,
+                "reason": "skipped: no standard legacy boilerplate found \u2014 "
+                          "no write (preview diff only)",
+                "diff": _diff(data, new_data, path.name),
+                "pre_sha256": pre_sha, "post_sha256": pre_sha, "changed": False}
+    variant, start, end = hit
+    terminator = data[end-2:end] if data[end-2:end] == b"\r\n" else (
+        b"\n" if end > start and data[end-1:end] == b"\n" else b"")
+    new_data = data[:start] + block + terminator + data[end:]
+    result = {"status": "dry-run" if dry_run else "migrated", "path": str(path),
+              "dry_run": dry_run, "version": MARKER_VERSION, "hash": desired_hash,
+              "role": role, "template_version": TEMPLATE_VERSION,
+              "template_hash": role_template_hash(role),
+              "legacy_variant": variant["id"],
+              "pre_sha256": pre_sha, "post_sha256": _sha256_bytes(new_data),
+              "changed": not dry_run}
+    if dry_run:
+        result["diff"] = _diff(data, new_data, path.name)
+        return result
+    backup = _make_backup(path, backup_dir)
+    result["backup"] = str(backup)
+    try:
+        path.write_bytes(new_data)
+        check = parse_block(path.read_bytes())
+        if not check or check["hash"] != desired_hash or check["body"] != desired_body:
+            raise MarkerError("post-write verification failed: migrated block not current")
+        after = path.read_bytes()
+        if after[:start] != data[:start] or after[len(after) - (len(data) - end):] != data[end:]:
+            raise MarkerError("post-write verification failed: outside bytes changed")
+    except Exception as exc:
+        shutil.copyfile(backup, path)
+        result.update(status="failed-restored", changed=False, error=str(exc))
+        return result
+    return result
+
+
+def patch_file(path, variables, dry_run=False, backup_dir=None):
+    """Inject, replace or confirm the managed block in ``path``.
+
+    Returns a result dict. Dry-run and refusal write nothing (and make
+    no backup). A current block is a no-op with no write."""
+    variables = validate_variables(variables)
+    path = Path(path)
+    # Standardized rollout: a custom/undefined role never overwrites a
+    # custom role/injection. Skip before touching the file at all.
+    if variables.get("role") and not is_standard_role(variables["role"]):
+        return {"status": "skipped-custom", "path": str(path), "dry_run": dry_run,
+                "version": MARKER_VERSION, "hash": None, "role": variables["role"],
+                "reason": f"skipped: role {variables['role']!r} is custom "
+                          "(no standard role template for this Kranial version) "
+                          "— custom role/injection preserved, no write",
+                "pre_sha256": _sha256_bytes(path.read_bytes()) if path.is_file() else None,
+                "post_sha256": _sha256_bytes(path.read_bytes()) if path.is_file() else None,
+                "changed": False}
+    if not path.is_file():
+        raise MarkerError(f"target file not found: {path} — no write (create it first, or fix target_path)")
+    data = path.read_bytes()
+    parsed = parse_block(data)  # raises MarkerError, no write
+    desired_body = canonical_body(variables)
+    desired_hash = body_hash(desired_body)
+    block = render_block(variables)
+    pre_sha = _sha256_bytes(data)
+    if parsed and parsed["body"] == desired_body and parsed["hash"] == desired_hash \
+            and parsed.get("role") == variables.get("role") \
+            and parsed.get("template_hash") == (role_template_hash(variables["role"]) if variables.get("role") else None):
+        return {"status": "no-op", "path": str(path), "dry_run": dry_run,
+                "version": MARKER_VERSION, "hash": desired_hash,
+                "role": variables.get("role"),
+                "template_version": TEMPLATE_VERSION if variables.get("role") else None,
+                "template_hash": role_template_hash(variables["role"]) if variables.get("role") else None,
+                "pre_sha256": pre_sha, "post_sha256": pre_sha, "changed": False}
+    if parsed:
+        new_data = data[:parsed["segment_start"]] + block \
+            + (b"\n" if parsed["had_terminator"] else b"") + data[parsed["segment_end"]:]
+        action = "patched"
+    elif variables.get("role") and _find_legacy_segment(data):
+        # Exact standard legacy a10 boilerplate: replace only that
+        # segment (migrate_legacy_file is the status-rich entry).
+        _variant, _start, _end = _find_legacy_segment(data)
+        _term = data[_end-2:_end] if data[_end-2:_end] == b"\r\n" else (
+            b"\n" if _end > _start and data[_end-1:_end] == b"\n" else b"")
+        new_data = data[:_start] + block + _term + data[_end:]
+        action = "migrated"
+    else:
+        if not data:
+            new_data = block + b"\n"
+        elif data.endswith(b"\n\n") or data.endswith(b"\r\n\r\n"):
+            new_data = data + block + b"\n"
+        elif data.endswith(b"\n") or data.endswith(b"\r\n"):
+            new_data = data + b"\n" + block + b"\n"
+        else:
+            new_data = data + b"\n\n" + block + b"\n"
+        action = "injected"
+    result = {"status": "dry-run" if dry_run else action, "path": str(path),
+              "dry_run": dry_run, "version": MARKER_VERSION, "hash": desired_hash,
+              "role": variables.get("role"),
+              "template_version": TEMPLATE_VERSION if variables.get("role") else None,
+              "template_hash": role_template_hash(variables["role"]) if variables.get("role") else None,
+              "pre_sha256": pre_sha, "post_sha256": _sha256_bytes(new_data),
+              "changed": not dry_run}
+    if dry_run:
+        result["diff"] = _diff(data, new_data, path.name)
+        return result
+    backup = _make_backup(path, backup_dir)
+    result["backup"] = str(backup)
+    try:
+        path.write_bytes(new_data)
+        check = parse_block(path.read_bytes())
+        if not check or check["hash"] != desired_hash or check["body"] != desired_body:
+            raise MarkerError("post-write verification failed: block not current")
+    except Exception as exc:
+        shutil.copyfile(backup, path)
+        result.update(status="failed-restored", changed=False, error=str(exc))
+        return result
+    result["status"] = action
+    return result
+
+
+def remove_file(path, dry_run=False, backup_dir=None, manifest_path=None):
+    """Remove exactly the managed block, leaving all other bytes.
+
+    No marker -> ``not-injected`` (no write). Malformed/duplicate/
+    missing-end -> MarkerError (no write). On a real removal writes a
+    JSON manifest (default: ``<name>.kranial-uninstall-manifest.json``
+    next to the file) recording pre/post hashes, backup and removed
+    version/hash. The database is untouched by this function."""
+    path = Path(path)
+    if not path.is_file():
+        raise MarkerError(f"target file not found: {path} — no write")
+    data = path.read_bytes()
+    parsed = parse_block(data)  # raises MarkerError, no write
+    pre_sha = _sha256_bytes(data)
+    if parsed is None:
+        return {"status": "not-injected", "path": str(path), "dry_run": dry_run,
+                "pre_sha256": pre_sha, "post_sha256": pre_sha, "changed": False}
+    before, after = data[:parsed["segment_start"]], data[parsed["segment_end"]:]
+    if not after.strip() and (before.endswith(b"\n\n") or before.endswith(b"\r\n\r\n")):
+        # The block was appended behind a blank separator line: strip
+        # exactly one separator newline so the original tail returns.
+        before = before[:-2] if before.endswith(b"\r\n\r\n") else before[:-1]
+    new_data = before + after
+    manifest = {"path": str(path), "version": parsed["version"], "hash": parsed["hash"],
+                "role": parsed.get("role"), "template_version": parsed.get("template_version"),
+                "template_hash": parsed.get("template_hash"),
+                "pre_sha256": pre_sha, "post_sha256": _sha256_bytes(new_data),
+                "removed_at": datetime.now(_SGT).isoformat(timespec="seconds")}
+    result = {"status": "dry-run" if dry_run else "removed", "path": str(path),
+              "dry_run": dry_run, "version": parsed["version"], "hash": parsed["hash"],
+              "role": parsed.get("role"), "template_version": parsed.get("template_version"),
+              "template_hash": parsed.get("template_hash"),
+              "pre_sha256": pre_sha, "post_sha256": _sha256_bytes(new_data),
+              "changed": not dry_run, "manifest": manifest}
+    if dry_run:
+        result["diff"] = _diff(data, new_data, path.name)
+        return result
+    backup = _make_backup(path, backup_dir)
+    result["backup"] = str(backup)
+    manifest = dict(manifest, backup=str(backup))
+    result["manifest"] = manifest
+    try:
+        path.write_bytes(new_data)
+        if parse_block(path.read_bytes()) is not None:
+            raise MarkerError("post-write verification failed: block still present")
+    except Exception as exc:
+        shutil.copyfile(backup, path)
+        result.update(status="failed-restored", changed=False, error=str(exc))
+        return result
+    manifest_path = Path(manifest_path) if manifest_path else \
+        path.with_name(f"{path.name}.kranial-uninstall-manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    result["manifest_path"] = str(manifest_path)
+    return result

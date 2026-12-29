@@ -32,11 +32,23 @@ from pathlib import Path
 LAYER_NAMES = ("harness", "runtime", "endpoint", "engine", "model")
 MARKER_START = "<!-- kranial-seat-block:v1 -->"
 MARKER_END = "<!-- /kranial-seat-block:v1 -->"
-# Verbatim from D:/Agents/Shared/jobs/2026-12-26/T-KRANIAL-SOUL-SETUP/SOUL_BLOCK.md
+# Injection + fresh-chat trigger pinned by T-KRANIAL-RELEASE-PREP;
+# procedure line from T-KRANIAL-SOUL-SETUP.
 SOUL_BLOCK = (
-    "Kranial: on every ticket, claim your lease first, checkpoint state before "
-    "any long step or context compaction, record evidence with hash, and stop "
-    "at the named gate — a claim or checkpoint without its hash is not done.\n"
+    "Kranial: on every ticket, claim your lease first, then check the ticket "
+    "packet and original instructions. Preflight feasibility against context "
+    "and tools; if the ticket cannot fit or tools are missing, stop before "
+    "work and ask to re-scope or issue better tools. If explicitly resuming, "
+    "continue from the last checkpoint hash and next step. If fresh, checkpoint "
+    "after every completed step, record evidence with hash, continue "
+    "immediately, and stop only at the named gate or deliverable. Retrieve "
+    "checkpoints in bounded pages; never dump the whole ticket or DB into "
+    "context.\n"
+    "Fresh chat: if the user's whole message is only a short resume intent "
+    "with no other task content, treat it as dropped-ticket resume only if "
+    "exactly one open, not live-leased ticket exists for this seat; if "
+    "multiple, list and ask; if none, ask what to continue; if lease is live "
+    "elsewhere, warn before reclaiming.\n"
     "Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo "
     "(kranial-dev/kranial, main) before your first claim — lifecycle commands, "
     "checkpoint minimum, evidence/gate/close, contention, resume drill. "

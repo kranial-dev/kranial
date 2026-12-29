@@ -147,15 +147,23 @@ fails, fix that step before continuing — do not skip ahead.
 ### Inject the Soul pointer (do this first)
 
 Kranial only works if every worker seat knows the lifecycle before it
-starts. Paste these exact two lines into each seat's **Soul** — its
+starts. Paste these exact three lines into each seat's **Soul** — its
 standing instructions / `SOUL.md` / agent-profile instructions, above
 any role blocks — before assigning it a ticket. They are the Soul
 pointer pinned in `KRANIAL_SEAT_GUIDE.md` §Soul pointer:
 
 ```text
-Kranial: on every ticket, claim your lease first, checkpoint state before any long step or context compaction, record evidence with hash, and stop at the named gate — a claim or checkpoint without its hash is not done.
+Kranial: on every ticket, claim your lease first, then check the ticket packet and original instructions. Preflight feasibility against context and tools; if the ticket cannot fit or tools are missing, stop before work and ask to re-scope or issue better tools. If explicitly resuming, continue from the last checkpoint hash and next step. If fresh, checkpoint after every completed step, record evidence with hash, continue immediately, and stop only at the named gate or deliverable. Retrieve checkpoints in bounded pages; never dump the whole ticket or DB into context.
+Fresh chat: if the user's whole message is only a short resume intent with no other task content, treat it as dropped-ticket resume only if exactly one open, not live-leased ticket exists for this seat; if multiple, list and ask; if none, ask what to continue; if lease is live elsewhere, warn before reclaiming.
 Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.
 ```
+
+Store the ticket's original instructions at creation (`add-ticket
+--instructions …` / `--instructions-file …`); they are surfaced, bounded
+and paged, only on explicit resume — `resume --reason
+fresh|compaction|dropped-ticket|explicit` — and checkpoints are read back
+in bounded pages with `ticket checkpoints --ticket … [--limit N]
+[--offset N]`. See `KRANIAL_SEAT_GUIDE.md` §5.1–5.2.
 
 Then add role-specific Soul blocks for the roles a seat holds, from
 the CLI (paste-ready; full contracts in `kranial/ROLES.md`):
@@ -169,6 +177,51 @@ python -m kranial roles show --role gatekeeper  # human final gate
 
 Novices wearing all roles as passes on one seat paste all four blocks
 into that one seat's Soul, with the two pointer lines above them.
+
+### Deterministic marker patcher (registered seats)
+
+Instead of hand-pasting, a registered seat carries one managed block in
+its `Souls.md` or `AGENTS.md`:
+
+```text
+<!-- #kranial:start version=1 [role=<standard> template=1 template_hash=<sha256>] hash=<sha256> -->
+<injection + fresh-chat trigger + procedure [+ standard role template] + pinned local variables>
+<!-- #kranial:end -->
+```
+
+Standardized rollout updates only the standard role templates for
+this Kranial version (`decomposer`, `worker`, `inspector`,
+`gatekeeper`, `router`; `template=1`, start line carries
+`role=`/`template=`/`template_hash=`). A seat with an undefined or
+custom role is skipped untouched (`skipped-undefined` /
+`skipped-custom`): custom role/injection is a veteran extension,
+preserved byte-for-byte. The hash (version 1) is deterministic:
+SHA-256 of the canonical body only — the pinned lines, the standard
+role template when pinned, plus the local variables `db_path`,
+`cli_invocation`, `holder`, `seat_id`, `target_path` in fixed order.
+Register and auto-inject with `marker setup --seat-id … --path …
+--kranial-db … --cli-invocation … --role <standard> --confirm`: it
+injects only when every local variable is present exactly; a missing
+variable refuses, naming the gap and the setup step, with no guess.
+Updates use
+`marker patch --seat-id …` (registered seats only; an explicit
+`--path` needs `--confirm` or `--dry-run`) and replace only the
+managed block, preserving all outside bytes. Duplicate, missing-end
+or malformed blocks refuse with no write; a current block is a no-op.
+`--dry-run` shows a diff and writes nothing; real writes are
+backup-first and verified. `marker migrate` converts an exact
+standard legacy a10 boilerplate segment (marker-delimited or plain
+two-line paste, or the release-prep three-line form) into the
+current block, replacing only that segment; a modified, absent, or
+custom/undefined boilerplate is skipped with a diff and no write
+(`skipped-modified` / `skipped-no-boilerplate` / `skipped-custom` /
+`skipped-undefined`). The gatekeeper template's consult mode is
+standard, read-only text in the template itself (no custom overlay):
+`template_hash` covers the template definition only, the body hash
+covers the full canonical body including pinned variables.
+`marker uninstall` removes exactly the
+block (backup + JSON manifest), leaving user content, the registry
+row, and the database. See `KRANIAL_SEAT_GUIDE.md` §7.
 
 Install, then scaffold with `setup` (below). A real
 `setup --dry-run` on a fresh home prints the scaffold plan, then the
@@ -251,14 +304,15 @@ python kranial.py close --ticket T-EXAMPLE-1 --holder alice --outcome PASS
 python kranial.py precedents "lease"
 ```
 
-#### Checkpoint at ~75%, resume after compaction
+#### Checkpoint after every completed step, resume after compaction
 
 The snippet above is one pass through the agent loop. Wrap every pass
-in it with a checkpoint discipline keyed to context, not to wall-clock:
+in it with a checkpoint discipline keyed to completed steps, not to
+wall-clock or context percentage (models cannot see context %):
 
-- **Checkpoint at ~75% context.** When a session reaches roughly 75%
-  of its context window — or before any long step, generation, test
-  suite, or scheduled compaction — re-run step 6 with
+- **Checkpoint after every completed step.** After generation,
+  extraction, a bake, a test suite, or any other completed step —
+  never mid-step and never before compaction — re-run step 6 with
   `--require-lease`, recording the next gated step, inputs, outputs
   so far, lease expiry, acceptance check, and what must remain
   unchanged. The checkpoint prints its seq and full 64-char sha256; a

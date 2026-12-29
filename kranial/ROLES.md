@@ -64,8 +64,8 @@ python kranial.py roles topology --mode novice
 # 6. First ticket: scaffold + lint until ok:true.
 python kranial.py ticket schema > ticket.txt   # fill in the fields
 python kranial.py ticket lint --file ticket.txt
-# 7. Run it: add-ticket -> claim -> checkpoint --require-lease (before
-#    every long step / compaction) -> evidence add -> gate REVIEWER ->
+# 7. Run it: add-ticket -> claim -> checkpoint --require-lease (after
+#    every completed step; never mid-step, never before compaction) -> evidence add -> gate REVIEWER ->
 #    stop at the human final gate.
 ```
 
