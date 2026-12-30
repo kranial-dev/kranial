@@ -27,6 +27,9 @@ else $KRANIAL_PROJECT_DB (adopt an existing DB, e.g.
     python kranial.py gatekeeper rename --name <name>  # on the fly, history unchanged
     python kranial.py precedents "<fts5 query>"
     python kranial.py detect [--json]
+    python kranial.py project setup --home DIR [--name NAME]
+    python kranial.py project run --home DIR -- <command...>
+    python kranial.py project env --home DIR
     python kranial.py setup [--home DIR] [--force] [--dry-run]
     python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
     python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run]
@@ -3103,6 +3106,65 @@ def cmd_close(args):
           f"checkpoint seq={seq} sha256={digest} fence={fence} lease released")
 
 
+# Checkpoint policy (no schema change): the worker chooses the level at
+# preflight, after inspecting the work; it lives in the checkpoint state
+# itself (`policy`, or --policy), never in a new column. Absent policy =
+# "standard"; uncertain also defaults to "standard". Record the choice
+# and its reason (`policy`, `policy_reason`) in the first checkpoint.
+#   light    - trivial/short: checkpoint only at end / milestones
+#              (`milestone: true` or stage "done"); evidence optional.
+#   batch    - large but non-critical, many micro-steps: record several
+#              completed micro-steps per checkpoint (state `steps` or
+#              --batch-steps); evidence only when worth proving.
+#   standard - important/precise/risky/irreversible/handoff-likely:
+#              checkpoint each completed step; --evidence-file only when
+#              a completed step produced an artifact worth proving.
+POLICY_LEVELS = ("light", "batch", "standard")
+DEFAULT_POLICY = "standard"
+
+
+def normalize_policy(value):
+    """Return the canonical policy level, or raise ValueError."""
+    if not isinstance(value, str) or value.strip().lower() not in POLICY_LEVELS:
+        raise ValueError(f"invalid policy {value!r}: expected one of "
+                         f"{', '.join(POLICY_LEVELS)}")
+    return value.strip().lower()
+
+
+def validate_policy(value):
+    """Public alias for normalize_policy (tests / callers)."""
+    return normalize_policy(value)
+
+
+def validate_batch_steps(steps):
+    """Validate completed micro-step records for one atomic checkpoint.
+
+    Every record must be a completed step only (never mid-step): a
+    dict with a non-empty string `id` and `status == "done"`.
+    Duplicate ids are rejected. Returns a defensive copy, in order."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("batch steps must be a non-empty JSON array of "
+                         "completed step records")
+    seen = []
+    out = []
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise ValueError(f"batch step {i}: expected an object with "
+                             f"'id' and 'status', got {type(step).__name__}")
+        sid = step.get("id")
+        if not isinstance(sid, str) or not sid.strip():
+            raise ValueError(f"batch step {i}: missing non-empty string 'id'")
+        if sid in seen:
+            raise ValueError(f"batch step {i}: duplicate id {sid!r}")
+        if step.get("status") != "done":
+            raise ValueError(f"batch step {sid!r}: status must be 'done' "
+                             f"(completed steps only, never mid-step), "
+                             f"got {step.get('status')!r}")
+        seen.append(sid)
+        out.append(dict(step))
+    return out
+
+
 def cmd_checkpoint(args):
     args.holder = _resolve_holder(args)
     if bool(args.state_file) == bool(args.state_json):
@@ -3113,26 +3175,166 @@ def cmd_checkpoint(args):
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"error: state is not JSON: {exc}")
+    # Worker-chosen policy + batched micro-steps: validate policy and
+    # every completed step before opening the DB, so a bad policy or
+    # a mid-step record writes nothing. Batch steps merge into the
+    # state under `steps` and are hashed with it by _write_checkpoint.
+    batch_steps = None
+    _batch_src = [getattr(args, "batch_steps_file", None),
+                  getattr(args, "batch_steps_json", None)]
+    if bool(_batch_src[0]) == bool(_batch_src[1]):
+        if _batch_src[0] or _batch_src[1]:
+            raise SystemExit("error: exactly one of --batch-steps-file / "
+                             "--batch-steps-json is required")
+    else:
+        try:
+            _raw_steps = (Path(_batch_src[0]).read_text(encoding="utf-8")
+                          if _batch_src[0] else _batch_src[1])
+            batch_steps = validate_batch_steps(json.loads(_raw_steps))
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"error: batch steps are not JSON: {exc}")
+        except OSError as exc:
+            raise SystemExit(f"error: --batch-steps-file: {exc}")
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}")
+    if not isinstance(parsed, dict) and batch_steps is not None:
+        raise SystemExit("error: --batch-steps requires a JSON object "
+                         "state (to record `steps` and the next `stage`)")
+    steps_in_state = None
+    policy = DEFAULT_POLICY
+    if isinstance(parsed, dict):
+        _cli_policy = getattr(args, "policy", None)
+        if "policy" in parsed and _cli_policy is not None:
+            try:
+                if normalize_policy(parsed["policy"]) != normalize_policy(_cli_policy):
+                    raise SystemExit("error: --policy and state 'policy' "
+                                     "disagree; use one")
+            except ValueError as exc:
+                raise SystemExit(f"error: {exc}")
+        _raw_policy = _cli_policy if _cli_policy is not None else parsed.get("policy")
+        if _raw_policy is not None:
+            try:
+                policy = normalize_policy(_raw_policy)
+            except ValueError as exc:
+                raise SystemExit(f"error: {exc}")
+            parsed = dict(parsed, policy=policy)
+        steps_in_state = batch_steps
+        if batch_steps is not None and "steps" in parsed:
+            raise SystemExit("error: --batch-steps and state 'steps' both "
+                             "given; use one source for completed steps")
+        if batch_steps is not None:
+            parsed = dict(parsed, steps=batch_steps)
+        elif "steps" in parsed:
+            try:
+                steps_in_state = validate_batch_steps(parsed["steps"])
+            except ValueError as exc:
+                raise SystemExit(f"error: {exc}")
+            parsed = dict(parsed, steps=steps_in_state)
+        if policy == "light" and not (parsed.get("milestone") is True
+                                       or parsed.get("stage") == "done"):
+            raise SystemExit("error: policy 'light' checkpoints only at "
+                             "end/milestones: set \"milestone\": true or "
+                             "\"stage\": \"done\"")
+        if "policy_reason" in parsed:
+            _reason = parsed["policy_reason"]
+            if not isinstance(_reason, str) or not _reason.strip():
+                raise SystemExit("error: 'policy_reason' must be a "
+                                 "non-empty string when given")
+            parsed = dict(parsed, policy_reason=_reason.strip())
+        if policy == "batch" and not steps_in_state:
+            raise SystemExit("error: policy 'batch' requires completed "
+                             "steps (state 'steps' or --batch-steps)")
+        if (batch_steps is not None or policy != DEFAULT_POLICY) and not parsed.get("stage"):
+            # Resume must stay unambiguous: the next step is `stage`.
+            raise SystemExit("error: policy/batch checkpoint requires "
+                             "'stage' naming the next step (resume next_step)")
+    # One-call form: hash every --evidence-file before opening the DB,
+    # so a missing file is a clean error with no checkpoint/evidence
+    # row written. Hashes are computed from the file bytes only.
+    evidence_files = list(getattr(args, "evidence_file", None) or [])
+    evidence_kind = getattr(args, "evidence_kind", None) or "report"
+    if evidence_files and evidence_kind not in (
+            "raw", "extract", "atlas", "qa-capture", "report", "log", "meta"):
+        raise SystemExit(f"error: --evidence-kind {evidence_kind!r} not in "
+                         "raw, extract, atlas, qa-capture, report, log, meta")
+    evidence = []
+    for ev_path in evidence_files:
+        path = Path(ev_path)
+        if not path.is_file():
+            raise SystemExit(f"error: evidence path is not a file: {ev_path}")
+        evidence.append({"path": ev_path, "bytes": path.stat().st_size,
+                         "sha256": _sha256_file(path), "kind": evidence_kind})
+    at = datetime.now(SGT)
+    renewed_expires = None
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
-        if _has_table(conn, "lease"):
-            # Fence boundary (v10, tightened): whenever a lease table
-            # exists, always validate. An active fenced lease (>0)
-            # requires the matching --fence even on a plain checkpoint;
-            # fence 0 is preserved only where there is no lease or
-            # the lease is a pre-v10 legacy fence-0 lease.
-            fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None),
-                                    holder=args.holder,
-                                    check_holder=bool(args.require_lease
-                                                      or getattr(args, "fence", None) is not None),
-                                    require_lease=args.require_lease)
-        else:
-            fence = 0
-        seq, digest = _write_checkpoint(conn, args.ticket, args.holder, parsed,
-                                        seq=args.seq, fence=fence)
-        conn.commit()
-    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest} fence={fence}")
+        try:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if _has_table(conn, "lease"):
+                # Fence boundary (v10, tightened): whenever a lease table
+                # exists, always validate. An active fenced lease (>0)
+                # requires the matching --fence even on a plain checkpoint;
+                # fence 0 is preserved only where there is no lease or
+                # the lease is a pre-v10 legacy fence-0 lease.
+                fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None),
+                                        holder=args.holder,
+                                        check_holder=bool(args.require_lease
+                                                          or getattr(args, "fence", None) is not None),
+                                        require_lease=args.require_lease, at=at)
+            else:
+                fence = 0
+            if evidence:
+                _require_table(conn, "evidence")
+            seq, digest = _write_checkpoint(conn, args.ticket, args.holder, parsed,
+                                            seq=args.seq, fence=fence)
+            if evidence:
+                if _has_column(conn, "evidence", "fence"):
+                    conn.executemany(
+                        "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256,"
+                        " width, height, opaque, bbox, in_repo, committed_sha, fence)"
+                        " VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?)",
+                        [(args.ticket, e["path"], e["kind"], e["bytes"],
+                          e["sha256"], fence) for e in evidence])
+                else:
+                    conn.executemany(
+                        "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256,"
+                        " width, height, opaque, bbox, in_repo, committed_sha)"
+                        " VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL)",
+                        [(args.ticket, e["path"], e["kind"], e["bytes"],
+                          e["sha256"]) for e in evidence])
+                # Heartbeat renewal in the same transaction: only an
+                # unexpired active lease is renewed; fence is preserved.
+                if _has_table(conn, "lease"):
+                    cur = _active_lease(conn, args.ticket)
+                    if cur and datetime.fromisoformat(cur["expires_at"]) > at:
+                        ttl = resolve_setting(
+                            "lease_ttl_seconds", explicit=getattr(args, "ttl_seconds", None),
+                            env_name="KRANIAL_LEASE_TTL_SECONDS",
+                            config=_config_for_args(args), default=900, cast=int)
+                        renewed_expires = _fmt_iso(at + timedelta(seconds=ttl))
+                        conn.execute(
+                            "UPDATE lease SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
+                            (_fmt_iso(at), renewed_expires, cur["id"]))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    if getattr(args, "json", False):
+        print(json.dumps({"ticket": args.ticket, "seq": seq, "sha256": digest,
+                          "fence": fence, "evidence": evidence,
+                          "policy": policy,
+                          "policy_reason": parsed.get("policy_reason") if isinstance(parsed, dict) else None,
+                          "batch_steps": len(steps_in_state or []),
+                          "lease_expires_at": renewed_expires}, ensure_ascii=False))
+        return
+    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest} fence={fence} policy={policy}" + (f" batch_steps={len(steps_in_state)}" if steps_in_state else ""))
+    for e in evidence:
+        print(f"evidence recorded for {args.ticket}: {e['path']} "
+              f"bytes={e['bytes']} sha256={e['sha256']} fence={fence}")
+    if renewed_expires:
+        print(f"heartbeat {args.ticket} for {args.holder} until {renewed_expires}")
 
 
 def cmd_resume(args):
@@ -3216,6 +3418,510 @@ def cmd_resume(args):
                     or ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS,
                     offset=getattr(args, "instructions_offset", 0) or 0)
         print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+PACKET_DEFAULT_MAX_CHARS = 8000
+PACKET_MIN_MAX_CHARS = 256
+
+
+def _packet_next_commands(cli, ticket_id, lease, fence_status):
+    """Exact next-command forms. The holder is the active lease holder
+    when one exists, else a placeholder; the fence is pinned when an
+    active fenced lease exists, else a placeholder from claim."""
+    holder = lease["holder"] if lease else "<holder>"
+    if lease and _lease_fence(lease):
+        fence_part = f" --fence {_lease_fence(lease)}"
+    else:
+        fence_part = " --fence <fence from claim>"
+    return [
+        f"{cli} claim --ticket {ticket_id} --holder {holder}",
+        f"{cli} checkpoint --ticket {ticket_id} --holder {holder} "
+        f"--require-lease{fence_part} --state-file <state.json>",
+        f"{cli} evidence add --ticket {ticket_id} --path <exact path> "
+        f"--kind report{fence_part}",
+        f"{cli} packet --ticket {ticket_id} --json",
+        f"{cli} verify --ticket {ticket_id}",
+    ]
+
+
+def build_packet(conn, ticket_id, *, max_chars=PACKET_DEFAULT_MAX_CHARS,
+                 instructions_limit=None, instructions_offset=0,
+                 db_path=None, cli=None):
+    """Deterministic, bounded ticket packet (no schema change).
+
+    Reuses the ticket row, latest checkpoint, active lease, evidence
+    and gate rows, and _bound_instructions from resume. No timestamps
+    are generated: every value comes from stored rows, so the same DB
+    state renders byte-identical output. Evidence is refs only
+    (path/kind/bytes/sha256), never contents; checkpoints beyond the
+    latest one and history are never included."""
+    max_chars = max(PACKET_MIN_MAX_CHARS, int(max_chars))
+    if not _has_table(conn, "ticket"):
+        raise SystemExit("error: table ticket missing — run migrate first")
+    trow = conn.execute("SELECT * FROM ticket WHERE id = ?",
+                        (ticket_id,)).fetchone()
+    if trow is None:
+        raise SystemExit(f"error: unknown ticket {ticket_id!r} (add-ticket first)")
+    ticket = dict(trow)
+    stored_text = ticket.get("original_instructions") or ""
+    stored_hash = ticket.get("original_instructions_sha256") or ""
+    db_str = str(db_path) if db_path is not None else ""
+    cli_prefix = cli or (f"kranial --db {db_str}" if db_str else "kranial")
+
+    lease = _active_lease(conn, ticket_id) if _has_table(conn, "lease") else None
+    lease_dict = None
+    fence_status = "none"
+    if lease:
+        lease_dict = dict(lease)
+        lease_dict["state"] = ("held" if datetime.fromisoformat(
+            lease["expires_at"]) > datetime.now(SGT) else "expired")
+    checkpoint = None
+    if _has_table(conn, "checkpoint"):
+        row = conn.execute(
+            "SELECT * FROM checkpoint WHERE ticket_id = ? "
+            "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+        if row:
+            try:
+                state = json.loads(row["state_json"])
+            except (ValueError, TypeError):
+                state = {}
+            if not isinstance(state, dict):
+                state = {}
+            cp_fence = int(row["fence"]) if "fence" in row.keys() else 0
+            if lease:
+                fence_status = ("current" if cp_fence == _lease_fence(lease)
+                                else "stale")
+            policy = state.get("policy")
+            if policy not in POLICY_LEVELS:
+                policy = DEFAULT_POLICY
+            conflict, detail = _instructions_conflict(
+                stored_text, stored_hash, state)
+            checkpoint = {
+                "seq": row["seq"], "sha256": row["state_sha256"],
+                "sha256_ok": hashlib.sha256(
+                    row["state_json"].encode("utf-8")).hexdigest()
+                    == row["state_sha256"],
+                "holder": row["holder"], "created_at": row["created_at"],
+                "fence": cp_fence, "next_step": state.get("stage"),
+                "policy": policy,
+                "acceptance_check": state.get("acceptance_check"),
+                "must_remain_unchanged": state.get("must_remain_unchanged"),
+                "conflict": conflict, "conflict_detail": detail,
+            }
+    if lease_dict is not None:
+        lease_dict["fence_status"] = fence_status
+
+    evidence = []
+    if _has_table(conn, "evidence"):
+        for r in conn.execute(
+                "SELECT * FROM evidence WHERE ticket_id = ? ORDER BY id ASC",
+                (ticket_id,)):
+            evidence.append({
+                "id": r["id"], "path": r["path"], "kind": r["kind"],
+                "bytes": r["bytes"], "sha256": r["sha256"],
+                "fence": int(r["fence"]) if "fence" in r.keys() else 0,
+                "in_repo": bool(r["in_repo"]),
+                "committed_sha": r["committed_sha"]})
+    gates = []
+    if _has_table(conn, "ticket_gate"):
+        for r in conn.execute(
+                "SELECT * FROM ticket_gate WHERE ticket_id = ? ORDER BY id ASC",
+                (ticket_id,)):
+            gates.append({
+                "id": r["id"], "gate": r["gate"], "inspector": r["inspector"],
+                "outcome": r["outcome"], "at": r["at"],
+                "verbatim": r["verbatim"],
+                "decision_md_anchor": r["decision_md_anchor"],
+                "fence": int(r["fence"]) if "fence" in r.keys() else 0})
+    named_gate = ticket.get("gate") or "NONE"
+    if named_gate in ("", "NONE"):
+        named_gate = gates[-1]["gate"] if gates else None
+    packet = {
+        "ticket": ticket_id,
+        "assignee": ticket.get("assignee"),
+        "attempt": ticket.get("attempt"),
+        "status": ticket.get("status"),
+        "policy": checkpoint["policy"] if checkpoint else DEFAULT_POLICY,
+        "named_gate": named_gate,
+        "db": db_str or None,
+        "cli": cli_prefix,
+        "max_chars": max_chars,
+        "truncated": False,
+        "instructions": _bound_instructions(
+            stored_text,
+            limit=instructions_limit or ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS,
+            offset=instructions_offset or 0),
+        "latest_checkpoint": checkpoint,
+        "lease": lease_dict,
+        "evidence": evidence,
+        "evidence_total": len(evidence),
+        "evidence_truncated": False,
+        "gates": gates,
+        "gates_total": len(gates),
+        "gates_truncated": False,
+        "next_commands": _packet_next_commands(
+            cli_prefix, ticket_id, lease, fence_status),
+    }
+    # Bound the rendered JSON by shrinking the instructions excerpt,
+    # then dropping evidence/gate refs from the end (newest first in
+    # list order is oldest-first, so pop() drops the newest ref).
+    # Every cut is flagged; hashes/counts stay exact.
+    def _render(p):
+        return json.dumps(p, ensure_ascii=False, indent=2, sort_keys=True)
+    while len(_render(packet)) > max_chars:
+        excerpt = packet["instructions"].get("excerpt") or ""
+        if excerpt:
+            packet["instructions"]["excerpt"] = excerpt[:len(excerpt) // 2]
+            packet["instructions"]["truncated"] = True
+            packet["truncated"] = True
+        elif packet["evidence"]:
+            packet["evidence"].pop()
+            packet["evidence_truncated"] = True
+            packet["truncated"] = True
+        elif packet["gates"]:
+            packet["gates"].pop()
+            packet["gates_truncated"] = True
+            packet["truncated"] = True
+        elif len(packet["next_commands"]) > 1:
+            # Keep claim + checkpoint (the essentials) until only claim
+            # remains; drop verify/evidence first.
+            packet["next_commands"].pop()
+            packet["truncated"] = True
+        else:
+            break
+    return packet
+
+
+def _render_packet_text(packet):
+    lines = [
+        f"packet {packet['ticket']} "
+        f"(truncated: {'yes' if packet['truncated'] else 'no'}, "
+        f"max_chars={packet['max_chars']})",
+        f"ticket: {packet['ticket']}",
+        f"assignee: {packet['assignee']}",
+        f"attempt: {packet['attempt']}  status: {packet['status']}  "
+        f"policy: {packet['policy']}  named_gate: {packet['named_gate']}",
+        f"db: {packet['db']}  cli: {packet['cli']}",
+    ]
+    ins = packet["instructions"]
+    lines.append(
+        f"instructions: present={ins['present']} sha256={ins['sha256']} "
+        f"chars={ins['chars']} truncated={ins['truncated']} "
+        f"offset={ins['offset']} limit={ins['limit']} "
+        f"next_offset={ins['next_offset']}")
+    if ins.get("excerpt"):
+        lines.append(f"instructions excerpt: {ins['excerpt']}")
+    cp = packet["latest_checkpoint"]
+    if cp:
+        lines.append(
+            f"latest_checkpoint: seq={cp['seq']} sha256={cp['sha256']} "
+            f"sha256_ok={cp['sha256_ok']} holder={cp['holder']} "
+            f"fence={cp['fence']} policy={cp['policy']} next_step={cp['next_step']} "
+            f"conflict={cp['conflict']}")
+        if cp.get("acceptance_check"):
+            lines.append(f"acceptance_check: {cp['acceptance_check']}")
+        if cp.get("must_remain_unchanged"):
+            lines.append(f"must_remain_unchanged: {cp['must_remain_unchanged']}")
+    else:
+        lines.append("latest_checkpoint: none")
+    lease = packet["lease"]
+    if lease:
+        lines.append(
+            f"lease: {lease['state']} holder={lease['holder']} "
+            f"fence={lease['fence']} fence_status={lease.get('fence_status')} "
+            f"expires_at={lease['expires_at']}")
+    else:
+        lines.append("lease: none")
+    lines.append(f"evidence ({len(packet['evidence'])}/"
+                 f"{packet['evidence_total']}, "
+                 f"truncated={packet['evidence_truncated']}):")
+    for e in packet["evidence"]:
+        lines.append(f"  - {e['path']} kind={e['kind']} bytes={e['bytes']} "
+                     f"sha256={e['sha256']} fence={e['fence']}")
+    lines.append(f"gates ({len(packet['gates'])}/{packet['gates_total']}, "
+                 f"truncated={packet['gates_truncated']}):")
+    for g in packet["gates"]:
+        lines.append(f"  - {g['gate']} outcome={g['outcome']} "
+                     f"inspector={g['inspector']} at={g['at']} fence={g['fence']}")
+    lines.append("next_commands:")
+    for cmd in packet["next_commands"]:
+        lines.append(f"  $ {cmd}")
+    return "\n".join(lines)
+
+
+def cmd_packet(args):
+    max_chars = getattr(args, "max_chars", None) or PACKET_DEFAULT_MAX_CHARS
+    if int(max_chars) < PACKET_MIN_MAX_CHARS:
+        raise SystemExit(f"error: --max-chars must be >= {PACKET_MIN_MAX_CHARS}, "
+                         f"got {max_chars}")
+    db_path = _resolve_db(args)
+    with db_conn(db_path) as conn:
+        packet = build_packet(
+            conn, args.ticket, max_chars=int(max_chars),
+            instructions_limit=getattr(args, "instructions_limit", None),
+            instructions_offset=getattr(args, "instructions_offset", 0) or 0,
+            db_path=db_path)
+    if getattr(args, "json", False):
+        rendered = json.dumps(packet, ensure_ascii=False, indent=2, sort_keys=True)
+        if len(rendered) + 1 > int(max_chars):  # +1: print()'s newline
+            # Last resort: compact JSON (still valid, same keys/order).
+            packet["truncated"] = True
+            rendered = json.dumps(packet, ensure_ascii=False,
+                                  sort_keys=True, separators=(",", ":"))
+            if len(rendered) + 1 > int(max_chars):
+                rendered = rendered[:max(0, int(max_chars) - 1)]
+        print(rendered)
+        return
+    text = _render_packet_text(packet)
+    if len(text) > int(max_chars):
+        marker = "\n... [packet truncated: use --max-chars to widen]"
+        text = text[:max(0, int(max_chars) - 1 - len(marker))] + marker
+    print(text)
+
+
+VERIFY_DEFAULT_TIMEOUT_SECONDS = 30
+VERIFY_DEFAULT_MAX_OUTPUT = 500
+
+
+def _verify_check(name, ok, detail=None):
+    check = {"name": name, "status": "pass" if ok else "fail"}
+    if not ok and detail is not None:
+        check["detail"] = str(detail)
+    return check
+
+
+def _acceptance_commands(conn, ticket_id):
+    """Recorded acceptance commands only, in a fixed order.
+
+    Sources: the ticket row's `acceptance` column, then the latest
+    checkpoint state's `acceptance_check` (string) or
+    `acceptance_checks` (list of strings). No other field is ever
+    treated as a command — see the trust boundary on build_verify."""
+    commands = []
+    row = conn.execute("SELECT acceptance FROM ticket WHERE id = ?",
+                       (ticket_id,)).fetchone()
+    if row and isinstance(row["acceptance"], str) and row["acceptance"].strip():
+        commands.append(row["acceptance"].strip())
+    if _has_table(conn, "checkpoint"):
+        cp = conn.execute(
+            "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+            "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+        if cp:
+            try:
+                state = json.loads(cp["state_json"])
+            except (ValueError, TypeError):
+                state = {}
+            if isinstance(state, dict):
+                single = state.get("acceptance_check")
+                if isinstance(single, str) and single.strip():
+                    commands.append(single.strip())
+                many = state.get("acceptance_checks")
+                if isinstance(many, list):
+                    for item in many:
+                        if isinstance(item, str) and item.strip():
+                            commands.append(item.strip())
+    seen, unique = set(), []
+    for cmd in commands:
+        if cmd not in seen:
+            seen.add(cmd)
+            unique.append(cmd)
+    return unique
+
+
+def build_verify(conn, ticket_id, *, run_checks=False,
+                 timeout=VERIFY_DEFAULT_TIMEOUT_SECONDS,
+                 max_output=VERIFY_DEFAULT_MAX_OUTPUT):
+    """Deterministic, read-only ticket verification (no schema change).
+
+    Re-hashes every evidence file against its recorded bytes/sha256,
+    re-checks the checkpoint seq chain and every stored state hash,
+    sanity-checks lease/fence state against the fence high-water mark,
+    requires at least one gate row, and (with --run-checks) runs only
+    commands explicitly recorded as acceptance checks.
+
+    Trust boundary: acceptance commands come solely from
+    ticket.acceptance and the latest checkpoint state's
+    acceptance_check / acceptance_checks — never from evidence paths,
+    summaries, instructions, or any other untrusted field. They run
+    via the shell in the caller's working directory, so only record
+    commands from sources already trusted to write the ticket row or
+    the latest checkpoint. Without --run-checks nothing is executed.
+    Writes nothing: verify never mutates the DB or the lease."""
+    if int(timeout) < 1:
+        raise SystemExit(f"error: --timeout must be >= 1, got {timeout}")
+    if int(max_output) < 0:
+        raise SystemExit(f"error: --max-output must be >= 0, got {max_output}")
+    checks = []
+    trow = conn.execute("SELECT * FROM ticket WHERE id = ?",
+                        (ticket_id,)).fetchone() if _has_table(conn, "ticket") else None
+    if trow is None:
+        checks.append(_verify_check("ticket", False,
+                                    f"unknown ticket {ticket_id!r} (add-ticket first)"))
+        return {"ticket": ticket_id, "ok": False, "checks": checks}
+    checks.append(_verify_check("ticket", True))
+
+    if _has_table(conn, "evidence"):
+        rows = conn.execute(
+            "SELECT * FROM evidence WHERE ticket_id = ? ORDER BY id ASC",
+            (ticket_id,)).fetchall()
+        if not rows:
+            checks.append(_verify_check("evidence", False, "no evidence recorded"))
+        for r in rows:
+            path = Path(r["path"])
+            if not path.is_file():
+                checks.append(_verify_check(
+                    f"evidence:{r['id']}", False,
+                    f"{r['path']}: missing file"))
+                continue
+            if r["sha256"] is None:
+                checks.append(_verify_check(
+                    f"evidence:{r['id']}", False,
+                    f"{r['path']}: no recorded sha256"))
+                continue
+            try:
+                actual_bytes, actual_sha = path.stat().st_size, _sha256_file(path)
+            except OSError as exc:
+                checks.append(_verify_check(
+                    f"evidence:{r['id']}", False, f"{r['path']}: {exc}"))
+                continue
+            if actual_sha.lower() != str(r["sha256"]).lower():
+                checks.append(_verify_check(
+                    f"evidence:{r['id']}", False,
+                    f"{r['path']}: sha256 mismatch (recorded {r['sha256']}, "
+                    f"computed {actual_sha})"))
+            elif r["bytes"] is not None and actual_bytes != r["bytes"]:
+                checks.append(_verify_check(
+                    f"evidence:{r['id']}", False,
+                    f"{r['path']}: bytes mismatch (recorded {r['bytes']}, "
+                    f"computed {actual_bytes})"))
+            else:
+                checks.append(_verify_check(f"evidence:{r['id']}", True))
+    else:
+        checks.append(_verify_check("evidence", False, "table evidence missing"))
+
+    if _has_table(conn, "checkpoint"):
+        rows = conn.execute(
+            "SELECT * FROM checkpoint WHERE ticket_id = ? ORDER BY seq ASC",
+            (ticket_id,)).fetchall()
+        if not rows:
+            checks.append(_verify_check("checkpoint_chain", False,
+                                        "no checkpoints recorded"))
+        else:
+            problems = []
+            expected = 1
+            for r in rows:
+                if r["seq"] != expected:
+                    problems.append(f"seq gap: expected {expected}, found {r['seq']}")
+                    expected = int(r["seq"]) + 1
+                    continue
+                expected += 1
+                if hashlib.sha256(r["state_json"].encode("utf-8")).hexdigest() != r["state_sha256"]:
+                    problems.append(f"seq={r['seq']}: state_sha256 mismatch")
+            if problems:
+                checks.append(_verify_check("checkpoint_chain", False,
+                                            "; ".join(problems)))
+            else:
+                checks.append(_verify_check("checkpoint_chain", True))
+    else:
+        checks.append(_verify_check("checkpoint_chain", False,
+                                    "table checkpoint missing"))
+
+    lease = _active_lease(conn, ticket_id) if _has_table(conn, "lease") else None
+    lease_ok, lease_detail = True, None
+    if lease is not None:
+        if datetime.fromisoformat(lease["expires_at"]) <= datetime.now(SGT):
+            lease_ok, lease_detail = False, (
+                f"active lease expired: held by {lease['holder']} "
+                f"until {lease['expires_at']}")
+        elif _has_table(conn, "checkpoint") and _has_column(conn, "lease", "fence"):
+            latest = conn.execute(
+                "SELECT fence FROM checkpoint WHERE ticket_id = ? "
+                "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+            if latest and "fence" in latest.keys() and int(latest["fence"]) != _lease_fence(lease):
+                lease_ok, lease_detail = False, (
+                    f"latest checkpoint fence {int(latest['fence'])} != "
+                    f"active fence {_lease_fence(lease)} (held by "
+                    f"{lease['holder']} until {lease['expires_at']})")
+    if lease_ok and _has_column(conn, "ticket", "fence_high_water"):
+        high_water = trow["fence_high_water"] if "fence_high_water" in trow.keys() else 0
+        fences = []
+        if lease is not None and "fence" in lease.keys():
+            fences.append(int(lease["fence"]))
+        for table in ("checkpoint", "evidence", "ticket_gate"):
+            if _has_table(conn, table) and _has_column(conn, table, "fence"):
+                for r in conn.execute(
+                        f"SELECT fence FROM {table} WHERE ticket_id = ?", (ticket_id,)):
+                    fences.append(int(r["fence"]))
+        over = [f for f in fences if f > high_water]
+        if over:
+            lease_ok, lease_detail = False, (
+                f"fence {max(over)} exceeds fence_high_water {high_water}")
+    checks.append(_verify_check("lease_fence", lease_ok, lease_detail))
+
+    if _has_table(conn, "ticket_gate"):
+        gates = conn.execute(
+            "SELECT COUNT(*) FROM ticket_gate WHERE ticket_id = ?",
+            (ticket_id,)).fetchone()[0]
+        if gates:
+            checks.append(_verify_check("gate", True))
+        else:
+            named = trow["gate"] if "gate" in trow.keys() else "NONE"
+            checks.append(_verify_check(
+                "gate", False, f"no gate row recorded (named gate: {named or 'NONE'})"))
+    else:
+        checks.append(_verify_check("gate", False, "table ticket_gate missing"))
+
+    commands = _acceptance_commands(conn, ticket_id)
+    if not commands:
+        checks.append(_verify_check("acceptance", False,
+                                    "no acceptance check recorded"))
+    elif not run_checks:
+        checks.append(_verify_check("acceptance", True))
+    else:
+        for idx, cmd in enumerate(commands, start=1):
+            name = "acceptance" if len(commands) == 1 else f"acceptance:{idx}"
+            try:
+                proc = subprocess.run(cmd, shell=True, capture_output=True,
+                                      text=True, timeout=int(timeout))
+            except subprocess.TimeoutExpired as exc:
+                tail = ((exc.stdout or "") + (exc.stderr or ""))[-int(max_output):]
+                checks.append(_verify_check(
+                    name, False,
+                    f"timeout after {int(timeout)}s: {cmd}" + (f" tail: {tail}" if tail else "")))
+                continue
+            except OSError as exc:
+                checks.append(_verify_check(name, False, f"{exc}: {cmd}"))
+                continue
+            if proc.returncode == 0:
+                checks.append(_verify_check(name, True))
+            else:
+                tail = (proc.stdout + proc.stderr)[-int(max_output):]
+                checks.append(_verify_check(
+                    name, False,
+                    f"exit={proc.returncode}: {cmd}" + (f" tail: {tail}" if tail else "")))
+    return {"ticket": ticket_id,
+            "ok": all(c["status"] == "pass" for c in checks), "checks": checks}
+
+
+def cmd_verify(args):
+    with db_conn(_resolve_db(args)) as conn:
+        result = build_verify(
+            conn, args.ticket, run_checks=bool(getattr(args, "run_checks", False)),
+            timeout=getattr(args, "timeout", None) or VERIFY_DEFAULT_TIMEOUT_SECONDS,
+            max_output=getattr(args, "max_output", None) if getattr(args, "max_output", None) is not None else VERIFY_DEFAULT_MAX_OUTPUT)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        for c in result["checks"]:
+            if c["status"] == "pass":
+                print(f"PASS {c['name']}")
+            else:
+                print(f"FAIL {c['name']}: {c.get('detail', '')}")
+        passed = sum(1 for c in result["checks"] if c["status"] == "pass")
+        print(f"verify {result['ticket']}: "
+              f"{'PASS' if result['ok'] else 'FAIL'} "
+              f"({passed}/{len(result['checks'])} checks passed)")
+    raise SystemExit(0 if result["ok"] else 1)
 
 
 def cmd_ticket_checkpoints(args):
@@ -3373,256 +4079,155 @@ def cmd_precedents(args):
 ROLE_CONTRACTS = {
     "decomposer": {
         "optional": False,
-        "summary": "Splits intent into self-contained, one-deliverable "
-                   "tickets in the atomic format; owns scope, acceptance "
-                   "checks, and must-remain-unchanged lists.",
-        "does": ["Write tickets with exact inputs, deliverables, "
-                 "constraints, acceptance check, and named gate",
-                 "Keep each ticket to one gated step's deliverable package",
+        "summary": "Splits intent into one-deliverable atomic tickets; "
+                   "owns scope, acceptance checks, must-remain-unchanged.",
+        "does": ["Write tickets with exact inputs, deliverable, "
+                 "constraints, acceptance check, named gate",
+                 "Keep each ticket to one gated step",
                  "Route each ticket to exactly one named worker"],
-        "does_not": ["Execute production work, run generation, or fix code",
+        "does_not": ["Execute production work or fix code",
                      "Approve its own decomposition at a gate it also passes"],
         "inputs": ["Producer intent / approved method and canon"],
         "outputs": ["Atomic ticket (AGENTS.md section 5 format)"],
-        "gates": ["REVIEWER inspection of ticket completeness before dispatch"],
+        "gates": ["REVIEWER inspection before dispatch"],
         "lifecycle": ["ticket schema", "ticket lint --file <ticket>"],
-        "soul_block": (
-            "Decomposer: 1. Take the producer intent and the approved method and "
-            "canon. 2. Split it into one-deliverable atomic tickets in the format "
-            "from `kranial ticket schema` (assignee, attempt, working folder, "
-            "exact inputs, deliverable, constraints, prior failures, "
-            "must-remain-unchanged, acceptance check, named gate). 3. Run "
-            "`kranial ticket lint --file <ticket>` until ok:true. 4. Route each "
-            "ticket to exactly one named worker. Invent nothing: omit or use null "
-            "for unknown hash, path, or evidence values; hashes come only from "
-            "tools that compute them from file bytes; acceptance is a check or "
-            "criterion unless a source hash is pinned from evidence; escalate "
-            "when a required tool is missing. Execute no production work, approve "
-            "no ticket you wrote, and merge nothing."
-        ),
+        "soul_block": "Decomposer: 1. Take producer intent and the approved method and canon. 2. Split into one-deliverable atomic tickets per `kranial ticket schema`. 3. Run `kranial ticket lint --file <ticket>` until ok:true. 4. Route each ticket to exactly one named worker; no production work, self-approval, or merges. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
     },
     "worker": {
         "optional": False,
         "summary": "Executes exactly one self-contained ticket as written; "
                    "returns evidence, not approval.",
-        "does": ["Claim the lease first, checkpoint after every "
-                 "completed step (never mid-step, never before compaction)",
-                 "Produce the ticket's deliverable and hash-recorded evidence",
-                 "Stop at the named gate and return to inspection"],
+        "does": ["Choose checkpoint policy (light/batch/standard) at "
+                 "preflight; checkpoint per that policy (never "
+                 "mid-step, never before compaction)",
+                 "Produce deliverable + hash-recorded evidence",
+                 "Stop at the named gate; return to inspection"],
         "does_not": ["Record its own acceptance gate",
                      "Change method, recipe, source, or destination",
-                     "Use internal retries to evade inspection or the gate"],
+                     "Use retries to evade inspection or the gate"],
         "inputs": ["One self-contained ticket naming exact paths"],
-        "outputs": ["Deliverable + evidence rows (bytes/sha256 computed "
-                    "by the CLI)"],
-        "gates": ["None recorded by the worker — REVIEWER first, then the "
-                  "ticket's named gate"],
-        "lifecycle": ["add-ticket -> claim -> checkpoint --require-lease "
-                      "-> evidence add -> stop at named gate"],
-        "soul_block": (
-            "Worker: 1. Preflight feasibility against context and tools; stop "
-            "before work and ask to re-scope or issue better tools if the ticket "
-            "cannot fit. 2. Read the ticket packet and original instructions (on "
-            "resume: `kranial resume --ticket <id> --reason "
-            "compaction|dropped-ticket|explicit`); on a fresh ticket, claim "
-            "first: `kranial claim --ticket <id> --holder <seat>`, and record the "
-            "expiry and fence it prints. 3. Execute exactly the ticket as "
-            "written, one deliverable. 4. checkpoint after every completed "
-            "step, never mid-step and never before compaction, with "
-            "`kranial checkpoint --ticket "
-            "<id> --holder <seat> --require-lease --fence <token> --state-file "
-            "<state.json>` (or --state-json), and record evidence as produced "
-            "with `kranial evidence add --ticket <id> --path <exact path> --kind "
-            "<report|raw|extract|preview|qa|screenshot|log> --fence <token>`. Use "
-            "the fence returned by claim on every checkpoint, evidence, gate, and "
-            "close write; a stale-fence write is rejected with no row written, so "
-            "reclaim and resume before writing again. 5. Stop at the named gate "
-            "and return for inspection; record no acceptance gate, change no "
-            "approved method, recipe, source, or destination. Invent nothing: "
-            "omit or use null for unknown hash, path, or evidence values; hashes "
-            "come only from tools that compute them from file bytes; acceptance "
-            "is a check or criterion unless a source hash is pinned from "
-            "evidence; escalate when a required tool is missing."
-        ),
+        "outputs": ["Deliverable + evidence rows (bytes/sha256 by CLI)"],
+        "gates": ["None by worker — REVIEWER first, then named gate"],
+        "lifecycle": ["packet/claim -> checkpoint --require-lease "
+                      "(+ --evidence-file) -> stop at named gate"],
+        "soul_block": "Worker: 1. Preflight feasibility; stop and ask to re-scope or issue better tools if the ticket cannot fit. Choose the checkpoint policy at preflight, after inspecting the work: `light` (trivial/short; checkpoint at end/milestones only, evidence optional), `batch` (large but non-critical, many micro-steps; record several completed micro-steps per checkpoint with `--batch-steps-json`/`--batch-steps-file`), or `standard` (important/precise/risky/irreversible/handoff-likely; checkpoint each completed step, `--evidence-file` only when a completed step produced an artifact worth proving). Uncertain: default `standard`. Record the chosen policy and reason (`policy`, `policy_reason` in the state) in the first checkpoint. 2. Fresh ticket: claim first: `kranial claim --ticket <id> --holder <seat>` (record expiry and fence). Resume: `kranial packet --ticket <id> --json` or `kranial resume --ticket <id> --reason compaction|dropped-ticket|explicit`. 3. Execute the ticket as written, one deliverable. 4. Checkpoint per the chosen policy, never mid-step and never before compaction, in one call: `kranial checkpoint --ticket <id> --holder <seat> --require-lease --fence <token> --state-file <state.json> --policy light|batch|standard [--evidence-file <path>] [--batch-steps-json <json>|--batch-steps-file <file>]` (hashes computed, lease renewed). Off-checkpoint only: `kranial evidence add --ticket <id> --path <path> --kind <kind> --fence <token>`. Use the fence returned by claim on every write; a stale fence is rejected with no row written, so reclaim and resume first. 5. Stop at the named gate and return for inspection; record no acceptance gate; change no method, recipe, source, or destination. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
     },
     "inspector": {
         "optional": False,
-        "summary": "Independently checks actual files, hashes, diffs, "
-                   "tests, and captures against the ticket — worker "
-                   "claims and self-QA are evidence, not approval.",
-        "does": ["Verify the evidence named by the ticket, not the "
-                 "worker's summary of it",
-                 "Record the REVIEWER gate row with the exact failed check "
-                 "when rejecting",
-                 "Dispatch at most the ticketed surgical retries (default "
-                 "3 after the initial attempt) with what must stay unchanged"],
-        "does_not": ["Fix code, assets, or method inside an inspection",
-                     "Approve on a checker of the same model as the worker "
-                     "without independent value"],
+        "summary": "Checks files, hashes, diffs, tests, captures vs "
+                   "the ticket; worker claims/self-QA are evidence, not approval.",
+        "does": ["Verify ticket-named evidence, not the worker's summary",
+                 "Record REVIEWER gate; REJECTED names the exact failed check",
+                 "Dispatch ticketed surgical retries (default 3), naming "
+                 "what must stay unchanged"],
+        "does_not": ["Fix code, assets, or method in an inspection",
+                     "Approve on a same-model checker without independent value"],
         "inputs": ["Ticket, evidence paths, acceptance check"],
-        "outputs": ["Gate row (REVIEWER) + defect list with reproduction steps"],
-        "gates": ["REVIEWER (first gate on every ticket)"],
-        "lifecycle": ["resume -> verify outputs_so_far hashes -> gate "
+        "outputs": ["REVIEWER gate row + defect list with reproduction"],
+        "gates": ["REVIEWER (first gate)"],
+        "lifecycle": ["packet -> verify evidence hashes -> gate "
                       "--gate REVIEWER"],
-        "soul_block": (
-            "Inspector: 1. Read the ticket, then `kranial resume --ticket <id>` "
-            "and bounded `kranial ticket checkpoints --ticket <id> --limit N` "
-            "pages. 2. Verify evidence from disk: open each named file, check "
-            "bytes/sha256 against its `evidence add` row, run the acceptance "
-            "check, and inspect diffs, tests, and captures - a worker's claim is "
-            "not evidence. 3. Record the gate only: `kranial gate --ticket <id> "
-            "--gate REVIEWER --inspector <name> --outcome "
-            "APPROVED|REJECTED|BLOCKED --fence <token from active claim>`; "
-            "REJECTED names the exact failed check. The gate validates the fence "
-            "and an unexpired lease, not the claim holder - the inspector is a "
-            "separate seat, so pass the fence from the active claim; a "
-            "stale-fence gate is rejected with no row written. 4. Return fixes to "
-            "the named worker. Invent nothing: omit or use null for unknown hash, "
-            "path, or evidence values; hashes come only from tools that compute "
-            "them from file bytes; acceptance is a check or criterion unless a "
-            "source hash is pinned from evidence; escalate when a required tool "
-            "is missing. Fix nothing inside an inspection; do not approve on a "
-            "checker of the same model as the worker without independent value."
-        ),
+        "soul_block": "Inspector: 1. Read the ticket and `kranial packet --ticket <id> --json`; bounded `kranial ticket checkpoints --ticket <id> --limit N` pages. 2. Verify evidence from disk: open each named file, check bytes/sha256 vs its evidence row, run the acceptance check, inspect diffs, tests, and captures; claim is not evidence. 3. Record the gate only: `kranial gate --ticket <id> --gate REVIEWER --inspector <name> --outcome APPROVED|REJECTED|BLOCKED --fence <token from active claim>`; REJECTED names the exact failed check. The gate validates the fence and an unexpired lease, not the claim holder; a stale fence is rejected with no row written. 4. Return fixes to the named worker; fix nothing in an inspection; no same-model approval without independent value. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
     },
     "gatekeeper": {
         "optional": False,
-        "summary": "Owns the final, human gate: canon, method, visual "
-                   "approval, batch, promotion, spending, merge. The "
-                   "human final gate is never self-recorded by a seat.",
+        "summary": "Human final gate: canon, method, visual approval, "
+                   "batch, promotion, spending, merge — never self-recorded.",
         "does": ["Decide the named final gate from inspected evidence",
-                 "Record the HUMAN gate row with the decision verbatim "
-                 "(word-for-word, dated)",
-                 "Hold batch/promotion/wiring until the gate passes"],
-        "does_not": ["Produce work, inspect its own work, or be replaced "
-                     "by a checker bot",
-                     "Approve by chat alone — a decision that exists only "
-                     "in a chat thread did not happen"],
-        "inputs": ["Inspected evidence + gate rows so far"],
-        "outputs": ["Gate row (HUMAN) with --verbatim decision"],
-        "gates": ["HUMAN (last, where reserved); LEAD only for method "
-                  "sign-off / before-v4"],
+                 "Record HUMAN gate, decision verbatim (word-for-word, dated)",
+                 "Hold batch/promotion/wiring until it passes"],
+        "does_not": ["Produce or inspect its own work; be replaced by a bot",
+                     "Approve by chat alone (chat-only decisions did not happen)"],
+        "inputs": ["Inspected evidence + gate rows"],
+        "outputs": ["HUMAN gate row with --verbatim decision"],
+        "gates": ["HUMAN (last, where reserved); LEAD: method sign-off / before-v4"],
         "lifecycle": ["gate --gate HUMAN --verbatim \"<decision>\""],
-        "soul_block": (
-            "Gatekeeper (human final gate): 1. Decide the named final gate "
-            "(canon, method, visual approval, batch, promotion, spending, merge) "
-            "from inspected evidence only. 2. Record it with `kranial gate "
-            "--ticket <id> --gate HUMAN --inspector <name> --outcome "
-            "APPROVED|REJECTED|BLOCKED --verbatim \"<decision, word-for-word, "
-            "dated>\" [--fence <token from active claim>]`; LEAD only for method "
-            "sign-off or before a v4 attempt. 3. Hold batch, promotion, and "
-            "wiring until the gate passes; a decision that exists only in a chat "
-            "thread did not happen. Invent nothing: omit or use null for unknown "
-            "hash, path, or evidence values; hashes come only from tools that "
-            "compute them from file bytes; acceptance is a check or criterion "
-            "unless a source hash is pinned from evidence; escalate when a "
-            "required tool is missing. Consult mode (read-only): when consulted "
-            "for method/QA only, check tickets, leases, and checkpoints through "
-            "the pinned CLI/DB, preflight feasibility and challenge wrong "
-            "assumptions early, and never claim a lease or commit unless "
-            "ticketed; method/QA consultation only, stop at the named gate."
-        ),
+        "soul_block": "Gatekeeper (human final gate): 1. Decide the named final gate (canon, method, visual approval, batch, promotion, spending, merge) from inspected evidence only. 2. Record it with `kranial gate --ticket <id> --gate HUMAN --inspector <name> --outcome APPROVED|REJECTED|BLOCKED --verbatim \"<decision, word-for-word, dated>\" [--fence <token from active claim>]`; LEAD only for method sign-off or before a v4 attempt. 3. Hold batch, promotion, and wiring until passed; chat-only decisions did not happen. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing. Consult mode (read-only): method/QA only - tickets, leases, checkpoints via pinned CLI/DB; preflight, challenge assumptions early, never claim a lease or commit unless ticketed; stop at the named gate."
     },
     "router": {
         "optional": True,
-        "summary": "Optional pass-through: hands a ticket verbatim to the "
-                   "one named worker and returns the result faithfully. "
-                   "No judgement, no production work.",
-        "does": ["Delegate each ticket verbatim to exactly the named "
-                 "worker",
-                 "Escalate ambiguity, approval, spending, or conflicts "
-                 "instead of deciding them",
-                 "Distinguish the worker's claim from independent "
-                 "inspection in the return"],
-        "does_not": ["Substitute another bot, edit files, run tests, "
-                     "judge quality, approve, or merge",
-                     "Create follow-up tickets on its own initiative"],
+        "summary": "Optional pass-through: one named worker, verbatim; "
+                   "result returned faithfully. No judgement or work.",
+        "does": ["Delegate each ticket verbatim to the named worker",
+                 "Escalate ambiguity, approval, spending, conflicts",
+                 "Separate worker claim from independent inspection"],
+        "does_not": ["Substitute a bot, edit, test, judge, approve, or merge",
+                     "Create follow-up tickets on its own"],
         "inputs": ["Ticket addressed to a named worker"],
-        "outputs": ["Worker result, returned faithfully"],
+        "outputs": ["Worker result, faithfully returned"],
         "gates": ["None — routing is not a gate"],
-        "lifecycle": ["receive ticket -> delegate verbatim -> return "
-                      "result, distinguishing claim from verification"],
-        "soul_block": (
-            "Router (optional): 1. Take a ticket addressed to exactly one named "
-            "worker. 2. Delegate it verbatim to that worker, changing nothing. 3. "
-            "Return the result faithfully, distinguishing the worker's claim from "
-            "independent verification. Escalate ambiguity, approvals, spending, "
-            "and conflicts instead of deciding them; routing is not a gate. "
-            "Invent nothing: omit or use null for unknown hash, path, or evidence "
-            "values; hashes come only from tools that compute them from file "
-            "bytes; acceptance is a check or criterion unless a source hash is "
-            "pinned from evidence; escalate when a required tool is missing."
-        ),
+        "lifecycle": ["receive -> delegate verbatim -> return "
+                      "(claim vs verification)"],
+        "soul_block": "Router (optional): 1. One named worker only. 2. Delegate verbatim, changing nothing. 3. Return faithfully, separating the worker's claim from independent verification. Escalate ambiguity, approvals, spending, and conflicts instead of deciding them; routing is not a gate. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
     },
     "orchestrator": {
         "optional": True,
-        "summary": "Optional dispatch and return-check role, distinct from "
-                   "router: checks the atomic packet, dispatches to exactly "
-                   "one named worker or decomposer, and verifies returns "
-                   "from disk before they go on. Never claims a worker "
-                   "lease, never records a gate.",
-        "does": ["Build or check the ticket packet first (id, assignee, "
-                 "attempt, working folder, exact inputs, one deliverable, "
-                 "constraints, prior failures, must-remain-unchanged, "
-                 "acceptance check, named gate); run ticket lint and a "
-                 "feasibility check against context and tools, and stop "
-                 "before dispatch if it cannot fit or tools are missing",
-                 "Dispatch ready atomic tickets to exactly one named "
-                 "worker or decomposer, never substituting",
-                 "Verify returns from disk (hashes, diffs, tests) against "
-                 "the acceptance check, distinguishing claim from "
-                 "independent verification",
-                 "Retry at most the ticketed surgical retries (default 3 "
-                 "after the initial attempt, each naming the failed check "
-                 "and what must stay unchanged), then escalate"],
-        "does_not": ["Claim a worker lease, execute production work, edit "
-                     "files, run generation or tests, or invent inputs",
-                     "Record an acceptance gate, decide canon or method, "
-                     "approve spending, batch, promote, merge, or judge "
-                     "visuals without the named authority",
-                     "Follow router rules by default — router is an optional "
-                     "layer only, for complex multi-channel or department "
-                     "setups, not a forced sub-pass"],
-        "inputs": ["Ready atomic tickets (packet + original instructions "
-                   "stored verbatim at add-ticket)"],
-        "outputs": ["Dispatched ticket + verified return (claim "
-                    "distinguished from independent verification)"],
-        "gates": ["None recorded by the orchestrator — REVIEWER (inspector) "
-                  "first, then the named gate; stop at the named gate"],
-        "lifecycle": ["ticket lint + feasibility check -> dispatch to one "
-                      "named assignee -> verify return from disk -> stop "
-                      "at the named gate"],
-        "soul_block": (
-            "Orchestrator: 1. Check the atomic packet first: ticket id, assignee, "
-            "attempt, working folder, exact inputs, one deliverable, constraints, "
-            "prior failures, must-remain-unchanged, acceptance check, and named "
-            "gate. 2. Run `kranial ticket lint --file <ticket>` and a feasibility "
-            "check against context and tools; stop before dispatch if the ticket "
-            "cannot fit or tools are missing. 3. Create or confirm the ticket "
-            "with `kranial add-ticket --ticket <id> --assignee <named seat> "
-            "[--instructions \"<verbatim>\"]`, then dispatch to exactly one named "
-            "worker or decomposer. 4. Verify the return from disk: `kranial "
-            "resume --ticket <id>`, bounded `kranial ticket checkpoints --ticket "
-            "<id> --limit N`, evidence rows, file hashes, diffs, and tests "
-            "against the acceptance check - distinguish claim from independent "
-            "verification. 5. Retry at most the ticketed surgical retries "
-            "(default 3 after the initial attempt, each naming the failed check "
-            "and what must stay unchanged), then escalate a repeated defect, "
-            "canon, method, spending, batch, promotion, merge, visual approval, "
-            "ambiguity, conflict, or secret upward. Stop at the named gate: the "
-            "inspector records REVIEWER first and the human records the final "
-            "gate; the orchestrator records no gate, dispatch and return-check "
-            "are not a gate, and no production work is executed here. Invent "
-            "nothing: omit or use null for unknown hash, path, or evidence "
-            "values; hashes come only from tools that compute them from file "
-            "bytes; acceptance is a check or criterion unless a source hash is "
-            "pinned from evidence; escalate when a required tool is missing. "
-            "Single marker block, role=orchestrator: router is an optional layer "
-            "only for complex multi-channel or department setups, not a forced "
-            "sub-pass, and the orchestrator is not expected to follow router "
-            "rules; when a router is used it records the routing flow in the DB, "
-            "and the harness transports the ticket."
-        ),
+        "summary": "Optional dispatch/return-check (not router): checks "
+                   "the atomic packet, dispatches to one named worker or "
+                   "decomposer, verifies returns from disk. No lease, no gate. "
+                   "Ticket-control-only advanced profile; "
+                   "orchestrator-starter is the recommended multi-seat default.",
+        "does": ["Check the ticket packet first; run ticket lint + "
+                 "feasibility (context/tools), stop before dispatch if "
+                 "it cannot fit or tools are missing",
+                 "Dispatch ready tickets to exactly one named worker or "
+                 "decomposer, never substituting",
+                 "Verify returns from disk (hashes, diffs, tests) vs "
+                 "acceptance check; separate claim from verification",
+                 "Retry ticketed surgical retries (default 3), naming "
+                 "failed check + unchanged parts, then escalate"],
+        "does_not": ["Claim a worker lease, execute work, edit files, "
+                     "generate, test, or invent inputs",
+                     "Record an acceptance gate; decide canon/method, "
+                     "spending, batch, promotion, merge, or visuals",
+                     "Follow router rules by default — router is an "
+                     "optional layer only, not a forced sub-pass"],
+        "inputs": ["Ready atomic tickets (packet + verbatim instructions)"],
+        "outputs": ["Dispatched ticket + verified return"],
+        "gates": ["None by orchestrator — REVIEWER first, then named gate"],
+        "lifecycle": ["lint + feasibility -> dispatch to one assignee -> "
+                      "verify return from disk -> stop at named gate"],
+        "soul_block": "Orchestrator: 1. Check the atomic packet first (fields per `kranial ticket schema`). 2. Run `kranial ticket lint --file <ticket>` and a feasibility check against context and tools; stop before dispatch if the ticket cannot fit or tools are missing. 3. Create or confirm the ticket with `kranial add-ticket --ticket <id> --assignee <named seat> [--instructions \"<verbatim>\"]`, then dispatch to exactly one named worker or decomposer. 4. Verify the return from disk: `kranial packet --ticket <id> --json`, bounded `kranial ticket checkpoints --ticket <id> --limit N`, evidence, hashes, diffs, and tests against the acceptance check - separate claim from independent verification. 5. Retry at most the ticketed surgical retries (default 3 after the initial attempt, each naming the failed check and what must stay unchanged), then escalate a repeated defect, canon, method, spending, batch, promotion, merge, visual approval, ambiguity, conflict, or secret upward. Stop at the named gate: inspector records REVIEWER first and the human records the final gate; the orchestrator records no gate, dispatch and return-check are not a gate, and no production work is executed here. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing. Single marker block, role=orchestrator: router is an optional layer only for complex multi-channel/department setups, not a forced sub-pass; a router records the routing flow in the DB, and the harness transports the ticket."
+    },
+    "orchestrator-starter": {
+        "optional": True,
+        "summary": "Recommended multi-seat default: project-home-first "
+                   "starter that decomposes into atomic one-deliverable "
+                   "tickets, dispatches to exactly one named worker, "
+                   "verifies returns from disk, and escalates to the "
+                   "human final gate.",
+        "does": ["Set the project home via project run --home and put "
+                 "project_name/project_home in every packet; never use a "
+                 "bare or legacy DB",
+                 "Decompose into atomic one-deliverable tickets; ticket "
+                 "lint + feasibility before dispatch",
+                 "Select exactly one named worker by skill/folder access; "
+                 "dependents only after dependencies verified, parallel "
+                 "only when independent",
+                 "Verify returns from disk (packet, bounded checkpoints, "
+                 "verify, evidence hashes/diffs/tests; byte-exact = byte "
+                 "count + tool-computed sha256)",
+                 "Recommend a checkpoint policy (light/batch/standard, "
+                 "uncertain=standard) for the worker's first checkpoint",
+                 "Escalate canon/method/batches/spending/merges/publishing/"
+                 "visual-canary/DB migration/splitting/seat changes/"
+                 "ambiguity/conflict/secrets; surgical retries only"],
+        "does_not": ["Decide canon, method, spending, batches, merges, "
+                     "publishing, visuals, migration, or seats",
+                     "Claim a worker lease, execute work, edit files, or "
+                     "record a gate (worker never approves its own evidence)",
+                     "Dispatch a dependent before its dependency is "
+                     "verified, or parallelise dependent tickets"],
+        "inputs": ["Intent + project_name/project_home; ready atomic "
+                   "tickets (packet + verbatim instructions)"],
+        "outputs": ["Atomic tickets dispatched to one named worker each "
+                    "+ verified return"],
+        "gates": ["None by orchestrator-starter \u2014 REVIEWER first, "
+                  "then the named gate; final gate human"],
+        "lifecycle": ["project run --home -> ticket schema/lint + "
+                      "feasibility -> dispatch one named worker -> verify "
+                      "return from disk -> stop at named gate"],
+        "soul_block": 'Orchestrator-starter: 1. Set the project home first: every command runs as `kranial project run --home <project-home> -- kranial <command>` with the project DB under <project-home>/data/kranial.sqlite; put project_name and project_home in every ticket packet, and never use a bare or legacy DB. 2. Decompose intent into atomic, one-deliverable tickets per `kranial ticket schema` (assignee, attempt, working folder, exact inputs, deliverable, constraints, prior failures, must-remain-unchanged, acceptance check, named gate); run `kranial ticket lint --file <ticket>` until ok:true and a feasibility check against context and tools, stopping before dispatch if it cannot fit or tools are missing. 3. Select exactly one named worker seat by skill and folder access, never substituting and never inventing a seat; dispatch dependents only after their dependencies are verified, and run tickets in parallel only when they are independent (distinct tickets, files, and resources). 4. Verify every return from disk: `kranial packet --ticket <id> --json`, bounded `kranial ticket checkpoints --ticket <id> --limit N`, `kranial verify --ticket <id>`, and evidence hashes, diffs, and tests against the acceptance check; a byte-exact check means byte count plus a tool-computed sha256 when the spec pins format, hash, or size. A worker never approves its own evidence; separate claim from independent verification. 5. Recommend a checkpoint policy to each worker at dispatch - `light` (trivial/short), `batch` (large, non-critical, many micro-steps), or `standard` (important/precise/risky/irreversible/handoff-likely) - uncertain means `standard`; the worker records policy and policy_reason in its first checkpoint. 6. Escalate, deciding nothing yourself: canon, method, batches, spending, merges, publishing, visual/canary approval, DB migration or splitting, seat creation or removal, ambiguity, conflict, and secrets. Stop at the named gate: the inspector records REVIEWER first and the final gate is human; record no gate yourself. Retry only ticketed surgical retries (default 3 after the initial attempt), each naming the failed check and what must stay unchanged. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.',
     },
 }
 
@@ -3785,7 +4390,8 @@ def novice_topology():
                     "(decomposer -> worker -> inspector -> human "
                     "gatekeeper; router and orchestrator omitted)",
         "roles": ["decomposer", "worker", "inspector", "gatekeeper"],
-        "optional_roles_omitted": ["router", "orchestrator"],
+        "optional_roles_omitted": ["router", "orchestrator",
+                                     "orchestrator-starter"],
         "gate_separation": [
             "Worker pass produces evidence only; it never records a gate.",
             "Inspector pass re-checks the actual files/hashes and records "
@@ -4036,6 +4642,9 @@ PRESETS = {
              "notes": "Final gate is a person — HUMAN, word-for-word."},
         ],
         "soul_blocks": ["decomposer", "router (if the seat is added)",
+                        "orchestrator-starter (recommended multi-seat "
+                        "default; orchestrator is the ticket-control-only "
+                        "advanced profile)",
                         "worker (paste into every worker lane seat)",
                         "inspector (paste into every inspector seat)",
                         "gatekeeper (human only)"],
@@ -4189,6 +4798,8 @@ def _propose_role(row):
     if current.lower() in ROLE_CONTRACTS:
         return current.lower()
     hay = f"{current} {row.get('display_name') or ''}".lower()
+    if "starter" in hay:
+        return "orchestrator-starter"
     if "orchestrat" in hay:
         return "orchestrator"
     if any(k in hay for k in ("decomp", "lead")):
@@ -4218,7 +4829,8 @@ def veteran_proposal(rows):
                          "to": proposed})
     covered = {p["proposed_role"] for p in proposal}
     gaps = [r for r in ROLE_CONTRACTS if r not in covered
-            and r not in ("router", "orchestrator")]
+            and r not in ("router", "orchestrator",
+                          "orchestrator-starter")]
     return {"mode": "veteran",
             "detected_seats": len(rows),
             "multi_seat": len(rows) > 1,
@@ -4795,6 +5407,103 @@ def cmd_marker_uninstall(args):
             _print_marker_result(result, False)
 
 
+# ---------------------------------------------------------------- project tooling
+# Project isolation lives here, in tooling: `project setup` scaffolds an
+# isolated project home (home + data/kranial.sqlite + workspace/),
+# `project run` injects KRANIAL_HOME/KRANIAL_DB into a child process so a
+# bare `kranial` inside it resolves the project DB, and `project env`
+# prints those two assignments. A test/benchmark arm is just a named
+# project (e.g. --name test-arm-b). Production injection stays
+# seamless/bare: nothing here changes how --db / $KRANIAL_DB /
+# $KRANIAL_HOME resolve outside `project`.
+
+def _project_home_resolved(raw) -> Path:
+    home = Path(raw).expanduser().resolve()
+    if home == Path(home.anchor) or home.parent == home:
+        raise SystemExit(f"error: refused: {home} is the filesystem root")
+    default_home = (Path.home() / ".kranial").resolve()
+    if home == default_home or home.is_relative_to(default_home):
+        raise SystemExit(
+            f"error: refused: {home} is the default (production) home "
+            f"{default_home} or inside it — pick a separate project home")
+    return home
+
+
+def _project_db_path(home: Path) -> Path:
+    return home / "data" / "kranial.sqlite"
+
+
+def _project_home_ready(raw) -> Path:
+    """Resolve a project home for use; refuse missing / uninitialised / prod."""
+    home = _project_home_resolved(raw)
+    if not home.is_dir():
+        raise SystemExit(f"error: project home not found: {home} — run `kranial project setup --home {home}` first")
+    db = _project_db_path(home)
+    if not db.is_file():
+        raise SystemExit(
+            f"error: project home uninitialised: {home} has no database at {db} "
+            f"— run `kranial project setup --home {home}` first")
+    return home
+
+
+def cmd_project_setup(args):
+    home = _project_home_resolved(args.home)
+    db = _project_db_path(home)
+    name = (getattr(args, "name", None) or "").strip()
+    if getattr(args, "name", None) is not None and not name:
+        raise SystemExit("error: refused: --name must be non-empty")
+    # Validate everything before any write, so a refusal leaves no partial home.
+    if home.exists():
+        if not home.is_dir():
+            raise SystemExit(f"error: refused: {home} exists and is not a directory")
+        if (home / "config.json").exists() or db.exists():
+            raise SystemExit(f"error: refused: {home} is already a kranial home (db: {db})")
+        if any(home.iterdir()):
+            raise SystemExit(f"error: refused: {home} exists and is not empty")
+    (home / "data").mkdir(parents=True, exist_ok=True)
+    (home / "workspace").mkdir(parents=True, exist_ok=True)
+    applied = migrate(db)
+    if name:
+        (home / "config.json").write_text(
+            json.dumps({"project_name": name}, indent=2) + "\n", encoding="utf-8")
+    print(f"project setup ok: home={home} db={db} "
+          f"migrated={applied if applied else 'already up to date'}"
+          + (f" name={name}" if name else ""))
+    print(f"created: {home}, {home / 'data'}, {home / 'workspace'}"
+          + (f", {home / 'config.json'}" if name else ""))
+    print(f"next: kranial project run --home {home} -- <command...>")
+    print(f"next: kranial project env --home {home}  # KRANIAL_HOME / KRANIAL_DB")
+
+
+def cmd_project_env(args):
+    home = _project_home_ready(args.home)
+    print(f"KRANIAL_HOME={home}")
+    print(f"KRANIAL_DB={_project_db_path(home)}")
+
+
+def cmd_project_run(args):
+    home = _project_home_ready(args.home)
+    command = list(args.command or [])
+    if not command or command[0] != "--":
+        raise SystemExit(
+            f"error: usage: kranial project run --home {home} -- <command...> "
+            "(command after -- is required)")
+    command = command[1:]
+    if not command:
+        raise SystemExit(f"error: usage: kranial project run --home {home} -- <command...> (no command given)")
+    child_env = dict(os.environ)
+    child_env["KRANIAL_HOME"] = str(home)
+    child_env["KRANIAL_DB"] = str(_project_db_path(home))
+    try:
+        result = subprocess.run(command, shell=False, env=child_env)
+    except FileNotFoundError:
+        raise SystemExit(f"error: command not found: {command[0]}") from None
+    except OSError as exc:
+        raise SystemExit(f"error: could not run {command[0]}: {exc}") from None
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="kranial alpha CLI")
     p.add_argument("--db", default=None,
@@ -5010,6 +5719,62 @@ def build_parser():
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--seq", type=int)
     a.add_argument("--fence", type=int, default=None, help="fence from claim")
     a.add_argument("--require-lease", action="store_true")
+    a.add_argument("--evidence-file", action="append", default=None, dest="evidence_file",
+                   help="repeatable: record evidence for this file in the same "
+                        "call (bytes/sha256 computed from the file); renews the lease")
+    a.add_argument("--evidence-kind", default="report",
+                   help="kind for all --evidence-file entries (default: report)")
+    a.add_argument("--ttl-seconds", type=int, default=None,
+                   help="lease renewal TTL when --evidence-file is given "
+                        "(default: heartbeat default, 900)")
+    a.add_argument("--json", action="store_true",
+                   help="terse single-line JSON output")
+    a.add_argument("--policy", choices=list(POLICY_LEVELS), default=None,
+                   help="checkpoint policy, worker-chosen at preflight "
+                        "(uncertain: standard): light (trivial/short; "
+                        "end/milestones only, evidence optional), batch "
+                        "(large but non-critical, many micro-steps; "
+                        "several completed micro-steps per checkpoint via "
+                        "--batch-steps-*), or standard (default; each "
+                        "completed step, --evidence-file only when a step "
+                        "produced an artifact worth proving); or set "
+                        "'policy' (+ 'policy_reason') in the state JSON")
+    a.add_argument("--batch-steps-file",
+                   help="JSON file: array of completed step records "
+                        "(each {'id': ..., 'status': 'done'}), recorded "
+                        "atomically with this one checkpoint")
+    a.add_argument("--batch-steps-json",
+                   help="same as --batch-steps-file, inline JSON array")
+
+    a = sub.add_parser("packet"); a.set_defaults(fn=cmd_packet)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--json", action="store_true",
+                   help="JSON output (deterministic: sorted keys, fixed order)")
+    a.add_argument("--max-chars", type=int,
+                   default=PACKET_DEFAULT_MAX_CHARS,
+                   help=f"bound on rendered output chars "
+                        f"(default: {PACKET_DEFAULT_MAX_CHARS}, "
+                        f"min: {PACKET_MIN_MAX_CHARS}); cuts are flagged")
+    a.add_argument("--instructions-limit", type=int, default=None,
+                   help=f"original-instructions page size in chars "
+                        f"(default: {ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS})")
+    a.add_argument("--instructions-offset", type=int, default=0,
+                   help="char offset into stored original instructions")
+
+    a = sub.add_parser("verify"); a.set_defaults(fn=cmd_verify)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--json", action="store_true",
+                   help="terse JSON: per-check name/status, detail only on fail")
+    a.add_argument("--run-checks", action="store_true",
+                   help="also execute commands explicitly recorded as "
+                        "acceptance checks (default: verify hashes, chain, "
+                        "lease/fence and gate only; nothing is executed)")
+    a.add_argument("--timeout", type=int, default=VERIFY_DEFAULT_TIMEOUT_SECONDS,
+                   help=f"per acceptance-check timeout in seconds "
+                        f"(default: {VERIFY_DEFAULT_TIMEOUT_SECONDS})")
+    a.add_argument("--max-output", type=int, default=VERIFY_DEFAULT_MAX_OUTPUT,
+                   help=f"bounded output tail kept per failed check "
+                        f"(default: {VERIFY_DEFAULT_MAX_OUTPUT} chars)")
 
     a = sub.add_parser("resume"); a.set_defaults(fn=cmd_resume)
     a.add_argument("--ticket", required=True)
@@ -5090,7 +5855,7 @@ def build_parser():
     a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command "
                    "(default: registered cli_invocation; missing -> refused, named)")
     a.add_argument("--holder", help="pinned holder (default: registered holder, else seat id)")
-    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router|orchestrator); custom roles are preserved/skipped")
+    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router|orchestrator|orchestrator-starter); custom roles are preserved/skipped")
     a.add_argument("--confirm", action="store_true")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--json", action="store_true")
@@ -5109,7 +5874,7 @@ def build_parser():
     a.add_argument("--kranial-db", help="pinned Kranial DB location (missing -> refused, named)")
     a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command (missing -> refused, named)")
     a.add_argument("--holder", help="pinned holder (default: seat id)")
-    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router|orchestrator); custom roles are preserved/skipped")
+    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router|orchestrator|orchestrator-starter); custom roles are preserved/skipped")
     a.add_argument("--confirm", action="store_true")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--json", action="store_true")
@@ -5129,6 +5894,28 @@ def build_parser():
                    "to validate [Assignee:] against (default: agent_profile "
                    "in the resolved DB, when it has rows)")
     a.add_argument("--json", action="store_true")
+    pr = sub.add_parser("project", help="isolated project-home tooling (setup/run/env)")
+    pr_sub = pr.add_subparsers(dest="project_cmd", required=True)
+    a = pr_sub.add_parser("setup", help="create an isolated project home with a scratch DB")
+    a.set_defaults(fn=cmd_project_setup)
+    a.add_argument("--home", required=True,
+                   help="new project home (refused if it exists non-empty, is "
+                        "already a kranial home, is the default home or "
+                        "inside it, or is the filesystem root)")
+    a.add_argument("--name", default=None,
+                   help="optional project name (e.g. test-arm-b), stored as "
+                        "project_name in <home>/config.json; a test/benchmark "
+                        "arm is just a named project")
+    a = pr_sub.add_parser("run", help="run a command with KRANIAL_HOME/KRANIAL_DB pointed at a project home")
+    a.set_defaults(fn=cmd_project_run)
+    a.add_argument("--home", required=True, help="project home created by `kranial project setup`")
+    a.add_argument("command", nargs=argparse.REMAINDER,
+                   help="command after --, executed without a shell; "
+                        "child exit code and stdout/stderr pass through")
+    a = pr_sub.add_parser("env", help="print KRANIAL_HOME/KRANIAL_DB for a project home")
+    a.set_defaults(fn=cmd_project_env)
+    a.add_argument("--home", required=True, help="project home created by `kranial project setup`")
+
     a = tk_sub.add_parser("checkpoints"); a.set_defaults(fn=cmd_ticket_checkpoints)
     a.add_argument("--ticket", required=True)
     a.add_argument("--limit", type=int, default=None,

@@ -17,6 +17,13 @@ or checkpoint without its hash is not done.
 > Fresh chat: if the user's whole message is only a short resume intent with no other task content, treat it as dropped-ticket resume only if exactly one open, not live-leased ticket exists for this seat; if multiple, list and ask; if none, ask what to continue; if lease is live elsewhere, warn before reclaiming.
 > Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.
 
+Role-aware first line (marker `canonical_body`, no schema change): the
+claim-first opening above applies only to decomposer, worker, and
+inspector. Orchestrator, router, and gatekeeper instead get the
+check-first opening ("check the ticket packet and original instructions
+first" — `marker.INJECTION_TEXT_NO_CLAIM`); their role template supplies
+the positive first step, and none is primed to claim a lease.
+
 ---
 
 ## 1. Pinned invocation
@@ -153,6 +160,45 @@ active fenced lease, matching fence required.
 A checkpoint missing any field is incomplete — re-issue it after the
 completed step it records. This state is what makes the §5 resume drill sufficient.
 
+**Checkpoint policy (no schema change).** The worker decides the
+policy at preflight, after inspecting the work — the worker knows
+best on inspecting. Set `policy` in the state or pass `--policy`;
+record the chosen policy and reason (`policy`, `policy_reason`) in
+the first checkpoint. Absent or uncertain means `standard`:
+
+| policy | use when | checkpoint when | evidence |
+|---|---|---|---|
+| `light` | trivial/short | end / milestones only (`"milestone": true` or `stage: "done"`) | optional |
+| `batch` | large but non-critical, many micro-steps | several completed micro-steps per checkpoint | only when worth proving |
+| `standard` | important/precise/risky/irreversible/handoff-likely | each completed step | `--evidence-file` only when a completed step produced an artifact worth proving |
+
+Several completed micro-steps may be recorded atomically in one
+checkpoint with `--batch-steps-json` / `--batch-steps-file` (array of
+`{"id": ..., "status": "done"}`; merged into the hashed state under
+`steps`). Never mid-step: any other `status`, a duplicate `id`, an
+invalid `policy`, a blank `policy_reason`, or a missing `stage`
+(resume `next_step`) fails cleanly with no row written. Policy /
+batch validation runs before the DB opens, so a rejected call leaves
+no partial checkpoint or evidence. The worker template names
+`--policy light|batch|standard` in its one-call checkpoint form; the
+template text is hash-pinned, so any wording change there needs a
+template ticket, not a guide edit.
+
+**Disposable one-shots (`light`, no ceremony).** Skip Kranial entirely
+when the work is one command with nothing to resume, no shared state,
+and no gate. Otherwise: claim once, do the work, then a single
+`checkpoint --policy light` at the end or a milestone
+(`"milestone": true` or `stage: "done"`), with `--evidence-file` in
+the same call only if a file is worth hashing. Confirm with
+`packet --ticket T-XXX --json`, record the gate, then
+`verify --ticket T-XXX` (gate row required to pass). Frequency drops;
+fence, expiry, and state-minimum rules do not. Use `batch` or
+`standard` instead for multi-step, handover, or compaction-prone work.
+No overhead percentage is promised: the saving is the per-step
+checkpoints and separate evidence/heartbeat calls that do not
+happen, and it scales with the step count the ticket would
+have had. See README "Disposable one-shots".
+
 ### 2.4 Evidence — as produced, hash before record
 
 ```text
@@ -226,6 +272,53 @@ it. The lead's single `STATE/TICKETS.jsonl` line (AGENTS.md §5) is still append
 completion; `close` records the Kranial side, the ledger line is the
 historical record. A closed ticket is claimed again only for a versioned
 retry (v2/v3/v4), explicitly re-claimed.
+
+## 2.7 Prebuilt packet (bounded, deterministic)
+
+```text
+kranial --db <home>/data/kranial.sqlite packet --ticket T-XXX [--json] [--max-chars N]
+```
+
+One packet for a fresh/compaction session: id, assignee, attempt,
+status, policy, named gate, original instructions (bounded, with
+SHA-256 + char count; page with `--instructions-limit` /
+`--instructions-offset`), latest checkpoint seq/hash/next step,
+lease/fence state, evidence refs only (path + computed hash, never
+contents), and exact next claim/checkpoint/evidence/packet commands
+pinned to the resolved DB. Same DB state renders byte-identical
+output; `--max-chars` (default 8000) cuts are flagged `truncated`.
+Only the latest checkpoint is included — never dump whole history
+or the DB. Unknown ticket fails cleanly.
+
+## 2.8 Auto-verify (read-only, terse)
+
+```text
+kranial --db <home>/data/kranial.sqlite verify --ticket T-XXX [--json] [--run-checks] [--timeout 30] [--max-output 500]
+```
+
+Deterministic, read-only, no schema change, writes nothing (no lease
+renewal). Checks, in order: ticket exists; every evidence file exists
+and re-hashes to its recorded bytes/sha256; checkpoint seqs are
+contiguous from 1 and every stored `state_json` re-hashes to its
+`state_sha256`; lease/fence state (unexpired active lease, latest
+checkpoint fence matches the active fence, no fence above the
+per-ticket `fence_high_water`); at least one gate row; and acceptance
+checks. Output is one `PASS <name>` / `FAIL <name>: <detail>` line per
+check plus a summary; exit 0 on pass, nonzero on fail. `--json`:
+`{"ticket", "ok", "checks": [{"name", "status", "detail" (fail only)}]}`.
+
+By default **nothing is executed**: acceptance is a presence check.
+With `--run-checks`, only commands explicitly recorded as acceptance
+checks run — the ticket row's `acceptance` column and the latest
+checkpoint state's `acceptance_check` / `acceptance_checks`. No other
+field (summary, instructions, evidence paths) is ever treated as a
+command. **Trust boundary:** those recorded commands run via the
+shell in the caller's working directory, so record only commands from
+sources already trusted to write the ticket row or the latest
+checkpoint. Each run has `--timeout` (default 30 s); a failure keeps
+the exit code and the last `--max-output` (default 500) chars of
+combined output as the detail. A model handles exceptions only —
+re-run `verify` after fixing, never approve from chat.
 
 ## 3. Ticket template snippet
 
@@ -346,10 +439,20 @@ blocks, and setup flows are in `ROLES.md` (machine-readable via
   first; REJECTED names the exact failed check. Official optional role,
   recommended for high-reliability or heavier tasks; the gate validates
   fence + unexpired lease, not holder.
-- **orchestrator** (optional, single marker block `role=orchestrator`) —
-  checks the atomic packet, dispatches to exactly one named worker or
-  decomposer, verifies returns from disk, never claims a worker lease
-  and records no gate. Router is an optional layer only for complex
+- **orchestrator-starter** (optional, recommended multi-seat default,
+  single marker block `role=orchestrator-starter`) — project-home-first
+  starter: decomposes intent into atomic one-deliverable tickets
+  (`ticket lint` + feasibility), dispatches to exactly one named worker
+  by skill/folder access (dependents only after dependencies verified,
+  parallel only when independent), verifies returns from disk (packet,
+  bounded checkpoints, verify, evidence hashes/diffs/tests), recommends
+  a checkpoint policy, and escalates canon/method/batches/spending/
+  merges/publishing/visual-canary/DB/seat decisions to the human final
+  gate. Never claims a worker lease and records no gate.
+- **orchestrator** (optional, ticket-control-only advanced, single
+  marker block `role=orchestrator`) — checks the atomic packet,
+  dispatches to exactly one named worker or decomposer, verifies
+  returns from disk, never claims a worker lease and records no gate. Router is an optional layer only for complex
   multi-channel/department setups, not a forced sub-pass; when a router
   is used it records the routing flow in the DB and the harness
   transports the ticket.
@@ -454,6 +557,31 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
   and the database are kept — database removal stays a user choice
   (`uninstall --purge-db`); `uninstall` also cleans registered marker
   targets alongside legacy Soul blocks.
+
+## 8. Project isolation (`kranial project`)
+
+For smoke and test runs, use an isolated project home instead of the live
+DB; a test/benchmark arm is just a named project (e.g.
+`--name test-arm-b`). Production injection (`--db` / `$KRANIAL_DB` /
+`$KRANIAL_HOME`) only is unchanged outside `project`.
+
+```text
+kranial project setup --home <project-home> [--name <name>]
+  # creates <project-home>/, data/kranial.sqlite, workspace/ (+ config.json
+  # project_name if --name); refuses a path that exists non-empty, is
+  # already a kranial home, is the default home or inside it, or is the
+  # filesystem root (no partial writes)
+kranial project run --home <project-home> -- <command...>
+  # child gets KRANIAL_HOME=<project-home> and
+  # KRANIAL_DB=<project-home>/data/kranial.sqlite; argv exec, no shell;
+  # stdout/stderr and the child exit code pass through unchanged
+kranial project env --home <project-home>
+  # prints KEY=VALUE lines for KRANIAL_HOME / KRANIAL_DB only
+```
+
+`run` and `env` refuse a missing or uninitialised project home and the
+default home. Run verification through `project run` so a bare `kranial`
+inside the child resolves the project DB, never the live one.
 
 *This guide changes only by a ticket that names it. Soul one-liner text is
 pinned by T-KRANIAL-DESIGN §1; command behaviour by

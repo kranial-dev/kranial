@@ -337,6 +337,13 @@ python kranial.py heartbeat --ticket T-EXAMPLE-1 --holder alice
 #    SHA-256 of the canonical (sorted-key, compact) state JSON
 python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
   --state-json '{"step":"claimed","status":"in-progress"}'
+# One-call form: add --evidence-file <path> (repeatable) to also record
+# evidence (bytes/sha256 computed from the file) and renew the lease in
+# the same transaction; add --json for terse single-line JSON output.
+# A stale fence or missing evidence file writes nothing.
+python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
+  --state-json '{"step":"claimed","status":"in-progress"}' \
+  --require-lease --fence 1 --evidence-file report.md --json
 
 # 7. Resume in a new process: active lease + latest checkpoint, hash-verified
 python kranial.py resume --ticket T-EXAMPLE-1
@@ -374,6 +381,56 @@ wall-clock or context percentage (models cannot see context %):
   unchanged. The checkpoint prints its seq and full 64-char sha256; a
   checkpoint without its hash is not done. Heartbeat (step 5) at
   least every TTL/2 so the lease is still yours when you resume.
+- **Worker-chosen checkpoint policy (no schema change).** The worker
+  decides the policy at preflight, after inspecting the work, and
+  records the choice and reason (`policy`, `policy_reason`) in the
+  first checkpoint. Set `policy` in the checkpoint state or pass
+  `--policy`: `light` (trivial/short) checkpoints only at end/
+  milestones (`"milestone": true` or `stage: "done"`), evidence
+  optional; `batch` (large but non-critical, many micro-steps)
+  records several completed micro-steps per checkpoint, evidence
+  only when worth proving; `standard` (important/precise/risky/
+  irreversible/handoff-likely; default when absent or uncertain)
+  checkpoints each completed step, with `--evidence-file` only when
+  a completed step produced an artifact worth proving. An invalid
+  policy fails cleanly with no row written.
+- **Batched micro-steps.** Record several *completed* steps atomically
+  in one checkpoint with `--batch-steps-json` (or
+  `--batch-steps-file`): a JSON array of `{"id": ..., "status":
+  "done"}` records, merged into the hashed state under `steps`.
+  Mid-step records (`status` other than `done`), duplicate ids, and
+  a missing `stage` (the resume next step) fail with no row written.
+  Example:
+
+  ```bash
+  python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
+    --state-json '{"stage":"next gated step","policy":"batch","policy_reason":"many non-critical micro-steps"}' \
+    --require-lease --fence 1 \
+    --batch-steps-json '[{"id":"s1","status":"done"},{"id":"s2","status":"done"}]'
+  ```
+- **Prebuilt ticket packets.** `packet --ticket T-X [--json]
+  [--max-chars N]` (default 8000) renders one deterministic, bounded
+  packet a model can consume without assembling context: ticket
+  id/assignee/attempt/status/policy, original instructions bounded
+  with SHA-256/char count (page with `--instructions-limit` /
+  `--instructions-offset`), latest checkpoint seq/hash/next step,
+  lease/fence state, evidence refs (path + tool-computed hash, never
+  contents), named gate, and exact next claim/checkpoint/evidence/
+  packet commands pinned to the resolved `--db`. Same DB state =
+  same bytes (`--json`: sorted keys, fixed order). Cuts are flagged
+  (`truncated: true`); history beyond the latest checkpoint is never
+  dumped. Unknown ticket is a clean error.
+- **Auto-verify.** `verify --ticket T-X [--json] [--run-checks]
+  [--timeout N] [--max-output N]` re-hashes evidence against recorded
+  hashes, re-checks the checkpoint seq chain and stored state hashes,
+  sanity-checks lease/fence state, requires a gate row, and reports
+  acceptance checks recorded on the ticket row or latest checkpoint
+  (only those explicitly recorded fields are ever run, via the shell
+  in the caller's directory, with a timeout and bounded output tail;
+  default is verify-only, nothing executes without `--run-checks`).
+  Read-only and terse: `PASS`/`FAIL` per check, exit 0 on pass and
+  nonzero on fail; `--json` gives per-check name/status with `detail`
+  only on fail.
 - **Resume after compaction.** Start the new session with step 7
   (`resume`) before anything else: verify the lease is still held by
   you and unexpired, and that `sha256_ok: true` on the latest
@@ -383,6 +440,68 @@ wall-clock or context percentage (models cannot see context %):
   memory over the checkpoint. If the lease expired or another holder
   claimed it, re-claim and re-checkpoint with `--require-lease`
   before acting (see `KRANIAL_SEAT_GUIDE.md` §4–§5).
+
+#### Disposable one-shots: light mode, no ceremony
+
+Most tickets need the full discipline above. A disposable one-shot does
+not: one deliverable, no compaction expected, no handover. Use the
+light path, or skip Kranial entirely.
+
+- **Skip Kranial entirely** when the work is a single command with
+  nothing to resume, no shared state, and no gate: a one-off query, a
+  scratch calculation, a throwaway render. If there is no second
+  session that could need the result, a checkpoint records nothing
+  anyone will read. Revisit if the work grows a second step, a second
+  holder, or a gate.
+- **Light policy** (`--policy light`) when the ticket exists but the
+  work is still one pass: claim once, do the work, then checkpoint
+  once at the end or at a milestone (`"milestone": true` or
+  `stage: "done"`). Evidence is optional; attach it with
+  `--evidence-file` in that same call if there is a file worth
+  hashing. No per-step checkpoints, no separate evidence calls.
+- **Minimal loop.** The whole light path is three calls after
+  `add-ticket` and `claim`: one checkpoint (with evidence, if any),
+  one `packet` to confirm what was recorded, one `verify` to
+  re-hash it. `verify` needs a gate row to pass, so a light ticket
+  still records its gate before closing; use `--run-checks` only
+  when acceptance commands were explicitly recorded on the ticket
+  row or latest checkpoint.
+
+  ```bash
+  kranial claim --ticket T-EXAMPLE-1 --holder alice
+  # ... do the one-shot work ...
+  kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
+    --require-lease --fence 1 --policy light \
+    --state-json '{"stage":"done","policy":"light", ...minimum fields...}' \
+    --evidence-file report.md --json
+  kranial packet --ticket T-EXAMPLE-1 --json
+  kranial gate --ticket T-EXAMPLE-1 --gate REVIEWER --inspector reviewer --outcome APPROVED --fence 1
+  kranial verify --ticket T-EXAMPLE-1
+  ```
+
+  Fence, expiry, and state-minimum rules are unchanged: a light
+  checkpoint is still fence-checked and still writes nothing on a
+  stale fence or a non-milestone `light` state. `light` only drops
+  frequency, never correctness.
+- **Overhead, honestly.** The fixed cost of Kranial on a one-shot is
+  two calls before work (`add-ticket`, `claim`) and one checkpoint
+  after it, plus a packet/verify pass if one is wanted. No percentage
+  is claimed here: the saving from `light` over `standard` is the
+  per-step checkpoints and separate evidence/heartbeat calls that do
+  not happen, and its worth depends on how many steps the ticket
+  would otherwise have had. Measure it on the ticket at hand (the
+  sequence evidence for the one-call/packet/verify forms reports
+  synthetic call counts, output sizes, and wall times on scratch
+  databases); do not extrapolate a ratio from one run to a
+  production ticket.
+- **When light is the wrong choice.** Multi-step work, work that may
+  compact or hand over, work with several evidence files produced
+  across steps, or any gated decision that needs an intermediate
+  checkpoint to resume from: use `batch` for many non-critical
+  micro-steps, or `standard` for important, precise, risky, or
+  handoff-likely work. Dropping to `light` mid ticket is safe only
+  at a completed step; re-checkpoint with the new policy and record
+  the change in the state.
 
 All subcommands: `python kranial.py --help` (and `--help` after any
 subcommand, e.g. `python kranial.py claim --help`).
@@ -439,8 +558,9 @@ Verified against the current `main` branch (see "Evidence levels" below):
   step-by-step install plan with prerequisite checks, source and
   hash/digest pins, rollback actions, a VRAM-sized default model, and a
   smoke ticket. Plan mode writes nothing.
-- **Role contracts & topology** — six roles (`decomposer`, `worker`,
-  `inspector`, `gatekeeper`, optional `router`, optional `orchestrator`)
+- **Role contracts & topology** — seven roles (`decomposer`, `worker`,
+  `inspector`, `gatekeeper`, optional `router`, optional `orchestrator`,
+  optional `orchestrator-starter` (recommended multi-seat default))
   stored as contracts in
   `agent_profile.role` (no migration). Novice default: one seat, one
   model, roles worn as passes with structural gate separation and a
@@ -566,6 +686,30 @@ scratch DB under a job folder. Migrations are forward-only and
 idempotent: fresh installs apply `[1..10]`; re-running applies
 nothing.
 
+### Isolated project homes (`kranial project`)
+
+Project isolation lives in tooling; production injection stays seamless
+(`--db` / `$KRANIAL_DB` / `$KRANIAL_HOME` resolve exactly as before
+outside `project`). A test/benchmark arm is just a named project, e.g.
+`--name test-arm-b`.
+
+```sh
+kranial project setup --home <project-home> [--name <name>]  # creates <project-home>/,
+                                                 # data/kranial.sqlite, workspace/
+                                                 # (+ config.json project_name if --name)
+kranial project run --home <project-home> -- <command...>  # KRANIAL_HOME/KRANIAL_DB
+                                                 # set for the child only;
+                                                 # no shell, exit code passed through
+kranial project env --home <project-home>              # prints KRANIAL_HOME=… / KRANIAL_DB=…
+```
+
+`setup` refuses a path that exists non-empty, is already a kranial home,
+is the default home (`~/.kranial`) or inside it, or is the filesystem
+root — with no partial writes on refusal. `run` and `env` refuse a
+missing or uninitialised project home and the default home. Prefer
+`project run` for smoke checks so a bare `kranial` inside the child always
+resolves the project DB, never the live one.
+
 Role tool restrictions (grant the least the harness allows):
 orchestrator — ticket creation, `ticket lint`, dispatch, and
 return-check only; no unrestricted write to the DB or deliverables
@@ -600,9 +744,10 @@ when `user_version` is behind the latest; re-running applies nothing.
 
 ## Roles & topology
 
-Roles are **contracts, not required seats**: six contracts —
+Roles are **contracts, not required seats**: seven contracts —
 `decomposer`, `worker`, `inspector`, `gatekeeper`, optional `router`,
-and optional `orchestrator` — each with responsibilities, forbidden actions, inputs,
+optional `orchestrator` (ticket-control-only advanced), and optional
+`orchestrator-starter` (recommended multi-seat default) — each with responsibilities, forbidden actions, inputs,
 outputs, gates, lifecycle steps, and a paste-ready Soul block.
 Stored in the existing `agent_profile.role` column (no migration). One seat may wear several roles on different passes;
 gate separation is structural — the worker pass never records the

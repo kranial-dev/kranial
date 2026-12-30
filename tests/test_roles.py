@@ -5,6 +5,7 @@ T-KRANIAL-ROLES-TOPOLOGY. Roles are contracts, not required seats; no
 migration — roles live in the existing agent_profile.role column. No
 live DB touched: every test runs on a temp scratch DB.
 """
+import hashlib
 import json
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import kranial as k  # noqa: E402
+from kranial import marker as _marker  # noqa: E402
 
 
 def run_cli(*argv, db):
@@ -58,16 +60,20 @@ class RolesTests(unittest.TestCase):
                 (seat_id,)).fetchone()["role"]
 
     # -- contracts ------------------------------------------------------
-    def test_six_role_contracts_router_and_orchestrator_optional(self):
+    def test_seven_role_contracts_router_and_orchestrator_optional(self):
         self.assertEqual(list(k.ROLE_CONTRACTS),
                          ["decomposer", "worker", "inspector",
-                          "gatekeeper", "router", "orchestrator"])
+                          "gatekeeper", "router", "orchestrator",
+                          "orchestrator-starter"])
         for name, c in k.ROLE_CONTRACTS.items():
             self.assertTrue(c["does"] and c["does_not"] and c["soul_block"],
                             name)
             self.assertIn(name, (c["soul_block"] or "").lower(), name)
         self.assertTrue(k.ROLE_CONTRACTS["router"]["optional"])
         self.assertTrue(k.ROLE_CONTRACTS["orchestrator"]["optional"])
+        self.assertIn("ticket-control-only advanced",
+                      k.ROLE_CONTRACTS["orchestrator"]["summary"].lower())
+        self.assertTrue(k.ROLE_CONTRACTS["orchestrator-starter"]["optional"])
         self.assertEqual([n for n, c in k.ROLE_CONTRACTS.items()
                           if not c["optional"]],
                          ["decomposer", "worker", "inspector", "gatekeeper"])
@@ -90,12 +96,52 @@ class RolesTests(unittest.TestCase):
         self.assertIn("Inspector:", res.stdout)
         self.assertIn("REVIEWER", res.stdout)
 
+    def test_orchestrator_starter_contract_and_proposal(self):
+        starter = k.ROLE_CONTRACTS["orchestrator-starter"]
+        self.assertTrue(starter["optional"])
+        self.assertTrue(starter["soul_block"].startswith(
+            "Orchestrator-starter: 1. "))
+        for phrase in ("project run --home", "project_name", "project_home",
+                       "never use a bare or legacy DB", "one-deliverable",
+                       "ticket lint", "exactly one named worker",
+                       "dependencies are verified", "parallel only when",
+                       "bounded", "verify", "byte-exact", "byte count",
+                       "sha256", "light", "batch", "standard",
+                       "first checkpoint", "policy_reason", "surgical"):
+            self.assertIn(phrase, starter["soul_block"], phrase)
+        self.assertEqual(starter["soul_block"],
+                         _marker.STANDARD_ROLE_TEMPLATES["orchestrator-starter"])
+        self.assertEqual(
+            _marker.role_template_hash("orchestrator-starter"),
+            hashlib.sha256(
+                ("role=orchestrator-starter\ntemplate=1\n"
+                 + starter["soul_block"]).encode("utf-8")).hexdigest())
+        self.assertEqual(
+            k._propose_role({"role": "starter lead",
+                             "display_name": "Starter"}),
+            "orchestrator-starter")
+        self.assertEqual(
+            k._propose_role({"role": "", "display_name": "orchestrator"}),
+            "orchestrator")
+
+    def test_orchestrator_starter_roles_show_cli(self):
+        res = run_cli("roles", "show", "--role", "orchestrator-starter",
+                      db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Orchestrator-starter: 1. ", res.stdout)
+        self.assertIn("project run --home", res.stdout)
+        res = run_cli("marker", "setup", "--help", db=self.db)
+        self.assertIn("orchestrator-starter", res.stdout)
+        res = run_cli("marker", "migrate", "--help", db=self.db)
+        self.assertIn("orchestrator-starter", res.stdout)
+
     # -- novice ---------------------------------------------------------
     def test_novice_single_model_gate_separation(self):
         topo = k.novice_topology()
         self.assertEqual((topo["seats"], topo["models"]), (1, 1))
         self.assertTrue(topo["human_final_gate"])
-        self.assertEqual(topo["optional_roles_omitted"], ["router", "orchestrator"])
+        self.assertEqual(topo["optional_roles_omitted"],
+                         ["router", "orchestrator", "orchestrator-starter"])
         self.assertEqual(len(topo["setup_steps"]), 7)
         self.assertTrue(any("ticket lint" in s for s in topo["setup_steps"]))
         self.assertTrue(any("Soul" in s for s in topo["setup_steps"]))
@@ -120,6 +166,7 @@ class RolesTests(unittest.TestCase):
         self.assertEqual(by_seat, {"reviewer": "inspector", "alice": "worker",
                                    "lead": "decomposer"})
         self.assertIn("gatekeeper", prop["gaps"])
+        self.assertNotIn("orchestrator-starter", prop["gaps"])
         self.assertTrue(prop["multi_seat"] and prop["router_optional"])
         res = run_cli("roles", "topology", "--mode", "veteran", "--json",
                       db=self.db)
@@ -317,6 +364,42 @@ class PresetsTests(RolesTests):
         for heading in ("Seats/roles", "Soul blocks", "Gate policy",
                         "Hardware/model", "Upgrade"):
             self.assertIn(heading, doc)
+
+
+class LeanTemplateSyncTests(unittest.TestCase):
+    """T-KRANIAL-OVERHEAD-4: every standard template is byte-identical
+    in ROLE_CONTRACTS and STANDARD_ROLE_TEMPLATES, hash-pinned, and
+    keeps its role-exclusive positive numbered steps."""
+
+    def test_all_templates_synced_and_hash_pinned(self):
+        self.assertEqual(list(_marker.STANDARD_ROLE_TEMPLATES),
+                         list(k.ROLE_CONTRACTS))
+        for name, template in _marker.STANDARD_ROLE_TEMPLATES.items():
+            self.assertEqual(template, k.ROLE_CONTRACTS[name]["soul_block"], name)
+            self.assertEqual(_marker.role_template_hash(name),
+                             hashlib.sha256(
+                                 f"role={name}\ntemplate=1\n{template}"
+                                 .encode()).hexdigest(), name)
+            self.assertTrue(template.startswith(name.capitalize()), name)
+            self.assertIn("1. ", template, name)
+            self.assertNotIn("before any long", template, name)
+            self.assertNotIn("before every long", template, name)
+
+    def test_role_exclusive_forms_survive(self):
+        worker = k.ROLE_CONTRACTS["worker"]["soul_block"]
+        self.assertIn("Checkpoint per the chosen policy, never "
+                      "mid-step and never before compaction", worker)
+        self.assertIn("--evidence-file", worker)
+        self.assertIn("--policy light|batch|standard", worker)
+        self.assertNotIn("strict", worker)
+        self.assertIn("Choose the checkpoint policy at preflight", worker)
+        self.assertIn("policy_reason", worker)
+        self.assertIn("Uncertain: default `standard`", worker)
+        self.assertIn("kranial packet --ticket", worker)
+        self.assertNotIn("never claim a lease",
+                         k.ROLE_CONTRACTS["orchestrator"]["soul_block"].lower())
+        self.assertIn("Consult mode (read-only)",
+                      k.ROLE_CONTRACTS["gatekeeper"]["soul_block"])
 
 
 if __name__ == "__main__":

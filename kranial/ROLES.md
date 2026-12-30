@@ -34,7 +34,7 @@ Inspector — read/verify files, hashes, diffs, and tests; record the
 gate only. Decomposer — write tickets only. Router — pass through
 verbatim only.
 
-## The six role contracts
+## The seven role contracts
 
 | Role | Optional | One line | Gate recorded |
 | --- | --- | --- | --- |
@@ -43,7 +43,8 @@ verbatim only.
 | `inspector` | no | Independently checks actual files/hashes/diffs/tests against the ticket. | `REVIEWER` |
 | `gatekeeper` | no | Final, human gate: canon, method, visual approval, batch, promotion, spending, merge. | `HUMAN` (word-for-word `--verbatim`); `LEAD` only for method sign-off / before-v4 |
 | `router` | **yes** | Hands a ticket verbatim to exactly one named worker; returns the result faithfully. | none — routing is not a gate |
-| `orchestrator` | **yes** | Checks the atomic packet, dispatches to exactly one named worker or decomposer, verifies returns from disk. Single marker block; router is an optional layer only for complex multi-channel/department setups, not a forced sub-pass. | none — dispatch/return-check is not a gate |
+| `orchestrator` | **yes** | Ticket-control-only advanced profile. Checks the atomic packet, dispatches to exactly one named worker or decomposer, verifies returns from disk. Single marker block; router is an optional layer only for complex multi-channel/department setups, not a forced sub-pass. | none — dispatch/return-check is not a gate |
+| `orchestrator-starter` | **yes** | Recommended multi-seat default. Project-home-first starter: decomposes into atomic one-deliverable tickets, dispatches to exactly one named worker by skill/folder access, verifies returns from disk, escalates to the human final gate. | none — REVIEWER first, then the named gate; final gate human |
 
 Full contracts (does / does-not / inputs / outputs / lifecycle steps /
 paste-ready Soul block) are the single source of truth in
@@ -59,10 +60,13 @@ python kranial.py roles show --role worker [--json]   # incl. Soul block
 Each contract carries one paste-ready block. Novices paste all four
 non-optional blocks into their **one** seat's Soul and wear them as
 passes; veterans paste the blocks for the roles their seats actually
-hold. `roles show --role orchestrator` (and `--role router`) gives
-the optional blocks:
+hold. `roles show --role orchestrator-starter` (the recommended
+multi-seat default; `--role orchestrator` is the
+ticket-control-only advanced profile, and `--role router`)
+gives the optional blocks:
 
 ```sh
+python kranial.py roles show --role orchestrator-starter
 python kranial.py roles show --role orchestrator
 python kranial.py roles show --role worker
 python kranial.py roles show --role inspector

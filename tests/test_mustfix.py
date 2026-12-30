@@ -67,9 +67,11 @@ class InjectionTests(unittest.TestCase):
         worker = k.ROLE_CONTRACTS["worker"]["soul_block"]
         self.assertLess(worker.index("Preflight feasibility"),
                         worker.index("claim first"))
+        self.assertLess(worker.index("Choose the checkpoint policy"),
+                        worker.index("claim first"))
         self.assertLess(worker.index("claim first"),
-                        worker.index("checkpoint after every completed step"))
-        self.assertLess(worker.index("checkpoint after every completed step"),
+                        worker.index("Checkpoint per the chosen policy"))
+        self.assertLess(worker.index("Checkpoint per the chosen policy"),
                         worker.index("evidence add"))
         self.assertIn("Stop at the named gate", worker)
         inspector = k.ROLE_CONTRACTS["inspector"]["soul_block"]

@@ -1333,6 +1333,7 @@ class DashboardPolishTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Path(self.tmp.name) / "scratch.sqlite"
+        self.out = Path(self.tmp.name) / "dashboard.html"
         k.migrate(self.db)
 
     def tearDown(self):
@@ -1343,7 +1344,7 @@ class DashboardPolishTests(unittest.TestCase):
                 "--attempt", "v1", "--status", "OPEN", db=self.db)
         run_cli("claim", "--ticket", "T-D1", "--holder", "alice",
                 "--ttl-seconds", "3600", db=self.db)
-        res = run_cli("dashboard", "--json", db=self.db)
+        res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         d = json.loads(res.stdout)
         self.assertEqual(d["metrics"]["tickets"]["total"], 1)

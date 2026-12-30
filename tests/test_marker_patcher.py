@@ -338,5 +338,46 @@ class MarkerTests(unittest.TestCase):
         self.assertIsNone(show_custom["template_hash"])
 
 
+class RoleAwareInjectionTests(unittest.TestCase):
+    """Common block is role-aware: claim-first only for claim roles."""
+
+    _BASE = {"db_path": "data/kranial.sqlite",
+             "cli_invocation": "kranial --db data/kranial.sqlite",
+             "holder": "seat", "seat_id": "seat-1",
+             "target_path": "AGENTS.md"}
+
+    def _body(self, role=None):
+        variables = dict(self._BASE)
+        if role:
+            variables["role"] = role
+        return m.canonical_body(variables)
+
+    def test_claim_first_only_for_claim_roles(self):
+        for role in m.CLAIM_FIRST_ROLES:
+            body = self._body(role)
+            self.assertIn("claim your lease first", body, role)
+            self.assertNotIn("check the ticket packet and original "
+                             "instructions first", body, role)
+        for role in ("orchestrator", "router", "gatekeeper"):
+            body = self._body(role)
+            self.assertNotIn("claim your lease first", body, role)
+            self.assertIn("check the ticket packet and original "
+                          "instructions first", body, role)
+        # No-role / legacy blocks keep the claim-first text.
+        self.assertIn("claim your lease first", self._body())
+
+    def test_injection_variant_does_not_change_template_hash(self):
+        # template_hash covers the template definition only, so the
+        # role-aware first line changes the body hash, not the template.
+        for role in m.STANDARD_ROLE_TEMPLATES:
+            self.assertEqual(m.role_template_hash(role),
+                             hashlib.sha256(
+                                 f"role={role}\ntemplate=1\n"
+                                 f"{m.STANDARD_ROLE_TEMPLATES[role]}"
+                                 .encode()).hexdigest(), role)
+        self.assertNotEqual(m.body_hash(self._body("worker")),
+                            m.body_hash(self._body("orchestrator")))
+
+
 if __name__ == "__main__":
     unittest.main()

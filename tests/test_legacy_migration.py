@@ -46,7 +46,7 @@ class LegacyMigrationTests(unittest.TestCase):
 
     def test_template_flags_and_consult_standard(self):
         worker = m.STANDARD_ROLE_TEMPLATES["worker"]
-        self.assertIn("checkpoint after every completed step, never "
+        self.assertIn("Checkpoint per the chosen policy, never "
                       "mid-step and never before compaction", worker)
         self.assertNotIn("before any long", worker)
         self.assertNotIn("before compaction", worker.split("never ")[0])
