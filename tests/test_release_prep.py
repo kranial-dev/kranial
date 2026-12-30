@@ -90,7 +90,8 @@ class ReleasePrepTests(unittest.TestCase):
         self._add("Keep the original plan.")
         run_cli("claim", "--ticket", "T-RP", "--holder", "alice", db=self.db)
         run_cli("checkpoint", "--ticket", "T-RP", "--holder", "alice",
-                "--state-json", '{"stage": "next gated step"}', db=self.db)
+                "--state-json", '{"stage": "next gated step"}', "--fence", "1",
+                db=self.db)
         fresh = json.loads(run_cli("resume", "--ticket", "T-RP",
                                    "--reason", "fresh", db=self.db).stdout)
         self.assertEqual(fresh["preamble"]["reason"], "fresh")

@@ -70,8 +70,11 @@ the ticket's original instructions, stored verbatim by add-ticket and
 surfaced (bounded, paged) only on explicit resume / trigger.
 v9 adds the marker registry: registered seats and their managed
 #kranial block versions, used by `marker setup/patch/migrate`.
+v10 adds fencing tokens: a per-ticket monotonic high-water counter
+and a fence column on lease/checkpoint/evidence/ticket_gate, issued
+at claim and validated on every later write (0 = pre-v10 legacy).
 
-Migrations live in migrations/ (v1..v9), applied forward-only and
+Migrations live in migrations/ (v1..v10), applied forward-only and
 idempotently by `migrate`, tracked in schema_migrations + PRAGMA user_version.
 """
 
@@ -105,7 +108,8 @@ MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
               (6, SQL_DIR / "0006_layered_stack.sql"),
               (7, SQL_DIR / "0007_gatekeeper_profile.sql"),
               (8, SQL_DIR / "0008_original_instructions.sql"),
-              (9, SQL_DIR / "0009_marker_registry.sql")]
+              (9, SQL_DIR / "0009_marker_registry.sql"),
+              (10, SQL_DIR / "0010_fencing.sql")]
 # Default bound for original-instructions surfacing on resume (chars).
 # Pages are requested with --instructions-offset / --instructions-limit;
 # the full text is never dumped whole by default.
@@ -138,10 +142,61 @@ def _fmt_iso(dt):
     return dt.astimezone(SGT).isoformat(timespec="seconds")
 
 
+SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _check_db_header(db: Path) -> None:
+    """Guard an existing DB file before sqlite3 ever opens it.
+
+    A non-empty file without the SQLite header is not a database:
+    refuse with one actionable line, leave the file byte-for-byte
+    unchanged, and never let sqlite3 create/truncate/repair it. A
+    zero-byte file is a fresh empty database (sqlite default)."""
+    try:
+        size = db.stat().st_size
+    except OSError:
+        return
+    if size == 0:
+        return
+    with open(db, "rb") as fh:
+        header = fh.read(len(SQLITE_HEADER))
+    if header != SQLITE_HEADER:
+        raise SystemExit(
+            f"error: {db} is not a SQLite database "
+            f"(expected header {SQLITE_HEADER!r}, found {header!r}); "
+            f"file left unchanged — check --db / $KRANIAL_DB / config db "
+            f"points at a Kranial SQLite file, back it up, then run "
+            f"`migrate` on a fresh path if it was meant to be new")
+
+
 def connect(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
+    existed = db.exists()
+    _check_db_header(db)
     conn = sqlite3.connect(str(db))
     conn.row_factory = sqlite3.Row
+    if existed:
+        # Integrity before any pragma that can write: a corrupt file
+        # must fail cleanly here, never as a traceback from a later
+        # statement, and the file is only read up to this point.
+        try:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        except sqlite3.DatabaseError as exc:
+            conn.close()
+            raise SystemExit(
+                f"error: {db} is a corrupt SQLite database "
+                f"(integrity_check: {exc}); file left unchanged — "
+                f"restore the latest backup from the backup dir "
+                f"(see README: Database safety) before retrying")
+        bad = [r[0] for r in rows if r and r[0] != "ok"]
+        if bad:
+            conn.close()
+            raise SystemExit(
+                f"error: {db} is a corrupt SQLite database "
+                f"(integrity_check: {'; '.join(bad[:3])}); "
+                f"file left unchanged — restore the latest backup "
+                f"from the backup dir (see README: Database safety) "
+                f"before retrying")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -1270,6 +1325,64 @@ def _active_lease(conn, ticket_id):
     return conn.execute(
         "SELECT * FROM lease WHERE ticket_id = ? AND released_at IS NULL",
         (ticket_id,)).fetchone()
+
+
+def _has_column(conn, table, column):
+    return any(r[1] == column for r in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def _lease_fence(lease):
+    return int(lease["fence"]) if lease and "fence" in lease.keys() else 0
+
+
+def _validate_fence(conn, ticket_id, fence=None, *, holder=None,
+                    check_holder=False, at=None, require_lease=False):
+    """Validate a write's fence against the active lease (schema v10).
+
+    Returns the effective fence to store (0 on a pre-v10 DB / legacy
+    lease / no active lease). A fenced active lease (>0) requires
+    --fence to equal it exactly; a legacy fence=0 lease accepts an
+    omitted --fence or an explicit 0. When --fence is supplied, an
+    active unexpired lease must exist and match. Holder is checked
+    only when check_holder (checkpoint/close); gate/evidence do not
+    require the writer to be the claim holder. No row is written by
+    callers when this raises — it runs before the INSERT."""
+    if not _has_column(conn, "lease", "fence"):
+        return 0
+    cur = _active_lease(conn, ticket_id)
+    now = at if at is not None else datetime.now(SGT)
+    if require_lease:
+        if not cur or (check_holder and cur["holder"] != holder):
+            raise SystemExit(
+                f"error: --require-lease: {ticket_id} not leased by {holder}")
+        if datetime.fromisoformat(cur["expires_at"]) <= now:
+            raise SystemExit(
+                f"error: --require-lease: lease for {ticket_id} "
+                f"expired at {cur['expires_at']}")
+    elif check_holder and cur is not None and cur["holder"] != holder:
+        raise SystemExit(f"error: {ticket_id} not leased by {holder}")
+    active_fence = _lease_fence(cur)
+    if fence is None:
+        if active_fence > 0:
+            raise SystemExit(
+                f"error: --fence missing != active fence {active_fence} "
+                f"for {ticket_id} (held by {cur['holder']} until "
+                f"{cur['expires_at']}) — stale write rejected, "
+                "reclaim and resume before writing again")
+        return 0
+    if fence < 0:
+        raise SystemExit(f"error: --fence must be >= 0, got {fence}")
+    if not cur or datetime.fromisoformat(cur["expires_at"]) <= now:
+        raise SystemExit(
+            f"error: --fence {fence} for {ticket_id} but no unexpired "
+            "active lease — reclaim and resume before writing again")
+    if fence != active_fence:
+        raise SystemExit(
+            f"error: --fence {fence} != active fence {active_fence} "
+            f"for {ticket_id} (held by {cur['holder']} until "
+            f"{cur['expires_at']}) — stale write rejected, "
+            "reclaim and resume before writing again")
+    return fence
 
 
 def cmd_migrate(args):
@@ -2724,7 +2837,35 @@ def cmd_add_ticket(args):
     # attempt progression in place — never a second row, never a duplicate
     # error. created_date/assignee of the first registration stand; an
     # explicit --attempt advances the row, an explicit --status updates it.
+    # --ticket-json supplies the same flat fields as JSON (explicit flags
+    # win); nested/malformed shape, unknown keys, and invented
+    # hash/evidence fields are rejected before any write.
+    json_data = None
+    if getattr(args, "ticket_json", None):
+        try:
+            json_data = json.loads(
+                Path(args.ticket_json).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"error: --ticket-json: cannot read/parse "
+                             f"{args.ticket_json}: {exc} (expected a flat "
+                             f"JSON object with string fields "
+                             f"{list(STRUCTURED_TICKET_KEYS)})")
+        checked = validate_structured_ticket(json_data)
+        if not checked["ok"]:
+            raise SystemExit("error: --ticket-json: " + "; ".join(checked["errors"]))
+    if json_data:
+        args.ticket = getattr(args, "ticket", None) or json_data.get("ticket")
+        args.assignee = getattr(args, "assignee", None) or json_data.get("assignee")
+        args.attempt = getattr(args, "attempt", None) or json_data.get("attempt")
+        args.status = getattr(args, "status", None) or json_data.get("status")
+        args.created_date = getattr(args, "created_date", None) or json_data.get("created_date")
+    if not getattr(args, "ticket", None) or not getattr(args, "assignee", None):
+        raise SystemExit("error: add-ticket needs --ticket and --assignee "
+                         "(or --ticket-json with string fields 'ticket' "
+                         "and 'assignee')")
     instructions = getattr(args, "instructions", None)
+    if json_data and instructions is None:
+        instructions = json_data.get("instructions")
     if getattr(args, "instructions_file", None):
         instructions = Path(args.instructions_file).read_text(encoding="utf-8")
     if instructions is not None:
@@ -2734,6 +2875,14 @@ def cmd_add_ticket(args):
         instructions_hash = None
     with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "ticket")
+        known = _registered_seat_ids(conn)
+        if (not conn.execute("SELECT 1 FROM ticket WHERE id = ?",
+                             (args.ticket,)).fetchone()
+                and known and args.assignee not in known):
+            raise SystemExit(f"error: assignee {args.assignee!r} is not a "
+                             f"registered seat (known seats: "
+                             f"{', '.join(sorted(known))}); expected a "
+                             f"seat_id from `agent list` / `agent add`")
         if conn.execute("SELECT 1 FROM ticket WHERE id = ?", (args.ticket,)).fetchone():
             sets, params = [], []
             if args.attempt is not None:
@@ -2783,19 +2932,41 @@ def cmd_claim(args):
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "lease")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            pass  # already inside a transaction
         cur = _active_lease(conn, args.ticket)
         if cur and datetime.fromisoformat(cur["expires_at"]) > at and cur["holder"] != holder:
+            conn.rollback()
             raise SystemExit(
                 f"error: {args.ticket} leased by {cur['holder']} until {cur['expires_at']}")
         if cur:
             conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
                          (_fmt_iso(at), cur["id"]))
-        conn.execute(
-            "INSERT INTO lease (ticket_id, holder, acquired_at, heartbeat_at, expires_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (args.ticket, holder, _fmt_iso(at), _fmt_iso(at), expires))
+        # Fencing (v10): every claim — first, handover, expiry reclaim,
+        # or same-holder re-claim — increments the per-ticket high-water
+        # and issues it as this lease's fence. Never reset on release.
+        fence = 0
+        if _has_column(conn, "ticket", "fence_high_water") and _has_column(conn, "lease", "fence"):
+            conn.execute(
+                "UPDATE ticket SET fence_high_water = fence_high_water + 1 WHERE id = ?",
+                (args.ticket,))
+            fence = conn.execute(
+                "SELECT fence_high_water FROM ticket WHERE id = ?",
+                (args.ticket,)).fetchone()[0]
+        if fence:
+            conn.execute(
+                "INSERT INTO lease (ticket_id, holder, acquired_at, heartbeat_at, expires_at, fence)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (args.ticket, holder, _fmt_iso(at), _fmt_iso(at), expires, fence))
+        else:
+            conn.execute(
+                "INSERT INTO lease (ticket_id, holder, acquired_at, heartbeat_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (args.ticket, holder, _fmt_iso(at), _fmt_iso(at), expires))
         conn.commit()
-    print(f"claimed {args.ticket} for {holder} until {expires}")
+    print(f"claimed {args.ticket} for {holder} fence={fence} until {expires}")
 
 
 def cmd_heartbeat(args):
@@ -2815,6 +2986,13 @@ def cmd_heartbeat(args):
             raise SystemExit(f"error: {args.ticket} not leased by {args.holder}")
         if datetime.fromisoformat(cur["expires_at"]) <= at:
             raise SystemExit(f"error: lease for {args.ticket} expired at {cur['expires_at']}")
+        if getattr(args, "fence", None) is not None and _has_column(conn, "lease", "fence") \
+                and args.fence != _lease_fence(cur):
+            raise SystemExit(
+                f"error: --fence {args.fence} != active fence {_lease_fence(cur)} "
+                f"for {args.ticket} (held by {cur['holder']} until "
+                f"{cur['expires_at']}) — stale heartbeat rejected, "
+                "reclaim before writing again")
         expires = _fmt_iso(at + timedelta(seconds=args.ttl_seconds))
         conn.execute("UPDATE lease SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
                      (_fmt_iso(at), expires, cur["id"]))
@@ -2822,7 +3000,7 @@ def cmd_heartbeat(args):
     print(f"heartbeat {args.ticket} for {args.holder} until {expires}")
 
 
-def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None):
+def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None, fence=0):
     """Insert one canonical, hashed checkpoint row; returns (seq, digest).
     seq defaults to next = MAX(seq)+1 computed under BEGIN IMMEDIATE so
     concurrent writers cannot pick the same seq; an explicit seq that is
@@ -2846,10 +3024,16 @@ def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None):
             raise SystemExit(
                 f"error: seq {seq} already exists for {ticket_id} — "
                 "omit --seq for the next seq, or pick a free one")
-    conn.execute(
-        "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
-        " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (ticket_id, holder, seq, canonical, digest, now_sgt()))
+    if _has_column(conn, "checkpoint", "fence"):
+        conn.execute(
+            "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
+            " created_at, fence) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (ticket_id, holder, seq, canonical, digest, now_sgt(), fence))
+    else:
+        conn.execute(
+            "INSERT INTO checkpoint (ticket_id, holder, seq, state_json, state_sha256,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (ticket_id, holder, seq, canonical, digest, now_sgt()))
     return seq, digest
 
 
@@ -2884,6 +3068,10 @@ def cmd_close(args):
             raise SystemExit(f"error: {args.ticket} not leased by {args.holder}")
         if datetime.fromisoformat(cur["expires_at"]) <= at:
             raise SystemExit(f"error: lease for {args.ticket} expired at {cur['expires_at']}")
+        # Fence validated before any write; the lease release below is
+        # part of this same transaction (auto-release on close).
+        fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None),
+                                holder=args.holder, check_holder=True, at=at)
         if not conn.execute("SELECT 1 FROM checkpoint WHERE ticket_id = ?",
                             (args.ticket,)).fetchone():
             raise SystemExit(f"error: {args.ticket} has no checkpoint — checkpoint first")
@@ -2903,7 +3091,8 @@ def cmd_close(args):
                 raise SystemExit(f"error: state is not JSON: {exc}")
             state.setdefault("stage", "done")
             state.setdefault("outcome", args.outcome)
-        seq, digest = _write_checkpoint(conn, args.ticket, args.holder, state)
+        seq, digest = _write_checkpoint(conn, args.ticket, args.holder, state,
+                                        fence=fence)
         conn.execute(
             "UPDATE ticket SET status = ?, gate = ?, closed_date = ? WHERE id = ?",
             (args.outcome, last_gate["gate"], _fmt_iso(at)[:10], args.ticket))
@@ -2911,7 +3100,7 @@ def cmd_close(args):
                      (_fmt_iso(at), cur["id"]))
         conn.commit()
     print(f"closed {args.ticket} outcome={args.outcome} gate={last_gate['gate']} "
-          f"checkpoint seq={seq} sha256={digest} lease released")
+          f"checkpoint seq={seq} sha256={digest} fence={fence} lease released")
 
 
 def cmd_checkpoint(args):
@@ -2927,20 +3116,23 @@ def cmd_checkpoint(args):
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
-        if args.require_lease:
-            _require_table(conn, "lease")
-            cur = _active_lease(conn, args.ticket)
-            if not cur or cur["holder"] != args.holder:
-                raise SystemExit(
-                    f"error: --require-lease: {args.ticket} not leased by {args.holder}")
-            if datetime.fromisoformat(cur["expires_at"]) <= datetime.now(SGT):
-                raise SystemExit(
-                    f"error: --require-lease: lease for {args.ticket} "
-                    f"expired at {cur['expires_at']}")
+        if _has_table(conn, "lease"):
+            # Fence boundary (v10, tightened): whenever a lease table
+            # exists, always validate. An active fenced lease (>0)
+            # requires the matching --fence even on a plain checkpoint;
+            # fence 0 is preserved only where there is no lease or
+            # the lease is a pre-v10 legacy fence-0 lease.
+            fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None),
+                                    holder=args.holder,
+                                    check_holder=bool(args.require_lease
+                                                      or getattr(args, "fence", None) is not None),
+                                    require_lease=args.require_lease)
+        else:
+            fence = 0
         seq, digest = _write_checkpoint(conn, args.ticket, args.holder, parsed,
-                                        seq=args.seq)
+                                        seq=args.seq, fence=fence)
         conn.commit()
-    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest}")
+    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest} fence={fence}")
 
 
 def cmd_resume(args):
@@ -2968,12 +3160,21 @@ def cmd_resume(args):
                     "conflict_detail": "", "next_step": None,
                     "latest_checkpoint_seq": None,
                     "latest_checkpoint_sha256": None,
+                    "fence": _lease_fence(lease) if lease else None,
+                    "fence_status": "none",
+                    "latest_checkpoint_fence": None,
                     "original_instructions": None}
         out = {"ticket": args.ticket, "reason": reason, "preamble": preamble,
                "lease": dict(lease) if lease else None, "checkpoint": None}
         if row:
             preamble["latest_checkpoint_seq"] = row["seq"]
             preamble["latest_checkpoint_sha256"] = row["state_sha256"]
+            if "fence" in row.keys():
+                preamble["latest_checkpoint_fence"] = int(row["fence"])
+                if lease and preamble["latest_checkpoint_fence"] == _lease_fence(lease):
+                    preamble["fence_status"] = "current"
+                elif lease:
+                    preamble["fence_status"] = "stale"
             ok = hashlib.sha256(row["state_json"].encode("utf-8")).hexdigest() == row["state_sha256"]
             if not ok:
                 print(f"warning: checkpoint seq={row['seq']} sha256 mismatch", file=sys.stderr)
@@ -3062,20 +3263,42 @@ def cmd_evidence_add(args):
             f"error: --sha256 {args.sha256} != computed {computed_sha} for {args.path}")
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
-        conn.execute(
-            "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256, width, height,"
-            " opaque, bbox, in_repo, committed_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (args.ticket, args.path, args.kind, computed_bytes, computed_sha,
-             args.width, args.height, args.opaque, args.bbox,
-             1 if args.in_repo else 0, args.committed_sha))
+        holder = getattr(args, "holder", None) or None
+        if getattr(args, "fence", None) is not None or holder:
+            _require_table(conn, "lease")
+            fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None),
+                                    holder=holder, check_holder=bool(holder))
+        else:
+            # Back-compat: no --fence/--holder still validates against a
+            # fenced active lease (missing fence is then a stale-write error).
+            fence = _validate_fence(conn, args.ticket, None) if _has_table(conn, "lease") else 0
+        if _has_column(conn, "evidence", "fence"):
+            conn.execute(
+                "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256, width, height,"
+                " opaque, bbox, in_repo, committed_sha, fence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.path, args.kind, computed_bytes, computed_sha,
+                 args.width, args.height, args.opaque, args.bbox,
+                 1 if args.in_repo else 0, args.committed_sha, fence))
+        else:
+            conn.execute(
+                "INSERT INTO evidence (ticket_id, path, kind, bytes, sha256, width, height,"
+                " opaque, bbox, in_repo, committed_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.path, args.kind, computed_bytes, computed_sha,
+                 args.width, args.height, args.opaque, args.bbox,
+                 1 if args.in_repo else 0, args.committed_sha))
         conn.commit()
     print(f"evidence recorded for {args.ticket}: {args.path} "
-          f"bytes={computed_bytes} sha256={computed_sha}")
+          f"bytes={computed_bytes} sha256={computed_sha} fence={fence}")
 
 
 def cmd_gate(args):
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
+        # Inspector gate (v10): validate fence + unexpired lease, NOT
+        # holder — the inspector is a separate seat from the claim holder.
+        # No active lease and no --fence keeps the pre-v10 legacy path.
+        fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None)) \
+            if _has_table(conn, "lease") else 0
         inspector = (getattr(args, "inspector", None) or "").strip()
         if not inspector:
             if args.gate == "HUMAN":
@@ -3087,14 +3310,21 @@ def cmd_gate(args):
                 # Non-HUMAN gates keep the historical lowercase labels.
                 inspector = {"REVIEWER": "reviewer", "LEAD": "lead"}.get(
                     args.gate, "human")
-        conn.execute(
-            "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
-            " decision_md_anchor) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (args.ticket, args.gate, inspector, args.outcome,
-             args.at or now_sgt(), args.verbatim, args.decision_md_anchor))
+        if _has_column(conn, "ticket_gate", "fence"):
+            conn.execute(
+                "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
+                " decision_md_anchor, fence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.gate, inspector, args.outcome,
+                 args.at or now_sgt(), args.verbatim, args.decision_md_anchor, fence))
+        else:
+            conn.execute(
+                "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
+                " decision_md_anchor) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.gate, inspector, args.outcome,
+                 args.at or now_sgt(), args.verbatim, args.decision_md_anchor))
         conn.commit()
     print(f"gate {args.outcome} recorded for {args.ticket} "
-          f"(gate={args.gate} inspector={inspector})")
+          f"(gate={args.gate} inspector={inspector} fence={fence})")
 
 
 def _fts_query(query: str) -> str:
@@ -3157,12 +3387,19 @@ ROLE_CONTRACTS = {
         "gates": ["REVIEWER inspection of ticket completeness before dispatch"],
         "lifecycle": ["ticket schema", "ticket lint --file <ticket>"],
         "soul_block": (
-            "Decomposer: split intent into one-deliverable tickets in the "
-            "atomic format (assignee, attempt, inputs, deliverable, "
-            "constraints, prior failures, must-remain-unchanged, acceptance "
-            "check, named gate). Never execute production work, approve "
-            "your own tickets, or merge. Lint every ticket with "
-            "`ticket lint` before dispatch."),
+            "Decomposer: 1. Take the producer intent and the approved method and "
+            "canon. 2. Split it into one-deliverable atomic tickets in the format "
+            "from `kranial ticket schema` (assignee, attempt, working folder, "
+            "exact inputs, deliverable, constraints, prior failures, "
+            "must-remain-unchanged, acceptance check, named gate). 3. Run "
+            "`kranial ticket lint --file <ticket>` until ok:true. 4. Route each "
+            "ticket to exactly one named worker. Invent nothing: omit or use null "
+            "for unknown hash, path, or evidence values; hashes come only from "
+            "tools that compute them from file bytes; acceptance is a check or "
+            "criterion unless a source hash is pinned from evidence; escalate "
+            "when a required tool is missing. Execute no production work, approve "
+            "no ticket you wrote, and merge nothing."
+        ),
     },
     "worker": {
         "optional": False,
@@ -3183,13 +3420,30 @@ ROLE_CONTRACTS = {
         "lifecycle": ["add-ticket -> claim -> checkpoint --require-lease "
                       "-> evidence add -> stop at named gate"],
         "soul_block": (
-            "Worker: execute exactly the ticket as written. Claim your "
-            "lease first, checkpoint after every completed step, never "
-            "mid-step and never before compaction, record evidence with "
-            "hash, stop at the named gate. A claim or checkpoint without "
-            "its hash is not done. Never record your own acceptance gate, "
-            "change the approved method, or invent inputs the ticket did "
-            "not name."),
+            "Worker: 1. Preflight feasibility against context and tools; stop "
+            "before work and ask to re-scope or issue better tools if the ticket "
+            "cannot fit. 2. Read the ticket packet and original instructions (on "
+            "resume: `kranial resume --ticket <id> --reason "
+            "compaction|dropped-ticket|explicit`); on a fresh ticket, claim "
+            "first: `kranial claim --ticket <id> --holder <seat>`, and record the "
+            "expiry and fence it prints. 3. Execute exactly the ticket as "
+            "written, one deliverable. 4. checkpoint after every completed "
+            "step, never mid-step and never before compaction, with "
+            "`kranial checkpoint --ticket "
+            "<id> --holder <seat> --require-lease --fence <token> --state-file "
+            "<state.json>` (or --state-json), and record evidence as produced "
+            "with `kranial evidence add --ticket <id> --path <exact path> --kind "
+            "<report|raw|extract|preview|qa|screenshot|log> --fence <token>`. Use "
+            "the fence returned by claim on every checkpoint, evidence, gate, and "
+            "close write; a stale-fence write is rejected with no row written, so "
+            "reclaim and resume before writing again. 5. Stop at the named gate "
+            "and return for inspection; record no acceptance gate, change no "
+            "approved method, recipe, source, or destination. Invent nothing: "
+            "omit or use null for unknown hash, path, or evidence values; hashes "
+            "come only from tools that compute them from file bytes; acceptance "
+            "is a check or criterion unless a source hash is pinned from "
+            "evidence; escalate when a required tool is missing."
+        ),
     },
     "inspector": {
         "optional": False,
@@ -3211,11 +3465,25 @@ ROLE_CONTRACTS = {
         "lifecycle": ["resume -> verify outputs_so_far hashes -> gate "
                       "--gate REVIEWER"],
         "soul_block": (
-            "Inspector: verify the actual files, hashes, diffs, tests, "
-            "and captures named by the ticket — a worker's claim is not "
-            "evidence. Record the REVIEWER gate first; REJECTED names the "
-            "exact failed check. Never fix inside an inspection; ticket "
-            "fixes to the named worker."),
+            "Inspector: 1. Read the ticket, then `kranial resume --ticket <id>` "
+            "and bounded `kranial ticket checkpoints --ticket <id> --limit N` "
+            "pages. 2. Verify evidence from disk: open each named file, check "
+            "bytes/sha256 against its `evidence add` row, run the acceptance "
+            "check, and inspect diffs, tests, and captures - a worker's claim is "
+            "not evidence. 3. Record the gate only: `kranial gate --ticket <id> "
+            "--gate REVIEWER --inspector <name> --outcome "
+            "APPROVED|REJECTED|BLOCKED --fence <token from active claim>`; "
+            "REJECTED names the exact failed check. The gate validates the fence "
+            "and an unexpired lease, not the claim holder - the inspector is a "
+            "separate seat, so pass the fence from the active claim; a "
+            "stale-fence gate is rejected with no row written. 4. Return fixes to "
+            "the named worker. Invent nothing: omit or use null for unknown hash, "
+            "path, or evidence values; hashes come only from tools that compute "
+            "them from file bytes; acceptance is a check or criterion unless a "
+            "source hash is pinned from evidence; escalate when a required tool "
+            "is missing. Fix nothing inside an inspection; do not approve on a "
+            "checker of the same model as the worker without independent value."
+        ),
     },
     "gatekeeper": {
         "optional": False,
@@ -3236,16 +3504,24 @@ ROLE_CONTRACTS = {
                   "sign-off / before-v4"],
         "lifecycle": ["gate --gate HUMAN --verbatim \"<decision>\""],
         "soul_block": (
-            "Gatekeeper (human final gate): canon, method, visual "
-            "approval, batch, promotion, spending, and merge are yours "
-            "alone. Decide only from inspected evidence; record the "
-            "HUMAN gate row with the decision word-for-word. Nothing "
-            "promotes, batches, or merges before your gate passes. "
-            "Consult mode (read-only): when consulted for method/QA only, "
-            "check tickets, leases and checkpoints through the pinned "
-            "CLI/DB, preflight feasibility and challenge wrong assumptions "
-            "early, and never claim a lease or commit unless ticketed; "
-            "method/QA consultation only, stop at the named gate."),
+            "Gatekeeper (human final gate): 1. Decide the named final gate "
+            "(canon, method, visual approval, batch, promotion, spending, merge) "
+            "from inspected evidence only. 2. Record it with `kranial gate "
+            "--ticket <id> --gate HUMAN --inspector <name> --outcome "
+            "APPROVED|REJECTED|BLOCKED --verbatim \"<decision, word-for-word, "
+            "dated>\" [--fence <token from active claim>]`; LEAD only for method "
+            "sign-off or before a v4 attempt. 3. Hold batch, promotion, and "
+            "wiring until the gate passes; a decision that exists only in a chat "
+            "thread did not happen. Invent nothing: omit or use null for unknown "
+            "hash, path, or evidence values; hashes come only from tools that "
+            "compute them from file bytes; acceptance is a check or criterion "
+            "unless a source hash is pinned from evidence; escalate when a "
+            "required tool is missing. Consult mode (read-only): when consulted "
+            "for method/QA only, check tickets, leases, and checkpoints through "
+            "the pinned CLI/DB, preflight feasibility and challenge wrong "
+            "assumptions early, and never claim a lease or commit unless "
+            "ticketed; method/QA consultation only, stop at the named gate."
+        ),
     },
     "router": {
         "optional": True,
@@ -3267,11 +3543,86 @@ ROLE_CONTRACTS = {
         "lifecycle": ["receive ticket -> delegate verbatim -> return "
                       "result, distinguishing claim from verification"],
         "soul_block": (
-            "Router (optional): delegate each ticket verbatim to exactly "
-            "the named worker — never substitute, never execute, never "
-            "approve. Escalate ambiguity, approvals, spending, and "
-            "conflicts upward. Return the worker's result faithfully, "
-            "distinguishing claim from independent verification."),
+            "Router (optional): 1. Take a ticket addressed to exactly one named "
+            "worker. 2. Delegate it verbatim to that worker, changing nothing. 3. "
+            "Return the result faithfully, distinguishing the worker's claim from "
+            "independent verification. Escalate ambiguity, approvals, spending, "
+            "and conflicts instead of deciding them; routing is not a gate. "
+            "Invent nothing: omit or use null for unknown hash, path, or evidence "
+            "values; hashes come only from tools that compute them from file "
+            "bytes; acceptance is a check or criterion unless a source hash is "
+            "pinned from evidence; escalate when a required tool is missing."
+        ),
+    },
+    "orchestrator": {
+        "optional": True,
+        "summary": "Optional dispatch and return-check role, distinct from "
+                   "router: checks the atomic packet, dispatches to exactly "
+                   "one named worker or decomposer, and verifies returns "
+                   "from disk before they go on. Never claims a worker "
+                   "lease, never records a gate.",
+        "does": ["Build or check the ticket packet first (id, assignee, "
+                 "attempt, working folder, exact inputs, one deliverable, "
+                 "constraints, prior failures, must-remain-unchanged, "
+                 "acceptance check, named gate); run ticket lint and a "
+                 "feasibility check against context and tools, and stop "
+                 "before dispatch if it cannot fit or tools are missing",
+                 "Dispatch ready atomic tickets to exactly one named "
+                 "worker or decomposer, never substituting",
+                 "Verify returns from disk (hashes, diffs, tests) against "
+                 "the acceptance check, distinguishing claim from "
+                 "independent verification",
+                 "Retry at most the ticketed surgical retries (default 3 "
+                 "after the initial attempt, each naming the failed check "
+                 "and what must stay unchanged), then escalate"],
+        "does_not": ["Claim a worker lease, execute production work, edit "
+                     "files, run generation or tests, or invent inputs",
+                     "Record an acceptance gate, decide canon or method, "
+                     "approve spending, batch, promote, merge, or judge "
+                     "visuals without the named authority",
+                     "Follow router rules by default — router is an optional "
+                     "layer only, for complex multi-channel or department "
+                     "setups, not a forced sub-pass"],
+        "inputs": ["Ready atomic tickets (packet + original instructions "
+                   "stored verbatim at add-ticket)"],
+        "outputs": ["Dispatched ticket + verified return (claim "
+                    "distinguished from independent verification)"],
+        "gates": ["None recorded by the orchestrator — REVIEWER (inspector) "
+                  "first, then the named gate; stop at the named gate"],
+        "lifecycle": ["ticket lint + feasibility check -> dispatch to one "
+                      "named assignee -> verify return from disk -> stop "
+                      "at the named gate"],
+        "soul_block": (
+            "Orchestrator: 1. Check the atomic packet first: ticket id, assignee, "
+            "attempt, working folder, exact inputs, one deliverable, constraints, "
+            "prior failures, must-remain-unchanged, acceptance check, and named "
+            "gate. 2. Run `kranial ticket lint --file <ticket>` and a feasibility "
+            "check against context and tools; stop before dispatch if the ticket "
+            "cannot fit or tools are missing. 3. Create or confirm the ticket "
+            "with `kranial add-ticket --ticket <id> --assignee <named seat> "
+            "[--instructions \"<verbatim>\"]`, then dispatch to exactly one named "
+            "worker or decomposer. 4. Verify the return from disk: `kranial "
+            "resume --ticket <id>`, bounded `kranial ticket checkpoints --ticket "
+            "<id> --limit N`, evidence rows, file hashes, diffs, and tests "
+            "against the acceptance check - distinguish claim from independent "
+            "verification. 5. Retry at most the ticketed surgical retries "
+            "(default 3 after the initial attempt, each naming the failed check "
+            "and what must stay unchanged), then escalate a repeated defect, "
+            "canon, method, spending, batch, promotion, merge, visual approval, "
+            "ambiguity, conflict, or secret upward. Stop at the named gate: the "
+            "inspector records REVIEWER first and the human records the final "
+            "gate; the orchestrator records no gate, dispatch and return-check "
+            "are not a gate, and no production work is executed here. Invent "
+            "nothing: omit or use null for unknown hash, path, or evidence "
+            "values; hashes come only from tools that compute them from file "
+            "bytes; acceptance is a check or criterion unless a source hash is "
+            "pinned from evidence; escalate when a required tool is missing. "
+            "Single marker block, role=orchestrator: router is an optional layer "
+            "only for complex multi-channel or department setups, not a forced "
+            "sub-pass, and the orchestrator is not expected to follow router "
+            "rules; when a router is used it records the routing flow in the DB, "
+            "and the harness transports the ticket."
+        ),
     },
 }
 
@@ -3291,12 +3642,97 @@ TICKET_FIELDS = [
 TICKET_HEADER_RE = re.compile(r"\[T-[A-Za-z0-9][A-Za-z0-9_-]*\]")
 
 
-def lint_ticket_text(text):
+STRUCTURED_TICKET_KEYS = ("ticket", "assignee", "attempt", "status",
+                          "created_date", "instructions")
+STRUCTURED_TICKET_INVENTED_KEYS = ("hash", "sha256", "evidence",
+                                   "evidence_hash", "evidence_sha256",
+                                   "bytes", "fence", "checkpoint")
+
+
+def validate_structured_ticket(data, known_assignees=None):
+    """Validate one structured (JSON) ticket object for `add-ticket`.
+
+    Shape only: a flat object of string fields. Nested objects/arrays,
+    unknown keys, invented hash/evidence fields, and wrong/unknown
+    assignees (when a seat registry is known) are errors naming the
+    field and the expected shape. Returns {ok, errors, fields_found}."""
+    errors, found = [], []
+    if not isinstance(data, dict):
+        return {"ok": False,
+                "errors": [f"ticket: expected a JSON object with string "
+                           f"fields {list(STRUCTURED_TICKET_KEYS)}, "
+                           f"got {type(data).__name__}"],
+                "fields_found": []}
+    for key in sorted(set(data) - set(STRUCTURED_TICKET_KEYS)):
+        if key in STRUCTURED_TICKET_INVENTED_KEYS:
+            errors.append(f"field '{key}': invented hash/evidence — omit "
+                          f"'{key}'; hashes are tool-computed from file "
+                          f"bytes by `evidence add`, never written into "
+                          f"a ticket in advance")
+        else:
+            errors.append(f"field '{key}': unknown field — expected one of "
+                          f"{list(STRUCTURED_TICKET_KEYS)} (flat string "
+                          f"fields only)")
+    for key in STRUCTURED_TICKET_KEYS:
+        if key not in data:
+            if key in ("ticket", "assignee"):
+                errors.append(f"field '{key}': missing — expected a "
+                              f"non-empty string")
+            continue
+        found.append(key)
+        value = data[key]
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"field '{key}': expected a non-empty string, "
+                          f"got {type(value).__name__} {value!r} — "
+                          f"nested objects/arrays are not allowed")
+            continue
+        if key == "attempt" and value not in ("v1", "v2", "v3", "v4"):
+            errors.append(f"field 'attempt': {value!r} — expected one of "
+                          f"v1, v2, v3, v4")
+        if key == "status" and value not in ("OPEN", "PASS", "FAIL",
+                                             "BLOCKED", "HOLD"):
+            errors.append(f"field 'status': {value!r} — expected one of "
+                          f"OPEN, PASS, FAIL, BLOCKED, HOLD")
+        if key == "assignee" and known_assignees and value not in known_assignees:
+            errors.append(f"Assignee: {value!r} is not a registered seat "
+                          f"(known seats: {', '.join(sorted(known_assignees))}); "
+                          f"expected a seat_id from `agent list` / `agent add`")
+    return {"ok": not errors, "errors": errors, "warnings": [],
+            "fields_found": found}
+
+
+def _registered_seat_ids(conn):
+    """Seat ids from agent_profile, or None when no registry is known
+    (no table or no rows — then assignee checks are skipped, not guessed)."""
+    if not _has_table(conn, "agent_profile"):
+        return None
+    rows = conn.execute("SELECT seat_id FROM agent_profile").fetchall()
+    return [r[0] for r in rows] or None
+
+
+def lint_ticket_text(text, known_assignees=None):
     """Lint one atomic ticket (AGENTS.md section 5) for weak orchestrators.
 
     Returns {ok, errors, warnings, fields_found}. Missing or empty labelled
     fields and a missing [T-XXX] header are errors; nothing here approves
-    scope, method, or gate — lint is scaffolding, not a gate."""
+    scope, method, or gate — lint is scaffolding, not a gate. A text
+    that parses as a JSON object is linted as a structured ticket
+    instead. Ordinary prose mentioning hashes/evidence is not a field:
+    only labelled bullet fields (`- Hash:`, `- Evidence:`) and JSON
+    keys count as invented hash/evidence."""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except ValueError as exc:
+            return {"ok": False,
+                    "errors": [f"malformed structured ticket: not valid "
+                               f"JSON ({exc}) — expected a flat JSON object "
+                               f"with string fields "
+                               f"{list(STRUCTURED_TICKET_KEYS)}"],
+                    "warnings": [], "fields_found": []}
+        if isinstance(data, dict):
+            return validate_structured_ticket(data, known_assignees)
     errors, found = [], []
     if not TICKET_HEADER_RE.search(text):
         errors.append("missing [T-XXX] ticket header")
@@ -3305,6 +3741,28 @@ def lint_ticket_text(text):
             found.append(label)
         else:
             errors.append(f"missing or empty field: {label}")
+    if known_assignees:
+        m = re.search(r"\[Assignee:\s*([^\]]+)\]", text)
+        if m and m.group(1).strip() not in known_assignees:
+            errors.append(f"Assignee: {m.group(1).strip()!r} is not a "
+                          f"registered seat (known seats: "
+                          f"{', '.join(sorted(known_assignees))}); "
+                          f"expected a seat_id from `agent list` / `agent add`")
+    for m in re.finditer(
+            r"^\s*[-*]?\s*(Hash|SHA-256|SHA256|Evidence hash|Evidence sha256|"
+            r"Evidence bytes|Evidence)\s*:\s*(\S.*)$", text,
+            flags=re.IGNORECASE | re.MULTILINE):
+        label = m.group(1)
+        if label.lower() == "evidence":
+            errors.append(f"field 'Evidence': invented evidence — omit "
+                          f"'Evidence'; a ticket names a deliverable, and "
+                          f"evidence is recorded after the file exists "
+                          f"with `evidence add` (hashes tool-computed)")
+        else:
+            errors.append(f"field '{label}': invented hash — omit "
+                          f"'{label}'; hashes are tool-computed from file "
+                          f"bytes by `evidence add` / checkpoint, never "
+                          f"written into a ticket in advance")
     warnings = []
     if re.search(r"visual|sprite|art", text, re.IGNORECASE) and \
             not re.search(r"recipe|prompt verbatim|denoise", text, re.IGNORECASE):
@@ -3325,9 +3783,9 @@ def novice_topology():
         "models": 1,
         "topology": "single-model: one seat, one model, roles as passes "
                     "(decomposer -> worker -> inspector -> human "
-                    "gatekeeper; router omitted)",
+                    "gatekeeper; router and orchestrator omitted)",
         "roles": ["decomposer", "worker", "inspector", "gatekeeper"],
-        "optional_roles_omitted": ["router"],
+        "optional_roles_omitted": ["router", "orchestrator"],
         "gate_separation": [
             "Worker pass produces evidence only; it never records a gate.",
             "Inspector pass re-checks the actual files/hashes and records "
@@ -3484,6 +3942,8 @@ PRESETS = {
         ],
         "soul_blocks": ["decomposer", "worker", "inspector",
                         "router (only if the router seat is added)",
+                        "orchestrator (only if dispatch/return-check is "
+                        "needed; optional, distinct from router)",
                         "gatekeeper (human only)"],
         "gate_policy": [
             "Gate separation by seat: the producing worker never records "
@@ -3649,7 +4109,7 @@ PRESETS = {
              "heuristic, then confirmed)",
              "model_tier": "unchanged — only the role column is proposed",
              "notes": "A stored role already naming a contract stands; "
-                      "decomp*/orchestrat* -> decomposer, inspect*/qa -> "
+                      "orchestrat* -> orchestrator, decomp* -> decomposer, inspect*/qa -> "
                       "inspector, gate*/human -> gatekeeper, rout* -> "
                       "router, otherwise worker."},
             {"seat_id": "(human person)", "role": "gatekeeper",
@@ -3729,7 +4189,9 @@ def _propose_role(row):
     if current.lower() in ROLE_CONTRACTS:
         return current.lower()
     hay = f"{current} {row.get('display_name') or ''}".lower()
-    if any(k in hay for k in ("decomp", "orchestrat", "lead")):
+    if "orchestrat" in hay:
+        return "orchestrator"
+    if any(k in hay for k in ("decomp", "lead")):
         return "decomposer"
     if any(k in hay for k in ("inspect", "qa", "check")):
         return "inspector"
@@ -3755,7 +4217,8 @@ def veteran_proposal(rows):
             diff.append({"seat_id": row.get("seat_id"), "from": current,
                          "to": proposed})
     covered = {p["proposed_role"] for p in proposal}
-    gaps = [r for r in ROLE_CONTRACTS if r not in covered and r != "router"]
+    gaps = [r for r in ROLE_CONTRACTS if r not in covered
+            and r not in ("router", "orchestrator")]
     return {"mode": "veteran",
             "detected_seats": len(rows),
             "multi_seat": len(rows) > 1,
@@ -3939,7 +4402,19 @@ def cmd_ticket_lint(args):
         text = Path(args.file).read_text(encoding="utf-8")
     except OSError as exc:
         raise SystemExit(f"error: cannot read ticket file: {exc}")
-    result = lint_ticket_text(text)
+    known = None
+    explicit = getattr(args, "known_assignees", None)
+    if explicit:
+        known = [s.strip() for s in explicit.split(",") if s.strip()] or None
+    elif Path(_resolve_db(args)).exists():
+        try:
+            with db_conn(_resolve_db(args)) as conn:
+                known = _registered_seat_ids(conn)
+        except SystemExit:
+            raise
+        except Exception:
+            known = None  # registry unreadable -> skip, never guess
+    result = lint_ticket_text(text, known_assignees=known)
     result["file"] = args.file
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -4107,32 +4582,39 @@ def cmd_marker_show(args):
 
 def cmd_marker_setup(args):
     from . import marker as _marker
-    variables = {"db_path": args.kranial_db or "",
-                 "cli_invocation": args.cli_invocation or "",
-                 "holder": args.holder or args.seat_id,
-                 "seat_id": args.seat_id,
-                 "target_path": args.path or ""}
     db = _resolve_db(args)
+    # Registered seat variables are the default: an `agent add` with
+    # --kranial-db / --cli-invocation / --holder / --marker-target-path
+    # (and a stored --role) needs no repeats here. Explicit flags
+    # override the registry; only a variable missing from both is
+    # refused, by exact name. holder defaults to the seat id.
+    row = _marker_row(db, args.seat_id) if Path(db).exists() else None
+    variables = {"db_path": getattr(args, "kranial_db", None) or (row or {}).get("db_path") or "",
+                 "cli_invocation": getattr(args, "cli_invocation", None) or (row or {}).get("cli_invocation") or "",
+                 "holder": getattr(args, "holder", None) or (row or {}).get("holder") or args.seat_id,
+                 "seat_id": args.seat_id,
+                 "target_path": getattr(args, "path", None) or (row or {}).get("marker_target_path") or ""}
     try:
         _marker.validate_variables(variables)
     except _marker.MarkerVariablesMissing as exc:
         report = {"status": "missing-variables", "seat_id": args.seat_id,
-                  "missing": exc.missing, "path": args.path or None,
+                  "missing": exc.missing, "path": variables["target_path"] or None,
                   "setup_step": "supply each missing variable exactly "
-                  "(--kranial-db, --cli-invocation, --holder, --path) and re-run marker setup"}
+                  "(--kranial-db, --cli-invocation, --holder, --path) "
+                  "or register it first with `agent add`, and re-run marker setup"}
         _print_marker_result(report, args.json)
         raise SystemExit(1)
     if not args.dry_run and not args.confirm:
         print("marker setup gated: registers the seat and injects the block. "
               "Re-run with --confirm to apply, or --dry-run to preview.")
         raise SystemExit(2)
-    role = getattr(args, "role", None) or None
+    role = getattr(args, "role", None) or (row or {}).get("role") or None
     if role:
         variables = dict(variables, role=role)
     if not role:
         # Undefined under standardized rollout: register variables, inject
         # nothing, preserve any existing custom role/injection.
-        result = {"status": "skipped-undefined", "path": args.path, "dry_run": args.dry_run,
+        result = {"status": "skipped-undefined", "path": variables["target_path"], "dry_run": args.dry_run,
                   "version": _marker.MARKER_VERSION, "hash": None, "role": None,
                   "reason": f"skipped: seat {args.seat_id!r} role undefined "
                             "(no standard role template for this Kranial version) "
@@ -4144,12 +4626,12 @@ def cmd_marker_setup(args):
         return
     if args.dry_run:
         try:
-            result = _marker.patch_file(args.path, variables, dry_run=True)
+            result = _marker.patch_file(variables["target_path"], variables, dry_run=True)
         except _marker.MarkerError as exc:
             raise SystemExit(f"error: {exc}")
         _print_marker_result(result, args.json)
         return
-    result = _marker.patch_file(args.path, variables, dry_run=False)
+    result = _marker.patch_file(variables["target_path"], variables, dry_run=False)
     if result.get("status") == "failed-restored":
         raise SystemExit(f"error: patch failed, restored from backup: {result.get('error')}")
     if result.get("status") == "skipped-custom":
@@ -4471,7 +4953,11 @@ def build_parser():
     a.add_argument("--id", type=int, required=True)
 
     a = sub.add_parser("add-ticket"); a.set_defaults(fn=cmd_add_ticket)
-    a.add_argument("--ticket", required=True); a.add_argument("--assignee", required=True)
+    a.add_argument("--ticket"); a.add_argument("--assignee")
+    a.add_argument("--ticket-json", help="flat JSON file with string fields "
+                   "ticket, assignee, attempt, status, created_date, "
+                   "instructions (explicit flags win; nested/unknown/" 
+                   "hash/evidence fields are rejected)")
     a.add_argument("--created-date", help="YYYY-MM-DD (default: today, SGT)")
     a.add_argument("--attempt", choices=["v1", "v2", "v3", "v4"],
                    help="new ticket: default v1; re-registration: advance the single row")
@@ -4499,6 +4985,8 @@ def build_parser():
                                     "default_holder > OS user")
     a.add_argument("--ttl-seconds", type=int, default=None,
                    help="default: $KRANIAL_LEASE_TTL_SECONDS > config > 900")
+    a.add_argument("--fence", type=int, default=None,
+                   help="fence from claim; validated if given, never changed")
     a.add_argument("--at")
 
     a = sub.add_parser("release"); a.set_defaults(fn=cmd_release)
@@ -4512,6 +5000,7 @@ def build_parser():
     a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
                                     "default_holder > OS user")
     a.add_argument("--outcome", required=True, choices=["PASS", "FAIL", "BLOCKED"])
+    a.add_argument("--fence", type=int, default=None, help="fence from claim")
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--at")
 
     a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
@@ -4519,6 +5008,7 @@ def build_parser():
     a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config "
                                     "default_holder > OS user")
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--seq", type=int)
+    a.add_argument("--fence", type=int, default=None, help="fence from claim")
     a.add_argument("--require-lease", action="store_true")
 
     a = sub.add_parser("resume"); a.set_defaults(fn=cmd_resume)
@@ -4541,6 +5031,8 @@ def build_parser():
     a.add_argument("--height", type=int); a.add_argument("--opaque", type=int)
     a.add_argument("--bbox"); a.add_argument("--in-repo", action="store_true")
     a.add_argument("--committed-sha")
+    a.add_argument("--fence", type=int, default=None, help="fence from claim")
+    a.add_argument("--holder", help="claim holder; checked only when given")
 
     a = sub.add_parser("gate"); a.set_defaults(fn=cmd_gate)
     a.add_argument("--ticket", required=True); a.add_argument("--gate", required=True)
@@ -4549,6 +5041,8 @@ def build_parser():
                         "name; REVIEWER/LEAD default to reviewer/lead")
     a.add_argument("--outcome", required=True)
     a.add_argument("--at"); a.add_argument("--verbatim"); a.add_argument("--decision-md-anchor")
+    a.add_argument("--fence", type=int, default=None,
+                   help="fence from claim; validates fence + unexpired lease, not holder")
 
     gk = sub.add_parser("gatekeeper")
     gk_sub = gk.add_subparsers(dest="gk_cmd", required=True)
@@ -4589,11 +5083,14 @@ def build_parser():
     a.add_argument("--seat-id", required=True); a.add_argument("--json", action="store_true")
     a = mk_sub.add_parser("setup"); a.set_defaults(fn=cmd_marker_setup)
     a.add_argument("--seat-id", required=True)
-    a.add_argument("--path", required=True, help="target Souls.md or AGENTS.md path")
-    a.add_argument("--kranial-db", help="pinned Kranial DB location (missing -> refused, named)")
-    a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command (missing -> refused, named)")
-    a.add_argument("--holder", help="pinned holder (default: seat id)")
-    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router); custom roles are preserved/skipped")
+    a.add_argument("--path", help="target Souls.md or AGENTS.md path "
+                   "(default: registered marker_target_path; missing -> refused, named)")
+    a.add_argument("--kranial-db", help="pinned Kranial DB location "
+                   "(default: registered db_path; missing -> refused, named)")
+    a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command "
+                   "(default: registered cli_invocation; missing -> refused, named)")
+    a.add_argument("--holder", help="pinned holder (default: registered holder, else seat id)")
+    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router|orchestrator); custom roles are preserved/skipped")
     a.add_argument("--confirm", action="store_true")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--json", action="store_true")
@@ -4612,7 +5109,7 @@ def build_parser():
     a.add_argument("--kranial-db", help="pinned Kranial DB location (missing -> refused, named)")
     a.add_argument("--cli-invocation", help="pinned CLI invocation/exe or module command (missing -> refused, named)")
     a.add_argument("--holder", help="pinned holder (default: seat id)")
-    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router); custom roles are preserved/skipped")
+    a.add_argument("--role", help="standard role template (decomposer|worker|inspector|gatekeeper|router|orchestrator); custom roles are preserved/skipped")
     a.add_argument("--confirm", action="store_true")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--json", action="store_true")
@@ -4628,6 +5125,9 @@ def build_parser():
     a.add_argument("--json", action="store_true")
     a = tk_sub.add_parser("lint"); a.set_defaults(fn=cmd_ticket_lint)
     a.add_argument("--file", required=True)
+    a.add_argument("--known-assignees", help="comma-separated registered seat ids "
+                   "to validate [Assignee:] against (default: agent_profile "
+                   "in the resolved DB, when it has rows)")
     a.add_argument("--json", action="store_true")
     a = tk_sub.add_parser("checkpoints"); a.set_defaults(fn=cmd_ticket_checkpoints)
     a.add_argument("--ticket", required=True)

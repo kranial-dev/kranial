@@ -1,7 +1,7 @@
 """Docs-only tests for KRANIAL_SEAT_GUIDE.md (T-KRANIAL-SOUL-SETUP).
 
 Verifies the guide pins the Phase 0 lifecycle and that its Soul pointer
-matches the verbatim one-liner pinned by T-KRANIAL-DOGFOOD-DESIGN §1.
+matches the verbatim one-liner pinned by T-KRANIAL-DESIGN §1.
 No DB, no live state touched.
 """
 

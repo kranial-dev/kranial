@@ -62,7 +62,7 @@ seat's `Souls.md` or `AGENTS.md`:
 
 Standardized rollout updates only the standard role templates for
 this Kranial version (`decomposer`, `worker`, `inspector`,
-`gatekeeper`, `router`; `template=1`). A standard block's start line
+`gatekeeper`, `router`, `orchestrator`; `template=1`). A standard block's start line
 carries `role=`/`template=`/`template_hash=` in fixed order. Seats
 with an undefined or custom role are skipped untouched
 (`skipped-undefined` / `skipped-custom`): custom role/injection is
@@ -72,9 +72,11 @@ the standard rollout.
 The hash is SHA-256 of the canonical body only (three pinned lines plus
 the pinned local variables in fixed order: `db_path`, `cli_invocation`,
 `holder`, `seat_id`, `target_path`). `marker setup` registers a seat
-(schema v9 `agent_profile` fields) and auto-injects only when every
-local variable is present exactly — missing variables refuse, naming
-the gap and the setup step, with no guess and no injection.
+(schema v9 `agent_profile` fields) and reuses registered variables
+automatically (explicit flags override); it auto-injects only when
+every local variable is present exactly from either source — missing
+variables refuse, naming the exact missing list and the setup step,
+with no guess and no injection.
 `marker patch --seat-id …` updates registered seats only (explicit
 `--path` needs `--seat-id` plus `--confirm` or `--dry-run`); only the
 managed block's bytes change, outside content is preserved

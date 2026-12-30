@@ -28,7 +28,7 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite <command> …
 - `<KRANIAL_PY>` is pinned verbatim by each ticket (AGENTS.md §3.1).
   Current pin: `<home>/shared/jobs/2026-12-26/<ticket>/kranial.py`
   (kranial-dev/kranial `main`). Promotion to `tools/script/kranial.py` in
-  `github.com/kranial-dev/kranial` is proposed (T-KRANIAL-DOGFOOD-PHASE0),
+  `github.com/kranial-dev/kranial` is proposed (T-KRANIAL-PHASE0),
   **not approved** — do not use it until human gates it.
 - Generic equivalent (no project paths): `kranial --db <home>/data/kranial.sqlite <subcommand>`
   when the `kranial` entry point is on `PATH`; the DB placeholder is
@@ -39,6 +39,13 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite <command> …
   (≤450 s default) during long runs (ComfyUI batches, Kokoro bakes).
 - The live DB is opened read-write by `connect()` — never use it for setup or
   smoke verification; use a scratch DB (e.g. `shared/jobs/<date>/<ticket>/scratch.sqlite`).
+- **Protected DB path.** `connect()` validates the SQLite header and
+  `PRAGMA integrity_check` before writing. A non-DB or corrupt file
+  fails with one clean, actionable error, file left unchanged — never
+  overwritten or truncated. Back up the live DB first (SQLite backup
+  API; `update --confirm` backs up and restores on failure) before
+  `migrate` / `update` / `setup` on it. Migrations `[1..10]` are
+  forward-only and idempotent.
 
 ## 2. Lifecycle — pinned commands, in order
 
@@ -71,8 +78,11 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite claim \
   --ticket T-XXX --holder <Seat> [--ttl-seconds 900]
 ```
 
-No claim, no work. Claim prints the expiry; record it in the first
-checkpoint. Renew before expiry:
+No claim, no work. Claim prints the expiry and the fencing token
+(`claimed T-XXX for <Seat> fence=<n> until <expiry>`); record both in
+the first checkpoint. The fence is per-ticket, monotonic, and issued
+at every claim (first, handover, expiry reclaim, same-holder
+re-claim): heartbeat preserves it, release never resets it. Renew before expiry:
 
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite heartbeat \
@@ -86,8 +96,20 @@ Heartbeat is holder-only and fails on an already-expired lease (takeover,
 
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite checkpoint \
-  --ticket T-XXX --holder <Seat> --state-file <job-folder>/state.json --require-lease
+  --ticket T-XXX --holder <Seat> --state-file <job-folder>/state.json --require-lease \
+  --fence <token from claim>
 ```
+
+Pass `--fence` with the token from your claim on every
+checkpoint/evidence/gate/close write. Whenever a ticket has an
+active lease with a fence, checkpoint, evidence, gate, and close
+all require the matching `--fence` — including plain checkpoints
+without `--require-lease`. On a fenced lease a missing or older
+fence is rejected with no row written (stale write): reclaim and
+resume before writing again. The fence-0 legacy path is preserved
+only where no lease or fence exists, and for pre-v10 fence-0
+leases; that boundary is the whole rule — no lease/fence, fence 0;
+active fenced lease, matching fence required.
 
 - `--state-file` or `--state-json`, exactly one. `--require-lease` rejects a
   checkpoint with no active lease, a different holder, or an expired lease.
@@ -122,6 +144,7 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite checkpoint \
   "inputs": ["<exact paths read>"],
   "outputs_so_far": [{"path": "<exact path>", "status": "done|in-progress|failed"}],
   "lease_expires_at": "<expiry printed by claim/heartbeat>",
+  "fence": "<token from claim>",
   "acceptance_check": "<exact CLI command or evidence proving completion>",
   "must_remain_unchanged": ["<approved parts / source files / recipe fields, or 'none'>"]
 }
@@ -135,7 +158,7 @@ completed step it records. This state is what makes the §5 resume drill suffici
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite evidence add \
   --ticket T-XXX --path <exact path> --kind <report|raw|extract|preview|qa|screenshot|log> \
-  [--in-repo] [--committed-sha <sha>]
+  [--fence <token from claim>] [--in-repo] [--committed-sha <sha>]
 ```
 
 - The CLI computes `bytes`/`sha256` from the file itself; a missing or
@@ -154,9 +177,13 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite evidence add \
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite gate \
   --ticket T-XXX --gate <REVIEWER|LEAD|HUMAN> --inspector <name> --outcome <APPROVED|REJECTED|BLOCKED> \
+  [--fence <token from active claim>] \
   [--verbatim "<decision, word-for-word>"] [--decision-md-anchor "<STATE/DECISIONS.md anchor>"]
 ```
 
+The gate validates the fence and an unexpired lease, **not the holder**:
+the inspector is a separate seat from the claim holder, so pass the
+active claim's fence. A stale-fence gate is rejected with no row written.
 One row per gate passed, in order. Worker self-QA is evidence, not a gate.
 On `HUMAN` gates `--inspector` is optional: omitted, it stores the
 configured gatekeeper name (`gatekeeper_profile`, set by `setup`
@@ -186,8 +213,12 @@ status/gate/closed_date + lease release):
 
 ```text
 python <KRANIAL_PY> --db <home>/data/kranial.sqlite close \
-  --ticket T-XXX --holder <Seat> --outcome PASS|FAIL|BLOCKED [--state-file <job-folder>/state.json]
+  --ticket T-XXX --holder <Seat> --outcome PASS|FAIL|BLOCKED [--fence <token from claim>] [--state-file <job-folder>/state.json]
 ```
+
+Close releases the lease inside the same transaction as the final
+checkpoint and ticket update (auto-release; `sweep --release-expired`
+is the backup for leases that were never closed).
 
 Guards: unexpired lease held by `--holder`, ≥1 prior checkpoint, ≥1 gate row.
 Close only after the ticket's named gate has been recorded — never close past
@@ -258,8 +289,11 @@ minimum-complete.
 `resume --ticket T-XXX --reason {fresh,compaction,dropped-ticket,explicit}`
 (default: `explicit`) always prints a JSON packet whose `preamble` carries:
 ticket id, `reason`, lease state, latest checkpoint `seq` + `state_sha256`,
-`next_step` (the checkpoint's `stage`), a `conflict` flag, and the stored
-original instructions. Modes:
+`next_step` (the checkpoint's `stage`), `fence` / `fence_status`
+(`current` when the latest checkpoint fence matches the active
+lease, `stale` when a newer claim superseded it, `none` when there
+is no active lease or checkpoint), `latest_checkpoint_fence`, a
+`conflict` flag, and the stored original instructions. Modes:
 
 - **`fresh`** — no resume trigger. Preamble reports checkpoint seq/hash and
   lease only; original instructions are *not* surfaced and no checkpoint
@@ -309,7 +343,16 @@ blocks, and setup flows are in `ROLES.md` (machine-readable via
   records its own acceptance gate. On resume, use the §5.1 preamble
   (`resume --reason …`) and bounded `ticket checkpoints` pages only.
 - **inspector** — verifies evidence from disk, records the REVIEWER gate
-  first; REJECTED names the exact failed check.
+  first; REJECTED names the exact failed check. Official optional role,
+  recommended for high-reliability or heavier tasks; the gate validates
+  fence + unexpired lease, not holder.
+- **orchestrator** (optional, single marker block `role=orchestrator`) —
+  checks the atomic packet, dispatches to exactly one named worker or
+  decomposer, verifies returns from disk, never claims a worker lease
+  and records no gate. Router is an optional layer only for complex
+  multi-channel/department setups, not a forced sub-pass; when a router
+  is used it records the routing flow in the DB and the harness
+  transports the ticket.
 - **gatekeeper (human final gate)** — records HUMAN with `--verbatim`;
   no seat self-approves. LEAD only for method sign-off / before-v4.
 - **router (optional)** — verbatim pass-through to one named worker;
@@ -335,8 +378,8 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
 
 - **Standard role templates only (this Kranial version).** Standardized
   rollout updates only the standard role templates for this version:
-  `decomposer`, `worker`, `inspector`, `gatekeeper`, `router`
-  (`template=1`, text from `ROLE_CONTRACTS`). A standard block's start
+  `decomposer`, `worker`, `inspector`, `gatekeeper`, `router`,
+  `orchestrator` (`template=1`, text from `ROLE_CONTRACTS`). A standard block's start
   line carries `role=` + `template=` + `template_hash=` (SHA-256 of
   `role=<role>\ntemplate=1\n<template text>`) in fixed order after
   `version=` and before `hash=`; legacy blocks without those fields
@@ -375,12 +418,20 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
   outside is preserved byte-for-byte. Duplicate markers, a missing
   end, or a malformed block (bad version/hash/body) refuse with an
   error and no write. Current blocks are a no-op with no write.
-- **No-guess setup.** `marker setup --seat-id … --path … --kranial-db …
-  --cli-invocation … [--holder] [--role <standard>]` registers and auto-injects only when
-  every pinned local variable is present exactly; missing or blank
-  variables refuse, naming the missing ones and the setup step, with
-  no injection. `agent add --kranial-db / --cli-invocation / --holder /
-  --marker-target-path` pins the same fields on a seat.
+- **No-guess setup.** `marker setup --seat-id … [--path …] [--kranial-db …]
+  [--cli-invocation …] [--holder] [--role <standard>] --confirm` reuses
+  the seat's registered variables automatically (`agent add` pins
+  `--kranial-db`, `--cli-invocation`, `--holder`,
+  `--marker-target-path`, and the stored role); explicit flags
+  override the registry. It injects only when every pinned local
+  variable is present exactly from either source; missing or blank
+  variables refuse, naming the exact missing list and the setup step,
+  with no injection. Find the target first from the harness's own
+  workspace setting (the `AGENTS.md` the harness actually loads —
+  list that workspace and confirm the file exists; never guess a
+  trial folder), then verify after patching with `marker show
+  --seat-id … --json` and a grep for `#kranial:start` in the file:
+  the start-line hash must match `marker show`.
 - **Dry-run / backup.** Every patch and removal supports `--dry-run`
   (diff shown, nothing written, no backup). Real writes back up first
   (`<name>.kranial-backup.<stamp>` next to the file), write, verify,
@@ -405,7 +456,7 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
   targets alongside legacy Soul blocks.
 
 *This guide changes only by a ticket that names it. Soul one-liner text is
-pinned by T-KRANIAL-DOGFOOD-DESIGN §1; command behaviour by
-T-KRANIAL-DOGFOOD-PHASE0 (release/close/--require-lease, self-hashing
+pinned by T-KRANIAL-DESIGN §1; command behaviour by
+T-KRANIAL-PHASE0 (release/close/--require-lease, self-hashing
 evidence, single-row add-ticket); role contracts by
 T-KRANIAL-ROLES-TOPOLOGY.*

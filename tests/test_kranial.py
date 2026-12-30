@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,20 @@ import kranial as k  # noqa: E402
 def run_cli(*argv, db):
     return subprocess.run([sys.executable, "-m", "kranial", "--db", str(db), *argv],
                           capture_output=True, text=True, cwd=str(ROOT))
+
+
+def claim_fence(res):
+    m = re.search(r"fence=(\d+)", res.stdout)
+    assert m, res.stdout
+    return m.group(1)
+
+
+def active_fence(db, ticket):
+    with k.db_conn(db) as conn:
+        row = conn.execute(
+            "SELECT fence FROM lease WHERE ticket_id = ? AND released_at IS NULL",
+            (ticket,)).fetchone()
+    return str(row["fence"]) if row else "0"
 
 
 class KranialTests(unittest.TestCase):
@@ -36,11 +51,11 @@ class KranialTests(unittest.TestCase):
                          " VALUES ('T-K1', '2026-12-26', 'alice')")
             conn.commit()
 
-    def test_migrate_idempotent_v9(self):
-        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    def test_migrate_idempotent_v10(self):
+        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
         self.assertEqual(k.migrate(self.db), [])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 9)
+            self.assertEqual(k.user_version(conn), 10)
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"lease", "checkpoint", "agent_profile", "stack_snapshot",
@@ -56,7 +71,7 @@ class KranialTests(unittest.TestCase):
         self.assertEqual(run_cli("claim", "--ticket", "T-K1", "--holder", "alice",
                                  "--ttl-seconds", "3600", db=self.db).returncode, 0)
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-K1", "--holder", "alice",
-                                 "--state-json", json.dumps(state),
+                                 "--state-json", json.dumps(state), "--fence", "1",
                                  db=self.db).returncode, 0)
         # Compaction simulation: every process above has exited; resume in a
         # brand-new process from the DB file alone.
@@ -69,7 +84,8 @@ class KranialTests(unittest.TestCase):
         self.assertEqual(out["checkpoint"]["seq"], 1)
         # A second checkpoint supersedes; resume returns the latest only.
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-K1", "--holder", "alice",
-                                 "--state-json", '{"step": 4}', db=self.db).returncode, 0)
+                                 "--state-json", '{"step": 4}', "--fence", "1",
+                                 db=self.db).returncode, 0)
         out2 = json.loads(run_cli("resume", "--ticket", "T-K1", db=self.db).stdout)
         self.assertEqual((out2["checkpoint"]["seq"], out2["checkpoint"]["state"]),
                          (2, {"step": 4}))
@@ -102,7 +118,7 @@ class KranialTests(unittest.TestCase):
                                  db=self.db).returncode, 0)
         state = {"step": 1, "status": "claimed"}
         res = run_cli("checkpoint", "--ticket", "T-K2", "--holder", "alice",
-                      "--state-json", json.dumps(state), db=self.db)
+                      "--state-json", json.dumps(state), "--fence", "1", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         m = re.search(r"sha256=([0-9a-f]{64})", res.stdout)
         self.assertIsNotNone(m, res.stdout)
@@ -180,7 +196,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "HUMAN"))
-        self.assertEqual(self._uv(), 9)
+        self.assertEqual(self._uv(), 10)
         # Second run fills only unset defaults and preserves set values;
         # --force rewrites the whole config.
         (self.home / "config.json").write_text(
@@ -203,7 +219,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.db.parent / "backup").exists())
         res = run_cli("update", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._uv(), 9)
+        self.assertEqual(self._uv(), 10)
         backups = list((self.db.parent / "backup").iterdir())
         self.assertEqual(len(backups), 1)
         manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
@@ -226,7 +242,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         dest = next(out.iterdir())
         manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["user_version"], 9)
+        self.assertEqual(manifest["user_version"], 10)
         self.assertEqual(manifest["tables"]["ticket"], 1)
         import hashlib
         self.assertEqual(manifest["sha256"], hashlib.sha256(
@@ -253,13 +269,16 @@ class DashboardTests(unittest.TestCase):
             conn.execute("INSERT INTO ticket (id, created_date, assignee)"
                          " VALUES ('T-DASH', '2026-12-26', 'alice')")
             conn.commit()
-        self.assertEqual(run_cli("claim", "--ticket", "T-DASH", "--holder", "alice",
-                                 "--ttl-seconds", "3600", db=self.db).returncode, 0)
+        _claim = run_cli("claim", "--ticket", "T-DASH", "--holder", "alice",
+                         "--ttl-seconds", "3600", db=self.db)
+        self.assertEqual(_claim.returncode, 0)
+        _fence = claim_fence(_claim)
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-DASH", "--holder", "alice",
-                                 "--state-json", '{"step": 1}', db=self.db).returncode, 0)
+                                 "--state-json", '{"step": 1}', "--fence", _fence,
+                                 db=self.db).returncode, 0)
         self.assertEqual(run_cli("gate", "--ticket", "T-DASH", "--gate", "HUMAN",
                                  "--inspector", "human", "--outcome", "APPROVED",
-                                 db=self.db).returncode, 0)
+                                 "--fence", _fence, db=self.db).returncode, 0)
 
     def test_dashboard_html_sections_and_read_only(self):
         self._seed()
@@ -283,7 +302,7 @@ class DashboardTests(unittest.TestCase):
         res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        self.assertEqual(data["user_version"], 9)
+        self.assertEqual(data["user_version"], 10)
         self.assertEqual(data["integrity"], "ok")
         self.assertEqual(data["table_counts"]["ticket"], 1)
         self.assertEqual(data["tickets"]["by_status"], [{"key": "OPEN", "count": 1}])
@@ -584,9 +603,9 @@ class DashboardV2Tests(unittest.TestCase):
 
     def test_migration_v6_forward_only_from_v5(self):
         self._migrate_to_v5_only()
-        self.assertEqual(k.migrate(self.db), [6, 7, 8, 9])
+        self.assertEqual(k.migrate(self.db), [6, 7, 8, 9, 10])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 9)
+            self.assertEqual(k.user_version(conn), 10)
             cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")]
             self.assertTrue({"runtime", "endpoint_url", "engine", "layers_json"} <= set(cols))
             cols = [r[1] for r in conn.execute("PRAGMA table_info(stack_snapshot)")]
@@ -633,7 +652,7 @@ class DashboardV2Tests(unittest.TestCase):
         snap = json.loads(res.stdout)
         self.assertEqual(snap["id"], 1)
         self.assertTrue(snap["python_version"])
-        self.assertEqual(snap["kranial_schema"], 9)
+        self.assertEqual(snap["kranial_schema"], 10)
         self.assertEqual(snap["config_json"], "{}")
         self.assertIn(snap["engine_name"], ("", "Basalt", "basalt"))
         self.assertEqual(set(snap["layers"]), set(k.LAYER_NAMES))
@@ -663,14 +682,14 @@ class DashboardV2Tests(unittest.TestCase):
                                  "alice", "--ttl-seconds", "60",
                                  "--at", "2026-12-26T11:00:00+08:00",
                                  db=self.db).returncode, 0)
-        # Healthy: fresh lease + checkpoint.
+        # Healthy: fresh lease + checkpoint (real now: a fenced
+        # checkpoint validates expiry against the current time).
         self.assertEqual(run_cli("claim", "--ticket", "T-HEALTHY", "--holder",
                                  "alice", "--ttl-seconds", "3600",
-                                 "--at", "2026-12-26T12:50:00+08:00",
                                  db=self.db).returncode, 0)
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-HEALTHY",
                                  "--holder", "alice",
-                                 "--state-json", '{"step": 1}',
+                                 "--state-json", '{"step": 1}', "--fence", "1",
                                  db=self.db).returncode, 0)
 
     def _dashboard_json(self):
@@ -902,7 +921,7 @@ class DefaultsTests(unittest.TestCase):
         self.assertIn("dashboard.html", cfg["dashboard_out"])
         self.assertNotIn("demo-project", json.dumps(cfg).lower())
         with k.db_conn(db) as conn:
-            self.assertEqual(k.user_version(conn), 9)
+            self.assertEqual(k.user_version(conn), 10)
         # Idempotent re-run: config values preserved.
         (self.home / "config.json").write_text(
             json.dumps({**cfg, "lease_ttl_seconds": 42}), encoding="utf-8")
@@ -927,7 +946,7 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(adopted.exists())
         with k.db_conn(adopted) as conn:
-            self.assertEqual(k.user_version(conn), 9)
+            self.assertEqual(k.user_version(conn), 10)
 
     def test_claim_uses_config_ttl_and_holder(self):
         db = self.home / "data" / "kranial.sqlite"
@@ -951,7 +970,7 @@ class DefaultsTests(unittest.TestCase):
 
 
 class Phase0Tests(unittest.TestCase):
-    """T-KRANIAL-DOGFOOD-PHASE0: release / close / --require-lease."""
+    """T-KRANIAL-PHASE0: release / close / --require-lease."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -969,8 +988,12 @@ class Phase0Tests(unittest.TestCase):
         return run_cli("claim", "--ticket", "T-P0", "--holder", holder, db=self.db)
 
     def _checkpoint(self, *extra):
-        return run_cli("checkpoint", "--ticket", "T-P0", "--holder", "alice",
-                       "--state-json", '{"stage": "work"}', *extra, db=self.db)
+        args = ["checkpoint", "--ticket", "T-P0", "--holder", "alice",
+                "--state-json", '{"stage": "work"}', *extra]
+        # Fence boundary: a plain checkpoint on a fenced lease also
+        # requires the matching --fence (fence 0 only with no lease).
+        args += ["--fence", active_fence(self.db, "T-P0")]
+        return run_cli(*args, db=self.db)
 
     def test_release_holder_only(self):
         self.assertEqual(self._claim().returncode, 0)
@@ -990,9 +1013,10 @@ class Phase0Tests(unittest.TestCase):
                                     "--state-json", '{"stage": "x"}', "--require-lease",
                                     db=self.db).returncode, 0)
         self.assertEqual(self._checkpoint("--require-lease").returncode, 0)
-        self.assertEqual(run_cli("checkpoint", "--ticket", "T-P0", "--holder", "lead",
-                                 "--state-json", '{"stage": "x"}',
-                                 db=self.db).returncode, 0)
+        # Plain checkpoint on a fenced lease without --fence: rejected.
+        self.assertNotEqual(run_cli("checkpoint", "--ticket", "T-P0", "--holder", "lead",
+                                    "--state-json", '{"stage": "x"}',
+                                    db=self.db).returncode, 0)
 
     def test_close_guards_and_atomic(self):
         self.assertEqual(self._claim().returncode, 0)
@@ -1003,9 +1027,11 @@ class Phase0Tests(unittest.TestCase):
                                     "--outcome", "PASS", db=self.db).returncode, 0)
         self.assertEqual(run_cli("gate", "--ticket", "T-P0", "--gate", "HUMAN",
                                  "--inspector", "human", "--outcome", "APPROVED",
+                                 "--fence", active_fence(self.db, "T-P0"),
                                  db=self.db).returncode, 0)
         res = run_cli("close", "--ticket", "T-P0", "--holder", "alice",
-                      "--outcome", "PASS", db=self.db)
+                      "--outcome", "PASS", "--fence", active_fence(self.db, "T-P0"),
+                      db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         with k.db_conn(self.db) as conn:
             row = conn.execute("SELECT status, gate, closed_date FROM ticket"
@@ -1069,9 +1095,9 @@ class GatekeeperProfileTests(unittest.TestCase):
     def test_v7_migration_preserves_history_and_inflight(self):
         self._seed_v6()
         before = self._gate_rows()
-        self.assertEqual(k.migrate(self.db), [7, 8, 9])
+        self.assertEqual(k.migrate(self.db), [7, 8, 9, 10])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 9)
+            self.assertEqual(k.user_version(conn), 10)
             self.assertEqual(conn.execute(
                 "SELECT name FROM gatekeeper_profile WHERE id = 1"
             ).fetchone()[0], "HUMAN")
@@ -1166,20 +1192,25 @@ class MetricsTests(unittest.TestCase):
 
     def _seed(self):
         # T-M1: checkpoint + evidence + gate (complete); T-M2: checkpoint only.
+        fences = {}
         for tid in ("T-M1", "T-M2"):
             run_cli("add-ticket", "--ticket", tid, "--assignee", "alice",
                     "--attempt", "v1", "--status", "OPEN", db=self.db)
-            run_cli("claim", "--ticket", tid, "--holder", "alice",
-                    "--ttl-seconds", "3600", db=self.db)
+            _c = run_cli("claim", "--ticket", tid, "--holder", "alice",
+                         "--ttl-seconds", "3600", db=self.db)
+            fences[tid] = claim_fence(_c)
             run_cli("checkpoint", "--ticket", tid, "--holder", "alice",
-                    "--state-json", '{"stage": "work"}', db=self.db)
+                    "--state-json", '{"stage": "work"}', "--fence", fences[tid],
+                    db=self.db)
         f = Path(self.tmp.name) / "ev.txt"; f.write_text("hello")
         run_cli("evidence", "add", "--ticket", "T-M1", "--path", str(f),
-                "--kind", "report", db=self.db)
+                "--kind", "report", "--fence", fences["T-M1"], db=self.db)
         run_cli("gate", "--ticket", "T-M1", "--gate", "REVIEWER",
-                "--inspector", "reviewer", "--outcome", "REJECTED", db=self.db)
+                "--inspector", "reviewer", "--outcome", "REJECTED",
+                "--fence", fences["T-M1"], db=self.db)
         run_cli("gate", "--ticket", "T-M1", "--gate", "REVIEWER",
-                "--inspector", "reviewer", "--outcome", "APPROVED", db=self.db)
+                "--inspector", "reviewer", "--outcome", "APPROVED",
+                "--fence", fences["T-M1"], db=self.db)
         # T-M1 claimed twice -> takeover signal.
         run_cli("release", "--ticket", "T-M1", "--holder", "alice", db=self.db)
         run_cli("claim", "--ticket", "T-M1", "--holder", "bob",
@@ -1201,7 +1232,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(d["leases"]["reclaimed_tickets"][0]["ticket_id"], "T-M1")
         self.assertEqual(d["coverage"]["complete"], 1)
         self.assertEqual(d["coverage"]["complete_fraction"], 0.5)
-        self.assertEqual(d["user_version"], 9)
+        self.assertEqual(d["user_version"], 10)
 
     def test_metrics_baseline_diff_and_read_only(self):
         self._seed()

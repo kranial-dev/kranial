@@ -15,7 +15,26 @@ Gate separation is structural, not head-count: **the worker who
 produced evidence never records the gate that accepts it**, and the
 **human final gate is a person** — never a seat on its own authority.
 
-## The five role contracts
+**Model floor.** The orchestrator needs a capable model: a capable
+local model in the Qwen4 / Glimmer-1.5-30B class, or a capable API
+route. Weak small models may fake-complete work, roleplay dispatch
+instead of dispatching, or overwrite files and the database. Free
+API routes work, but they have rate limits — dispatch within them.
+The inspector is optional but recommended for high-reliability or
+heavier tasks; the orchestrator + optional inspector + fencing
+token is the recommended topology. Every claim issues a fencing
+token — checkpoint, evidence, gate, and close use the matching
+`--fence`, and close releases the lease in the same transaction.
+
+**Tool restrictions** (least privilege where the harness allows):
+orchestrator — create tickets, `ticket lint`, dispatch, verify
+returns; no unrestricted write to the DB or deliverables (CLI
+only). Worker — writes only ticket deliverables and evidence.
+Inspector — read/verify files, hashes, diffs, and tests; record the
+gate only. Decomposer — write tickets only. Router — pass through
+verbatim only.
+
+## The six role contracts
 
 | Role | Optional | One line | Gate recorded |
 | --- | --- | --- | --- |
@@ -24,6 +43,7 @@ produced evidence never records the gate that accepts it**, and the
 | `inspector` | no | Independently checks actual files/hashes/diffs/tests against the ticket. | `REVIEWER` |
 | `gatekeeper` | no | Final, human gate: canon, method, visual approval, batch, promotion, spending, merge. | `HUMAN` (word-for-word `--verbatim`); `LEAD` only for method sign-off / before-v4 |
 | `router` | **yes** | Hands a ticket verbatim to exactly one named worker; returns the result faithfully. | none — routing is not a gate |
+| `orchestrator` | **yes** | Checks the atomic packet, dispatches to exactly one named worker or decomposer, verifies returns from disk. Single marker block; router is an optional layer only for complex multi-channel/department setups, not a forced sub-pass. | none — dispatch/return-check is not a gate |
 
 Full contracts (does / does-not / inputs / outputs / lifecycle steps /
 paste-ready Soul block) are the single source of truth in
@@ -39,7 +59,16 @@ python kranial.py roles show --role worker [--json]   # incl. Soul block
 Each contract carries one paste-ready block. Novices paste all four
 non-optional blocks into their **one** seat's Soul and wear them as
 passes; veterans paste the blocks for the roles their seats actually
-hold. The Kranial seat pointer (`KRANIAL_SEAT_GUIDE.md` §Soul pointer)
+hold. `roles show --role orchestrator` (and `--role router`) gives
+the optional blocks:
+
+```sh
+python kranial.py roles show --role orchestrator
+python kranial.py roles show --role worker
+python kranial.py roles show --role inspector
+python kranial.py roles show --role decomposer
+python kranial.py roles show --role gatekeeper
+``` The Kranial seat pointer (`KRANIAL_SEAT_GUIDE.md` §Soul pointer)
 sits above all of them and is unchanged by this ticket.
 
 ## Novice default — single-model topology, step by step

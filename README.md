@@ -82,11 +82,29 @@ full report, reproducible script, and sanitized results.
 
 ## Quickstart
 
+> **Model floor — read this first.** Orchestration needs a capable
+> model: a capable local model in the Qwen4 / Glimmer-1.5-30B class,
+> or a capable API route. Weak small models may fake-complete work,
+> roleplay dispatch instead of dispatching, or overwrite files and
+> the database. Free API routes work, but they have rate limits —
+> plan dispatch around them.
+> Trial note: on the laptop, a weak 8B-class orchestrator
+> faked dispatch and completion, while capable routes passed
+> end-to-end with gate, close, and lease auto-release. The orchestrator is optional; the
+> inspector is optional but recommended for high-reliability or
+> heavier tasks. Every claim issues a fencing token; checkpoint,
+> evidence, gate, and close must use the matching fence, and close
+> releases the lease in the same transaction.
+
 Prerequisites: **Python 3.10+** (tested on 3.15.x). No third-party
-dependencies — the CLI uses only the Python standard library. Install
-from PyPI (alpha):
+dependencies — the CLI uses only the Python standard library. Use a
+venv (recommended):
 
 ```sh
+# bash / zsh / PowerShell
+python -m venv .venv && source .venv/bin/activate   # PowerShell: .venv\Scripts\Activate.ps1
+# fish
+python -m venv .venv && source .venv/bin/activate.fish
 pip install kranial
 kranial --help
 ```
@@ -128,7 +146,7 @@ fails, fix that step before continuing — do not skip ahead.
    kranial setup
    ```
 
-   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9]`.
+   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]`.
    `--plan` (hardware/stack detection and the gated install plan)
    touches nothing and is not a substitute for `setup`. `setup` is
    idempotent: re-running fills only unset config defaults and never
@@ -196,10 +214,12 @@ Then add role-specific Soul blocks for the roles a seat holds, from
 the CLI (paste-ready; full contracts in `kranial/ROLES.md`):
 
 ```sh
-python -m kranial roles show --role worker      # worker seat
-python -m kranial roles show --role decomposer  # ticket writer
-python -m kranial roles show --role inspector   # evidence inspector
-python -m kranial roles show --role gatekeeper  # human final gate
+python -m kranial roles show --role orchestrator  # dispatch / return-check (optional)
+python -m kranial roles show --role worker        # worker seat
+python -m kranial roles show --role decomposer    # ticket writer
+python -m kranial roles show --role inspector     # evidence inspector
+python -m kranial roles show --role router        # verbatim pass-through (optional)
+python -m kranial roles show --role gatekeeper    # human final gate
 ```
 
 Novices wearing all roles as passes on one seat paste all four blocks
@@ -218,7 +238,7 @@ its `Souls.md` or `AGENTS.md`:
 
 Standardized rollout updates only the standard role templates for
 this Kranial version (`decomposer`, `worker`, `inspector`,
-`gatekeeper`, `router`; `template=1`, start line carries
+`gatekeeper`, `router`, `orchestrator`; `template=1`, start line carries
 `role=`/`template=`/`template_hash=`). A seat with an undefined or
 custom role is skipped untouched (`skipped-undefined` /
 `skipped-custom`): custom role/injection is a veteran extension,
@@ -226,10 +246,19 @@ preserved byte-for-byte. The hash (version 1) is deterministic:
 SHA-256 of the canonical body only — the pinned lines, the standard
 role template when pinned, plus the local variables `db_path`,
 `cli_invocation`, `holder`, `seat_id`, `target_path` in fixed order.
-Register and auto-inject with `marker setup --seat-id … --path …
---kranial-db … --cli-invocation … --role <standard> --confirm`: it
-injects only when every local variable is present exactly; a missing
-variable refuses, naming the gap and the setup step, with no guess.
+Register and auto-inject with `marker setup --seat-id … --role
+<standard> --confirm`. `marker setup` reuses the seat's registered
+variables automatically when they are already pinned by `agent add`
+(`--kranial-db`, `--cli-invocation`, `--holder`,
+`--marker-target-path`, and the stored `--role`); explicit flags
+override the registry. Only a variable missing from both is refused,
+naming the exact missing list, with no guess. Before patching, find
+the file the harness actually loads: check the harness's own
+workspace setting, list that workspace, and confirm its `AGENTS.md`
+exists — do not guess a trial folder. Then verify by read-back:
+`marker show --seat-id … --json`, and grep the file for
+`#kranial:start` after patching (the hash on the start line must
+match `marker show`).
 Updates use
 `marker patch --seat-id …` (registered seats only; an explicit
 `--path` needs `--confirm` or `--dry-run`) and replace only the
@@ -410,8 +439,9 @@ Verified against the current `main` branch (see "Evidence levels" below):
   step-by-step install plan with prerequisite checks, source and
   hash/digest pins, rollback actions, a VRAM-sized default model, and a
   smoke ticket. Plan mode writes nothing.
-- **Role contracts & topology** — five roles (`decomposer`, `worker`,
-  `inspector`, `gatekeeper`, optional `router`) stored as contracts in
+- **Role contracts & topology** — six roles (`decomposer`, `worker`,
+  `inspector`, `gatekeeper`, optional `router`, optional `orchestrator`)
+  stored as contracts in
   `agent_profile.role` (no migration). Novice default: one seat, one
   model, roles worn as passes with structural gate separation and a
   human final gate. Veteran: detect existing seats, propose a mapping,
@@ -522,6 +552,27 @@ Adopting an existing database: point `--db` (or `$KRANIAL_DB`) at it.
 Setup never moves or renames the file; with `--no-migrate` it leaves
 the schema alone, otherwise only pending migrations are applied.
 
+### Database safety
+
+The DB path is **protected**: `connect()` checks the SQLite header
+and runs `PRAGMA integrity_check` before writing anything. A
+non-DB or corrupt file gives one clean, actionable error (no
+traceback) and is left byte-for-byte unchanged — never overwritten
+or truncated. Back up before `migrate` / `update` / `setup` on a
+live DB (SQLite backup API or a file copy of the main file plus
+`-wal`/`-shm` when present; `update --confirm` backs up first and
+restores on failure). Keep the live DB off setup/smoke runs: use a
+scratch DB under a job folder. Migrations are forward-only and
+idempotent: fresh installs apply `[1..10]`; re-running applies
+nothing.
+
+Role tool restrictions (grant the least the harness allows):
+orchestrator — ticket creation, `ticket lint`, dispatch, and
+return-check only; no unrestricted write to the DB or deliverables
+(use the CLI). Worker — writes only ticket deliverables and
+evidence. Inspector — read/verify files and hashes, record the gate
+only. Gatekeeper (human) — records the final gate only.
+
 ## Agents & stack
 
 The stack is modelled as five **separate layers** — harness, runtime,
@@ -549,13 +600,29 @@ when `user_version` is behind the latest; re-running applies nothing.
 
 ## Roles & topology
 
-Roles are **contracts, not required seats**: five contracts —
-`decomposer`, `worker`, `inspector`, `gatekeeper`, and optional
-`router` — each with responsibilities, forbidden actions, inputs,
+Roles are **contracts, not required seats**: six contracts —
+`decomposer`, `worker`, `inspector`, `gatekeeper`, optional `router`,
+and optional `orchestrator` — each with responsibilities, forbidden actions, inputs,
 outputs, gates, lifecycle steps, and a paste-ready Soul block.
 Stored in the existing `agent_profile.role` column (no migration). One seat may wear several roles on different passes;
 gate separation is structural — the worker pass never records the
 gate that accepts its evidence, and the final gate is a person.
+Schema v10 adds fencing: claim issues a per-ticket monotonic fence,
+and checkpoint/evidence/gate/close validate it (gate: fence +
+unexpired lease, not holder); close releases the lease in the same
+transaction. Whenever a ticket has an active lease with a fence,
+checkpoint, evidence, gate, and close all require the matching
+`--fence` — a plain fence-0 write is accepted only where no lease
+or fence exists (pre-v10 legacy fence-0 leases included).
+
+Local serving with llama.cpp: start the server with `--jinja` for
+chat templates, and set a context and parallel limit that fit the
+workload, e.g. `llama-server -m <model>.gguf --jinja -c 32768
+--parallel 2` (raise `-c` for long tickets; keep `--parallel`
+small enough that concurrent requests do not thrash VRAM).
+Orchestrator + optional inspector + fencing token is the
+recommended topology for reliable runs; a worker alone is the
+minimum.
 
 ```sh
 python kranial.py roles list [--json]

@@ -58,15 +58,16 @@ class RolesTests(unittest.TestCase):
                 (seat_id,)).fetchone()["role"]
 
     # -- contracts ------------------------------------------------------
-    def test_five_role_contracts_router_only_optional(self):
+    def test_six_role_contracts_router_and_orchestrator_optional(self):
         self.assertEqual(list(k.ROLE_CONTRACTS),
                          ["decomposer", "worker", "inspector",
-                          "gatekeeper", "router"])
+                          "gatekeeper", "router", "orchestrator"])
         for name, c in k.ROLE_CONTRACTS.items():
             self.assertTrue(c["does"] and c["does_not"] and c["soul_block"],
                             name)
             self.assertIn(name, (c["soul_block"] or "").lower(), name)
         self.assertTrue(k.ROLE_CONTRACTS["router"]["optional"])
+        self.assertTrue(k.ROLE_CONTRACTS["orchestrator"]["optional"])
         self.assertEqual([n for n, c in k.ROLE_CONTRACTS.items()
                           if not c["optional"]],
                          ["decomposer", "worker", "inspector", "gatekeeper"])
@@ -94,7 +95,7 @@ class RolesTests(unittest.TestCase):
         topo = k.novice_topology()
         self.assertEqual((topo["seats"], topo["models"]), (1, 1))
         self.assertTrue(topo["human_final_gate"])
-        self.assertEqual(topo["optional_roles_omitted"], ["router"])
+        self.assertEqual(topo["optional_roles_omitted"], ["router", "orchestrator"])
         self.assertEqual(len(topo["setup_steps"]), 7)
         self.assertTrue(any("ticket lint" in s for s in topo["setup_steps"]))
         self.assertTrue(any("Soul" in s for s in topo["setup_steps"]))
