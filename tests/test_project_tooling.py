@@ -122,7 +122,7 @@ class ProjectToolingTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(str(self.home.resolve() / "data" / "kranial.sqlite"),
                       res.stdout)
-        self.assertIn("user_version: 10", res.stdout)
+        self.assertIn("user_version: 11", res.stdout)
         self.assertIn("ticket: 0 rows", res.stdout)
 
     def test_run_write_lands_only_in_scratch(self):

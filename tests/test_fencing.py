@@ -48,7 +48,7 @@ class FencingTests(unittest.TestCase):
 
     def test_migrate_v10_columns_and_backcompat_defaults(self):
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
             self.assertIn("fence_high_water",
                           [r[1] for r in conn.execute("PRAGMA table_info(ticket)")])
             for table in ("lease", "checkpoint", "evidence", "ticket_gate"):
@@ -218,7 +218,7 @@ class OrchestratorMarkerTests(unittest.TestCase):
             result = m.patch_file(target, variables)
             self.assertEqual(result["status"], "injected")
             text = target.read_text(encoding="utf-8")
-            self.assertIn("role=orchestrator template=1", text)
+            self.assertIn(f"role=orchestrator template={m.TEMPLATE_VERSION}", text)
             self.assertIn("Orchestrator:", text)
             self.assertEqual(m.patch_file(target, variables)["status"], "no-op")
 

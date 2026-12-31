@@ -558,6 +558,17 @@ Verified against the current `main` branch (see "Evidence levels" below):
   step-by-step install plan with prerequisite checks, source and
   hash/digest pins, rollback actions, a VRAM-sized default model, and a
   smoke ticket. Plan mode writes nothing.
+- **Cleanup with deletion** — `cleanup preview` inventories the
+  project home's defined folders and writes an editable, hashed
+  manifest (preview first, always; dry run by default); `cleanup
+  execute` acts only from an approved preview whose hashes still
+  match disk, with archive (reversible move) or delete (bytes
+  actually freed) chosen up front. Safety bounds refuse paths outside
+  the defined roots, symlink/junction escapes, the filesystem root,
+  home, and the project database; active-use files (agent injection
+  targets, open/leased tickets) default to keep and need a second
+  confirmation. Every run is audited (counts, bytes, per-file
+  kept/archived/deleted/failed). See `docs/cleanup.md`.
 - **Role contracts & topology** — seven roles (`decomposer`, `worker`,
   `inspector`, `gatekeeper`, optional `router`, optional `orchestrator`,
   optional `orchestrator-starter` (recommended multi-seat default))

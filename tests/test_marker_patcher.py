@@ -159,7 +159,7 @@ class MarkerTests(unittest.TestCase):
             self.assertTrue({"db_path", "cli_invocation", "holder",
                              "marker_target_path", "marker_version",
                              "marker_hash", "marker_updated_at"} <= cols)
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
         # Pre-v9 row shape: insert without the new columns, defaults apply.
         with k.db_conn(self.db) as conn:
             conn.execute("INSERT INTO agent_profile (seat_id, updated_at) VALUES ('legacy', '2026-01-01T00:00:00+08:00')")
@@ -180,7 +180,7 @@ class MarkerTests(unittest.TestCase):
                       "--kranial-db", str(self.db), "--role", "worker",
                       "--cli-invocation", f"kranial --db {self.db}", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("#kranial:start version=1 role=worker template=1 template_hash=",
+        self.assertIn(f"#kranial:start version=1 role=worker template={m.TEMPLATE_VERSION} template_hash=",
                       self.target.read_text(encoding="utf-8"))
         row = k._marker_row(self.db, "alice")
         self.assertEqual(row["marker_version"], 1)
@@ -243,19 +243,19 @@ class MarkerTests(unittest.TestCase):
             self.assertEqual(template, k.ROLE_CONTRACTS[role]["soul_block"], role)
             self.assertEqual(m.role_template_hash(role),
                              hashlib.sha256(
-                                 f"role={role}\ntemplate=1\n{template}".encode()).hexdigest())
+                                 f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n{template}".encode()).hexdigest())
 
     def test_standard_role_update_and_noop(self):
         result = m.patch_file(self.target, dict(self.vars, role="worker"))
         self.assertEqual(result["status"], "injected")
         self.assertEqual(result["role"], "worker")
-        self.assertEqual(result["template_version"], 1)
+        self.assertEqual(result["template_version"], m.TEMPLATE_VERSION)
         text = self.target.read_text(encoding="utf-8")
-        self.assertIn(f"role=worker template=1 template_hash={m.role_template_hash('worker')} hash=", text)
+        self.assertIn(f"role=worker template={m.TEMPLATE_VERSION} template_hash={m.role_template_hash('worker')} hash=", text)
         self.assertIn(k.ROLE_CONTRACTS["worker"]["soul_block"], text)
         parsed = m.parse_block(self.target.read_bytes())
         self.assertEqual((parsed["role"], parsed["template_version"]),
-                         ("worker", 1))
+                         ("worker", m.TEMPLATE_VERSION))
         # Same standard role: no-op, no write. Different standard role:
         # only the managed block changes, outside bytes preserved.
         before = self.target.read_bytes()
@@ -372,7 +372,7 @@ class RoleAwareInjectionTests(unittest.TestCase):
         for role in m.STANDARD_ROLE_TEMPLATES:
             self.assertEqual(m.role_template_hash(role),
                              hashlib.sha256(
-                                 f"role={role}\ntemplate=1\n"
+                                 f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n"
                                  f"{m.STANDARD_ROLE_TEMPLATES[role]}"
                                  .encode()).hexdigest(), role)
         self.assertNotEqual(m.body_hash(self._body("worker")),

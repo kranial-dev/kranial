@@ -114,7 +114,7 @@ class RolesTests(unittest.TestCase):
         self.assertEqual(
             _marker.role_template_hash("orchestrator-starter"),
             hashlib.sha256(
-                ("role=orchestrator-starter\ntemplate=1\n"
+                ("role=orchestrator-starter\ntemplate=" + str(_marker.TEMPLATE_VERSION) + "\n"
                  + starter["soul_block"]).encode("utf-8")).hexdigest())
         self.assertEqual(
             k._propose_role({"role": "starter lead",
@@ -378,7 +378,7 @@ class LeanTemplateSyncTests(unittest.TestCase):
             self.assertEqual(template, k.ROLE_CONTRACTS[name]["soul_block"], name)
             self.assertEqual(_marker.role_template_hash(name),
                              hashlib.sha256(
-                                 f"role={name}\ntemplate=1\n{template}"
+                                 f"role={name}\ntemplate={_marker.TEMPLATE_VERSION}\n{template}"
                                  .encode()).hexdigest(), name)
             self.assertTrue(template.startswith(name.capitalize()), name)
             self.assertIn("1. ", template, name)

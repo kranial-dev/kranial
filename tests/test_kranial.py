@@ -52,10 +52,10 @@ class KranialTests(unittest.TestCase):
             conn.commit()
 
     def test_migrate_idempotent_v10(self):
-        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(k.migrate(self.db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
         self.assertEqual(k.migrate(self.db), [])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"lease", "checkpoint", "agent_profile", "stack_snapshot",
@@ -196,7 +196,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["lease_ttl_seconds"], cfg["gate"]), (900, "HUMAN"))
-        self.assertEqual(self._uv(), 10)
+        self.assertEqual(self._uv(), 11)
         # Second run fills only unset defaults and preserves set values;
         # --force rewrites the whole config.
         (self.home / "config.json").write_text(
@@ -219,7 +219,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.db.parent / "backup").exists())
         res = run_cli("update", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._uv(), 10)
+        self.assertEqual(self._uv(), 11)
         backups = list((self.db.parent / "backup").iterdir())
         self.assertEqual(len(backups), 1)
         manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
@@ -242,7 +242,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         dest = next(out.iterdir())
         manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["user_version"], 10)
+        self.assertEqual(manifest["user_version"], 11)
         self.assertEqual(manifest["tables"]["ticket"], 1)
         import hashlib
         self.assertEqual(manifest["sha256"], hashlib.sha256(
@@ -302,7 +302,7 @@ class DashboardTests(unittest.TestCase):
         res = run_cli("dashboard", "--out", str(self.out), "--json", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
-        self.assertEqual(data["user_version"], 10)
+        self.assertEqual(data["user_version"], 11)
         self.assertEqual(data["integrity"], "ok")
         self.assertEqual(data["table_counts"]["ticket"], 1)
         self.assertEqual(data["tickets"]["by_status"], [{"key": "OPEN", "count": 1}])
@@ -603,9 +603,9 @@ class DashboardV2Tests(unittest.TestCase):
 
     def test_migration_v6_forward_only_from_v5(self):
         self._migrate_to_v5_only()
-        self.assertEqual(k.migrate(self.db), [6, 7, 8, 9, 10])
+        self.assertEqual(k.migrate(self.db), [6, 7, 8, 9, 10, 11])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
             cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_profile)")]
             self.assertTrue({"runtime", "endpoint_url", "engine", "layers_json"} <= set(cols))
             cols = [r[1] for r in conn.execute("PRAGMA table_info(stack_snapshot)")]
@@ -652,7 +652,7 @@ class DashboardV2Tests(unittest.TestCase):
         snap = json.loads(res.stdout)
         self.assertEqual(snap["id"], 1)
         self.assertTrue(snap["python_version"])
-        self.assertEqual(snap["kranial_schema"], 10)
+        self.assertEqual(snap["kranial_schema"], 11)
         self.assertEqual(snap["config_json"], "{}")
         self.assertIn(snap["engine_name"], ("", "Basalt", "basalt"))
         self.assertEqual(set(snap["layers"]), set(k.LAYER_NAMES))
@@ -921,7 +921,7 @@ class DefaultsTests(unittest.TestCase):
         self.assertIn("dashboard.html", cfg["dashboard_out"])
         self.assertNotIn("demo-project", json.dumps(cfg).lower())
         with k.db_conn(db) as conn:
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
         # Idempotent re-run: config values preserved.
         (self.home / "config.json").write_text(
             json.dumps({**cfg, "lease_ttl_seconds": 42}), encoding="utf-8")
@@ -946,7 +946,7 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(adopted.exists())
         with k.db_conn(adopted) as conn:
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
 
     def test_claim_uses_config_ttl_and_holder(self):
         db = self.home / "data" / "kranial.sqlite"
@@ -1095,9 +1095,9 @@ class GatekeeperProfileTests(unittest.TestCase):
     def test_v7_migration_preserves_history_and_inflight(self):
         self._seed_v6()
         before = self._gate_rows()
-        self.assertEqual(k.migrate(self.db), [7, 8, 9, 10])
+        self.assertEqual(k.migrate(self.db), [7, 8, 9, 10, 11])
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 10)
+            self.assertEqual(k.user_version(conn), 11)
             self.assertEqual(conn.execute(
                 "SELECT name FROM gatekeeper_profile WHERE id = 1"
             ).fetchone()[0], "HUMAN")
@@ -1232,7 +1232,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(d["leases"]["reclaimed_tickets"][0]["ticket_id"], "T-M1")
         self.assertEqual(d["coverage"]["complete"], 1)
         self.assertEqual(d["coverage"]["complete_fraction"], 0.5)
-        self.assertEqual(d["user_version"], 10)
+        self.assertEqual(d["user_version"], 11)
 
     def test_metrics_baseline_diff_and_read_only(self):
         self._seed()

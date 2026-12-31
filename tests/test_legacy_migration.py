@@ -57,7 +57,7 @@ class LegacyMigrationTests(unittest.TestCase):
         for role, template in m.STANDARD_ROLE_TEMPLATES.items():
             self.assertEqual(template, k.ROLE_CONTRACTS[role]["soul_block"], role)
             self.assertEqual(m.role_template_hash(role), hashlib.sha256(
-                f"role={role}\ntemplate=1\n{template}".encode()).hexdigest(), role)
+                f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n{template}".encode()).hexdigest(), role)
         # No standard template uses the old before-long-step wording.
         for template in m.STANDARD_ROLE_TEMPLATES.values():
             self.assertNotIn("before any long step", template)
