@@ -116,7 +116,7 @@ class MarkerVariablesMissing(MarkerError):
 
 
 # Standard role injection templates for this Kranial version only
-# (0.1.0a17). Texts are the ROLE_CONTRACTS soul_block values in
+# (0.1.0a18). Texts are the ROLE_CONTRACTS soul_block values in
 # kranial/__init__.py (kept in sync by tests/test_marker_patcher.py).
 # Custom templates are a veteran extension, not standardized rollout:
 # a role not listed here is undefined/custom under standardized rollout

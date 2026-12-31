@@ -115,8 +115,8 @@ python -m venv .venv && source .venv/bin/activate.fish
 # Pre-release (alpha) build:
 pip install --pre kranial
 # Pin a known alpha revision instead of tracking the latest pre-release:
-pip install "kranial==0.1.0a17"
-kranial --version   # prints 0.1.0a17, exit 0
+pip install "kranial==0.1.0a18"
+kranial --version   # prints 0.1.0a18, exit 0
 kranial --help
 ```
 
@@ -136,7 +136,7 @@ fails, fix that step before continuing — do not skip ahead.
 1. **Install.** Explicitly install the CLI from PyPI (alpha):
 
    ```sh
-   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a17"
+   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a18"
    kranial --version
    kranial --help
    ```

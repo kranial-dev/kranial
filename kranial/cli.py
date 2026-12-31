@@ -11,6 +11,7 @@ from .roles import ROLE_CONTRACTS, cmd_roles_apply, cmd_roles_list, cmd_roles_sh
 from .marker_cli import cmd_marker_migrate, cmd_marker_patch, cmd_marker_setup, cmd_marker_show, cmd_marker_uninstall
 from .project import cmd_project_env, cmd_project_run, cmd_project_setup
 from .cleanup import cmd_cleanup_execute, cmd_cleanup_preview
+from .mcp_server import cmd_mcp
 
 
 
@@ -24,7 +25,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a17"
+    return "0.1.0a18"
 
 
 def build_parser():
@@ -276,6 +277,10 @@ def build_parser():
                         "atomically with this one checkpoint")
     a.add_argument("--batch-steps-json",
                    help="same as --batch-steps-file, inline JSON array")
+
+    a = sub.add_parser("mcp", help="stdio JSON-RPC MCP server (local only, six tools)")
+    a.set_defaults(fn=cmd_mcp)
+    a.add_argument("--db"); a.add_argument("--home")
 
     a = sub.add_parser("packet"); a.set_defaults(fn=cmd_packet)
     a.add_argument("--ticket", required=True)

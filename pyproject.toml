@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kranial"
-version = "0.1.0a17"
+version = "0.1.0a18"
 description = "Harness-agnostic lease/checkpoint/resume ledger over SQLite for agent work in progress."
 readme = "README.md"
 requires-python = ">=3.10"
