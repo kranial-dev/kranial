@@ -954,6 +954,11 @@ class DefaultsTests(unittest.TestCase):
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         cfg["lease_ttl_seconds"] = 3600
         cfg["default_holder"] = "CfgHolder"
+        # Pin the timezone so the +08:00 --at below is valid on any runner
+        # (setup records the system-local timezone; CI runners are UTC).
+        # Fixed offset, not an IANA name: resolvable without tzdata
+        # (Windows dev machines lack it; ZoneInfo('Asia/Singapore') fails).
+        cfg["timezone"] = "+08:00"
         (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         run_cli("add-ticket", "--ticket", "T-CFG", "--assignee", "CfgHolder", db=db)
         # --home is global only on some subcommands; config is found via
