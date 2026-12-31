@@ -1,5 +1,9 @@
 # Kranial (alpha)
 
+[![CI](https://github.com/kranial-dev/kranial/actions/workflows/ci.yml/badge.svg)](https://github.com/kranial-dev/kranial/actions/workflows/ci.yml)
+
+CI runs the test suite on Python 3.10, 3.11, 3.12, and 3.13.
+
 Kranial keeps your AI workers on-task through compaction, crashes, and stack swaps.
 
 > **Status: alpha. Community-supported. No support commitment and no SLA.**
@@ -96,7 +100,7 @@ full report, reproducible script, and sanitized results.
 > evidence, gate, and close must use the matching fence, and close
 > releases the lease in the same transaction.
 
-Prerequisites: **Python 3.10+** (tested on 3.15.x). No third-party
+Prerequisites: **Python 3.10+** (CI-tested on 3.10, 3.11, 3.12, and 3.13). No third-party
 dependencies — the CLI uses only the Python standard library. Use a
 venv (recommended):
 
@@ -146,7 +150,7 @@ fails, fix that step before continuing — do not skip ahead.
    kranial setup
    ```
 
-   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]`.
+   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]`.
    `--plan` (hardware/stack detection and the gated install plan)
    touches nothing and is not a substitute for `setup`. `setup` is
    idempotent: re-running fills only unset config defaults and never
@@ -231,14 +235,14 @@ Instead of hand-pasting, a registered seat carries one managed block in
 its `Souls.md` or `AGENTS.md`:
 
 ```text
-<!-- #kranial:start version=1 [role=<standard> template=1 template_hash=<sha256>] hash=<sha256> -->
+<!-- #kranial:start version=1 [role=<standard> template=2 template_hash=<sha256>] hash=<sha256> -->
 <injection + fresh-chat trigger + procedure [+ standard role template] + pinned local variables>
 <!-- #kranial:end -->
 ```
 
 Standardized rollout updates only the standard role templates for
 this Kranial version (`decomposer`, `worker`, `inspector`,
-`gatekeeper`, `router`, `orchestrator`; `template=1`, start line carries
+`gatekeeper`, `router`, `orchestrator`; `template=2`, start line carries
 `role=`/`template=`/`template_hash=`). A seat with an undefined or
 custom role is skipped untouched (`skipped-undefined` /
 `skipped-custom`): custom role/injection is a veteran extension,
@@ -558,12 +562,13 @@ Verified against the current `main` branch (see "Evidence levels" below):
   step-by-step install plan with prerequisite checks, source and
   hash/digest pins, rollback actions, a VRAM-sized default model, and a
   smoke ticket. Plan mode writes nothing.
-- **Cleanup with deletion** — `cleanup preview` inventories the
-  project home's defined folders and writes an editable, hashed
-  manifest (preview first, always; dry run by default); `cleanup
-  execute` acts only from an approved preview whose hashes still
-  match disk, with archive (reversible move) or delete (bytes
-  actually freed) chosen up front. Safety bounds refuse paths outside
+- **Cleanup with deletion** — preview → select → archive/delete:
+  `cleanup preview` inventories the project home's defined folders
+  and writes an editable, hashed manifest (preview first, always;
+  dry run by default); select keep/archive/delete per file in the
+  manifest; `cleanup execute` acts only from an approved preview
+  whose hashes still match disk, with archive (reversible move) or
+  delete (bytes actually freed) chosen up front. Safety bounds refuse paths outside
   the defined roots, symlink/junction escapes, the filesystem root,
   home, and the project database; active-use files (agent injection
   targets, open/leased tickets) default to keep and need a second
@@ -578,6 +583,16 @@ Verified against the current `main` branch (see "Evidence levels" below):
   human final gate. Veteran: detect existing seats, propose a mapping,
   diff, then gated apply. `ticket schema` / `ticket lint` scaffold the
   atomic ticket format for weak orchestrators. See `ROLES.md`.
+- **Parent tickets** — for jobs too long, risky, or easy to lose
+  track of for a single note, a parent ticket keeps the order while
+  the orchestrator remembers it the same way workers remember
+  tickets: the original request is kept word for word, and the
+  orchestrator's reading, assumptions, and decisions are recorded
+  separately, step by step, as the work is broken down, handed out,
+  checked, and gated. One parent per order; the parent holds the
+  coordination lease only, each child names its parent, and the
+  parent closes at the final human gate once every child has been
+  checked from disk. See `docs/parent-tickets.md`.
 
 ### Planned, not yet available
 
@@ -694,8 +709,8 @@ live DB (SQLite backup API or a file copy of the main file plus
 `-wal`/`-shm` when present; `update --confirm` backs up first and
 restores on failure). Keep the live DB off setup/smoke runs: use a
 scratch DB under a job folder. Migrations are forward-only and
-idempotent: fresh installs apply `[1..10]`; re-running applies
-nothing.
+idempotent (schema v11; migration 0011): fresh installs apply
+`[1..11]`; re-running applies nothing.
 
 ### Isolated project homes (`kranial project`)
 
@@ -766,7 +781,7 @@ gate that accepts its evidence, and the final gate is a person.
 Schema v10 adds fencing: claim issues a per-ticket monotonic fence,
 and checkpoint/evidence/gate/close validate it (gate: fence +
 unexpired lease, not holder); close releases the lease in the same
-transaction. Whenever a ticket has an active lease with a fence,
+transaction. Schema v11 (migration 0011) adds cleanup. Whenever a ticket has an active lease with a fence,
 checkpoint, evidence, gate, and close all require the matching
 `--fence` — a plain fence-0 write is accepted only where no lease
 or fence exists (pre-v10 legacy fence-0 leases included).
