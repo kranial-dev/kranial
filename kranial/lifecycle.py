@@ -7,8 +7,8 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from .timeutil import SGT, _fmt_iso, now_sgt
-from .config import _config_for_args, _config_home, _default_holder, _resolve_db, _resolve_holder, resolve_setting
+from .timeutil import SGT, _fmt_iso, fmt_in, now_sgt, now_utc_dt, parse_at, today_in
+from .config import _config_for_args, _config_home, _default_holder, _resolve_db, _resolve_holder, configured_timezone, resolve_setting
 from .db import _active_lease, _has_column, _has_table, _lease_fence, _require_table, _require_ticket, _ro_conn, _sha256_file, _validate_fence, db_conn, migrate, user_version
 from .agents import _registered_seat_ids
 from .roles import STRUCTURED_TICKET_KEYS, validate_structured_ticket
@@ -261,14 +261,14 @@ def cmd_add_ticket(args):
                 "INSERT INTO ticket (id, created_date, assignee, attempt, status,"
                 " original_instructions, original_instructions_sha256)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (args.ticket, args.created_date or now_sgt()[:10],
+                (args.ticket, args.created_date or today_in(configured_timezone(args)),
                  args.assignee, args.attempt or "v1", args.status or "OPEN",
                  instructions, instructions_hash))
         else:
             conn.execute(
                 "INSERT INTO ticket (id, created_date, assignee, attempt, status)"
                 " VALUES (?, ?, ?, ?, ?)",
-                (args.ticket, args.created_date or now_sgt()[:10],
+                (args.ticket, args.created_date or today_in(configured_timezone(args)),
                  args.assignee, args.attempt or "v1", args.status or "OPEN"))
         conn.commit()
     print(f"added ticket {args.ticket} for {args.assignee}")
@@ -276,7 +276,7 @@ def cmd_add_ticket(args):
 
 
 def cmd_claim(args):
-    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    at = parse_at(args.at, tz=configured_timezone(args)) if args.at else now_utc_dt()
     holder = args.holder or resolve_setting(
         "default_holder", env_name="KRANIAL_DEFAULT_HOLDER",
         config=_config_for_args(args), default=_default_holder())
@@ -326,7 +326,7 @@ def cmd_claim(args):
 
 
 def cmd_heartbeat(args):
-    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    at = parse_at(args.at, tz=configured_timezone(args)) if args.at else now_utc_dt()
     args.holder = args.holder or resolve_setting(
         "default_holder", env_name="KRANIAL_DEFAULT_HOLDER",
         config=_config_for_args(args), default=_default_holder())
@@ -397,7 +397,7 @@ def _write_checkpoint(conn, ticket_id, holder, parsed, seq=None, fence=0):
 
 def cmd_release(args):
     args.holder = _resolve_holder(args)
-    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    at = parse_at(args.at, tz=configured_timezone(args)) if args.at else now_utc_dt()
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "lease")
@@ -417,7 +417,7 @@ def cmd_close(args):
     Guards: holder must hold an unexpired lease, a checkpoint must already
     exist, and at least one gate row must be recorded."""
     args.holder = _resolve_holder(args)
-    at = datetime.fromisoformat(args.at) if args.at else datetime.now(SGT)
+    at = parse_at(args.at, tz=configured_timezone(args)) if args.at else now_utc_dt()
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "lease")
@@ -435,10 +435,20 @@ def cmd_close(args):
                             (args.ticket,)).fetchone():
             raise SystemExit(f"error: {args.ticket} has no checkpoint — checkpoint first")
         last_gate = conn.execute(
-            "SELECT gate FROM ticket_gate WHERE ticket_id = ? ORDER BY id DESC LIMIT 1",
-            (args.ticket,)).fetchone()
+            "SELECT gate, outcome FROM ticket_gate WHERE ticket_id = ? "
+            "ORDER BY id DESC LIMIT 1", (args.ticket,)).fetchone()
         if not last_gate:
             raise SystemExit(f"error: {args.ticket} has no gate row — record a gate first")
+        override = bool(getattr(args, "override", False))
+        override_verbatim = (getattr(args, "override_verbatim", None) or "").strip()
+        if override != bool(override_verbatim):
+            raise SystemExit("error: --override and --override-verbatim are required together "
+                             "(verbatim text is the audit trail)")
+        if args.outcome == "PASS" and last_gate["outcome"] in ("REJECTED", "BLOCKED") and not override:
+            raise SystemExit(
+                f"error: latest gate for {args.ticket} is {last_gate['outcome']} — "
+                "close --outcome PASS requires a newer approving gate, or "
+                "--override with --override-verbatim")
         if bool(args.state_file) == bool(args.state_json):
             state = {"stage": "done", "outcome": args.outcome, "holder": args.holder}
         else:
@@ -448,13 +458,36 @@ def cmd_close(args):
                 state = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise SystemExit(f"error: state is not JSON: {exc}")
-            state.setdefault("stage", "done")
-            state.setdefault("outcome", args.outcome)
+        # Carry forward durable fields from the latest checkpoint so the
+        # final 'done' state does not erase them (acceptance in particular:
+        # build_verify reads the latest checkpoint only). Caller-supplied
+        # state wins on conflict; close owns stage/outcome. Stale
+        # lease_expires_at/fence/next_step are not carried — they describe
+        # the pre-close lease. A non-JSON/non-dict prior state merges nothing.
+        _prior = conn.execute(
+            "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+            "ORDER BY seq DESC LIMIT 1", (args.ticket,)).fetchone()
+        if _prior:
+            try:
+                _prior_state = json.loads(_prior[0])
+            except (ValueError, TypeError):
+                _prior_state = None
+            if isinstance(_prior_state, dict):
+                for _key in ("acceptance_check", "acceptance_checks", "policy",
+                             "policy_reason", "inputs", "outputs_so_far",
+                             "must_remain_unchanged"):
+                    if _key in _prior_state and _key not in state:
+                        state[_key] = _prior_state[_key]
+        state["stage"] = "done"
+        state["outcome"] = args.outcome
+        if override:
+            state["override"] = True
+            state["override_verbatim"] = override_verbatim
         seq, digest = _write_checkpoint(conn, args.ticket, args.holder, state,
                                         fence=fence)
         conn.execute(
             "UPDATE ticket SET status = ?, gate = ?, closed_date = ? WHERE id = ?",
-            (args.outcome, last_gate["gate"], _fmt_iso(at)[:10], args.ticket))
+            (args.outcome, last_gate["gate"], fmt_in(at, configured_timezone(args))[:10], args.ticket))
         conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
                      (_fmt_iso(at), cur["id"]))
         conn.commit()
@@ -633,7 +666,7 @@ def cmd_checkpoint(args):
             raise SystemExit(f"error: evidence path is not a file: {ev_path}")
         evidence.append({"path": ev_path, "bytes": path.stat().st_size,
                          "sha256": _sha256_file(path), "kind": evidence_kind})
-    at = datetime.now(SGT)
+    at = now_utc_dt()
     renewed_expires = None
     handover = isinstance(parsed, dict) and parsed.get("handover") is True
     with db_conn(_resolve_db(args)) as conn:
@@ -733,7 +766,7 @@ def cmd_resume(args):
             (args.ticket,)).fetchone()
         if lease:
             lease_state = (f"held by {lease['holder']} until {lease['expires_at']}"
-                           if datetime.fromisoformat(lease['expires_at']) > datetime.now(SGT)
+                           if datetime.fromisoformat(lease['expires_at']) > now_utc_dt()
                            else f"expired: held by {lease['holder']} until {lease['expires_at']}")
         else:
             lease_state = "none"
@@ -897,7 +930,7 @@ def build_packet(conn, ticket_id, *, max_chars=PACKET_DEFAULT_MAX_CHARS,
     if lease:
         lease_dict = dict(lease)
         lease_dict["state"] = ("held" if datetime.fromisoformat(
-            lease["expires_at"]) > datetime.now(SGT) else "expired")
+            lease["expires_at"]) > now_utc_dt() else "expired")
     checkpoint = None
     if _has_table(conn, "checkpoint"):
         row = conn.execute(
@@ -1176,8 +1209,10 @@ def build_verify(conn, ticket_id, *, run_checks=False,
     Re-hashes every evidence file against its recorded bytes/sha256,
     re-checks the checkpoint seq chain and every stored state hash,
     sanity-checks lease/fence state against the fence high-water mark,
-    requires at least one gate row, and (with --run-checks) runs only
-    commands explicitly recorded as acceptance checks.
+    requires at least one APPROVED gate row (a no-gate ticket reports
+    the gate check as pending but does not count toward ok), and (with
+    --run-checks) runs only commands explicitly recorded as acceptance
+    checks.
 
     Trust boundary: acceptance commands come solely from
     ticket.acceptance and the latest checkpoint state's
@@ -1200,12 +1235,33 @@ def build_verify(conn, ticket_id, *, run_checks=False,
         return {"ticket": ticket_id, "ok": False, "checks": checks}
     checks.append(_verify_check("ticket", True))
 
+    # Latest checkpoint state (policy lives here, no schema change):
+    # reused for the light-policy evidence exception and the gate check.
+    _latest_state = {}
+    if _has_table(conn, "checkpoint"):
+        _cp = conn.execute(
+            "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+            "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+        if _cp:
+            try:
+                _parsed = json.loads(_cp[0])
+                if isinstance(_parsed, dict):
+                    _latest_state = _parsed
+            except (ValueError, TypeError):
+                _latest_state = {}
     if _has_table(conn, "evidence"):
         rows = conn.execute(
             "SELECT * FROM evidence WHERE ticket_id = ? ORDER BY id ASC",
             (ticket_id,)).fetchall()
         if not rows:
-            checks.append(_verify_check("evidence", False, "no evidence recorded"))
+            if _latest_state.get("policy") == "light":
+                # Light policy: evidence optional (guide §2.3). Pass
+                # explicitly — not silently — so consumers can see why.
+                _ev = _verify_check("evidence", True)
+                _ev["detail"] = "evidence optional under light policy"
+                checks.append(_ev)
+            else:
+                checks.append(_verify_check("evidence", False, "no evidence recorded"))
         for r in rows:
             path = Path(r["path"])
             if not path.is_file():
@@ -1269,7 +1325,7 @@ def build_verify(conn, ticket_id, *, run_checks=False,
     lease = _active_lease(conn, ticket_id) if _has_table(conn, "lease") else None
     lease_ok, lease_detail = True, None
     if lease is not None:
-        if datetime.fromisoformat(lease["expires_at"]) <= datetime.now(SGT):
+        if datetime.fromisoformat(lease["expires_at"]) <= now_utc_dt():
             lease_ok, lease_detail = False, (
                 f"active lease expired: held by {lease['holder']} "
                 f"until {lease['expires_at']}")
@@ -1303,18 +1359,7 @@ def build_verify(conn, ticket_id, *, run_checks=False,
         gate_rows = conn.execute(
             "SELECT * FROM ticket_gate WHERE ticket_id = ? ORDER BY id ASC",
             (ticket_id,)).fetchall()
-        latest_cp_state = {}
-        if _has_table(conn, "checkpoint"):
-            _cp = conn.execute(
-                "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
-                "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
-            if _cp:
-                try:
-                    _parsed = json.loads(_cp[0])
-                    if isinstance(_parsed, dict):
-                        latest_cp_state = _parsed
-                except (ValueError, TypeError):
-                    latest_cp_state = {}
+        latest_cp_state = _latest_state
         named = trow["gate"] if "gate" in trow.keys() else "NONE"
         if gate_rows:
             latest = gate_rows[-1]
@@ -1384,8 +1429,10 @@ def build_verify(conn, ticket_id, *, run_checks=False,
                 checks.append(_verify_check(
                     name, False,
                     f"exit={proc.returncode}: {cmd}" + (f" tail: {tail}" if tail else "")))
+    # pending is a machine-consumer status only: it does NOT count
+    # toward ok (a no-gate ticket must not read as PASS / exit 0).
     result = {"ticket": ticket_id,
-              "ok": all(c["status"] in ("pass", "pending") for c in checks),
+              "ok": all(c["status"] == "pass" for c in checks),
               "checks": checks}
     if gate_state is not None:
         result["gate_state"] = gate_state
@@ -1411,8 +1458,12 @@ def cmd_verify(args):
             else:
                 print(f"FAIL {c['name']}: {c.get('detail', '')}")
         passed = sum(1 for c in result["checks"] if c["status"] == "pass")
+        _word = ("PASS" if result["ok"]
+                 else "PENDING" if any(c["status"] == "pending" for c in result["checks"])
+                      and not any(c["status"] == "fail" for c in result["checks"])
+                 else "FAIL")
         print(f"verify {result['ticket']}: "
-              f"{'PASS' if result['ok'] else 'FAIL'} "
+              f"{_word} "
               f"({passed}/{len(result['checks'])} checks passed)")
     raise SystemExit(0 if result["ok"] else 1)
 
@@ -1556,6 +1607,7 @@ def cmd_gate(args):
         # No active lease and no --fence keeps the pre-v10 legacy path.
         fence = _validate_fence(conn, args.ticket, getattr(args, "fence", None)) \
             if _has_table(conn, "lease") else 0
+        inspector_explicit = bool((getattr(args, "inspector", None) or "").strip())
         inspector = (getattr(args, "inspector", None) or "").strip()
         if not inspector:
             if args.gate == "HUMAN":
@@ -1567,26 +1619,42 @@ def cmd_gate(args):
                 # Non-HUMAN gates keep the historical lowercase labels.
                 inspector = {"REVIEWER": "reviewer", "LEAD": "lead"}.get(
                     args.gate, "human")
-        # REVIEWER gate separation (handover): with an active lease the
-        # inspector must differ from the claim holder. Legacy no-lease
-        # path is unchanged.
-        if args.gate == "REVIEWER" and _has_table(conn, "lease"):
+        # Inspector separation (handover): --inspector is a recorded
+        # claim, not authentication — no identity proof exists beyond
+        # the string. With an active lease, an APPROVED gate for any of
+        # HUMAN/REVIEWER/LEAD requires an explicit --inspector that
+        # differs (stripped, both sides) from the claim holder: the
+        # default configured-gatekeeper name must not count as a
+        # distinct person. Non-APPROVED outcomes and the legacy
+        # no-lease path are unchanged; the holder may still gate after
+        # claiming (inspector-string != lease-holder-string is the rule,
+        # not "holder never gates").
+        if _has_table(conn, "lease"):
             _lease = _active_lease(conn, args.ticket)
-            if _lease and _lease["holder"] == inspector:
-                raise SystemExit(f"error: REVIEWER inspector {inspector!r} is the "
-                                 f"claim holder for {args.ticket} — inspector must differ from holder")
+            if _lease and args.outcome == "APPROVED" and args.gate in ("HUMAN", "REVIEWER", "LEAD"):
+                if not inspector_explicit:
+                    raise SystemExit(
+                        f"error: {args.gate} APPROVED for {args.ticket} with an active "
+                        f"lease requires an explicit --inspector (a recorded claim, "
+                        "not authentication) distinct from claim holder "
+                        f"{_lease['holder']!r} — the default inspector does not count")
+                if _lease["holder"].strip() == inspector.strip():
+                    raise SystemExit(f"error: {args.gate} inspector {inspector!r} is the "
+                                     f"claim holder for {args.ticket} — inspector must differ from holder")
         if _has_column(conn, "ticket_gate", "fence"):
             conn.execute(
                 "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
                 " decision_md_anchor, fence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (args.ticket, args.gate, inspector, args.outcome,
-                 args.at or now_sgt(), args.verbatim, args.decision_md_anchor, fence))
+                 _fmt_iso(parse_at(args.at, tz=configured_timezone(args))) if args.at else now_sgt(),
+                 args.verbatim, args.decision_md_anchor, fence))
         else:
             conn.execute(
                 "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
                 " decision_md_anchor) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (args.ticket, args.gate, inspector, args.outcome,
-                 args.at or now_sgt(), args.verbatim, args.decision_md_anchor))
+                 _fmt_iso(parse_at(args.at, tz=configured_timezone(args))) if args.at else now_sgt(),
+                 args.verbatim, args.decision_md_anchor))
         conn.commit()
     print(f"gate {args.outcome} recorded for {args.ticket} "
           f"(gate={args.gate} inspector={inspector} fence={fence})")

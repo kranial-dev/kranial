@@ -18,7 +18,7 @@ from pathlib import Path
 from .config import _config_home, _resolve_db, default_db_path, load_config, layout_dirs
 from .db import _has_column, _has_table, _ro_conn_ctx, db_conn, user_version
 from .project import _project_db_path, _project_home_ready
-from .timeutil import SGT, now_sgt
+from .timeutil import now_sgt, now_utc_dt, resolve_tz
 
 CATEGORIES = ("active-use", "keep", "archive", "delete-eligible", "unknown")
 SELECTIONS = ("keep", "archive", "delete", "unselected")
@@ -95,9 +95,9 @@ def _kind_of(path: Path) -> str:
 
 def _mtime_iso(path: Path) -> str:
     try:
-        dt = datetime.fromtimestamp(path.lstat().st_mtime, tz=SGT)
+        dt = datetime.fromtimestamp(path.lstat().st_mtime, tz=resolve_tz())
     except OSError:
-        dt = datetime.now(SGT)
+        dt = now_utc_dt()
     return dt.isoformat(timespec="seconds")
 
 

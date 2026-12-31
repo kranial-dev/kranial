@@ -19,7 +19,8 @@ in progress:
 - **Ledger / state** — a single SQLite database recording tickets,
   leases, checkpoints, evidence, gates, and precedent decisions.
 - **Precedents** — full-text search (FTS5) over recorded episodes and
-  decisions, so past rulings can be found instead of re-argued.
+  decisions, so past rulings can be found instead of re-argued. Schema
+  reserved, capture not shipped: search only, no write command yet.
 - **Gates** — named approval points recorded with inspector and
   outcome, so "who approved this, and on what evidence?" is answerable
   from the database, not from chat history.
@@ -114,8 +115,8 @@ python -m venv .venv && source .venv/bin/activate.fish
 # Pre-release (alpha) build:
 pip install --pre kranial
 # Pin a known alpha revision instead of tracking the latest pre-release:
-pip install "kranial==0.1.0a16"
-kranial --version   # prints 0.1.0a16, exit 0
+pip install "kranial==0.1.0a17"
+kranial --version   # prints 0.1.0a17, exit 0
 kranial --help
 ```
 
@@ -135,7 +136,7 @@ fails, fix that step before continuing — do not skip ahead.
 1. **Install.** Explicitly install the CLI from PyPI (alpha):
 
    ```sh
-   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a16"
+   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a17"
    kranial --version
    kranial --help
    ```
@@ -374,7 +375,7 @@ python kranial.py gate --ticket T-EXAMPLE-1 --gate REVIEW --inspector alice --ou
 python kranial.py release --ticket T-EXAMPLE-1 --holder alice
 python kranial.py close --ticket T-EXAMPLE-1 --holder alice --outcome PASS
 
-# 10. Search recorded precedents
+# 10. Search recorded precedents (schema reserved, capture not shipped)
 python kranial.py precedents "lease"
 ```
 
@@ -434,7 +435,9 @@ wall-clock or context percentage (models cannot see context %):
 - **Auto-verify.** `verify --ticket T-X [--json] [--run-checks]
   [--timeout N] [--max-output N]` re-hashes evidence against recorded
   hashes, re-checks the checkpoint seq chain and stored state hashes,
-  sanity-checks lease/fence state, requires a gate row, and reports
+  sanity-checks lease/fence state, requires an APPROVED gate row
+  (a no-gate ticket reports the gate check as pending, which does not
+  count toward ok), and reports
   acceptance checks recorded on the ticket row or latest checkpoint
   (only those explicitly recorded fields are ever run, via the shell
   in the caller's directory, with a timeout and bounded output tail;
@@ -911,8 +914,8 @@ See the `LICENSE` file for the full text, and `NOTICE` for attribution informati
 How the claims in this README are backed:
 
 - **Verified by test** — covered by the automated test suite
-  (`python -m unittest discover -s tests`, 76 tests passing at time of
-  writing).
+  (`python -m unittest discover -s tests`, 290 tests passing at time of
+  writing, 2026-12-31).
 - **Verified by run** — exercised end to end on a scratch database or
   in a container, with output recorded (e.g. Radiance GPU validation
   2026-12-26 — Acer Swift 7840U/780M gfx1103, CachyOS, Docker,

@@ -67,8 +67,11 @@ def cmd_project_setup(args):
     (home / "workspace").mkdir(parents=True, exist_ok=True)
     applied = migrate(db)
     if name:
+        from .timeutil import default_timezone_name
         (home / "config.json").write_text(
-            json.dumps({"project_name": name}, indent=2) + "\n", encoding="utf-8")
+            json.dumps({"project_name": name,
+                        "timezone": default_timezone_name()},
+                       indent=2) + "\n", encoding="utf-8")
     print(f"project setup ok: home={home} db={db} "
           f"migrated={applied if applied else 'already up to date'}"
           + (f" name={name}" if name else ""))

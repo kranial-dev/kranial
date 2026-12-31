@@ -15,7 +15,7 @@ nothing is uploaded by Kranial itself.
 
 1. **No background processes.** Every invocation is one foreground process
    that exits. Nothing polls, retries in a loop, or watches the DB.
-2. **No paid services, no embeddings.** Precedents use SQLite FTS5 + BM25.
+2. **No paid services, no embeddings.** Precedents use SQLite FTS5 + BM25 (schema reserved, capture not shipped — search only).
    Search quality costs zero tokens beyond whatever the harness reads back.
 3. **The harness decides token cost.** Kranial prints; the calling agent
    decides whether stdout enters context. `--limit N` (dashboard, agent,
@@ -52,7 +52,7 @@ an error, never an implicit create.
 | `metrics [--json] [--baseline FILE]` | all lifecycle tables (aggregates) | counts, deltas vs baseline; no state JSON, no verbatim gate text |
 | `sweep [--json]` (dry-run default) | lease + ticket + checkpoint tables | findings lists; writes nothing unless `--release-expired` |
 | `resume --ticket T` | lease + latest checkpoint | lease state + latest checkpoint state (hash-verified) |
-| `precedents "<query>"` | FTS5 episode/decision indexes | snippets (≤12 words context) + BM25 rank, limit-bounded |
+| `precedents "<query>"` | FTS5 episode/decision indexes | snippets (≤12 words context) + BM25 rank, limit-bounded; search only, capture not shipped |
 | `agent list/show`, `stack list/show` | agent_profile / stack_snapshot | registry rows as stored |
 | `roles list/show/topology` | static role contracts (no DB needed for list/show) | contract text |
 | `ticket schema/lint` | stdin/file text | schema / lint verdicts |

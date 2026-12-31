@@ -135,13 +135,17 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         return fence
 
-    def test_pre_gate_pending_ok_true_exit_0(self):
+    def test_pre_gate_pending_not_ok_exit_1(self):
+        # Item 2: no gate row -> gate check pending, but pending does not
+        # count toward ok: exit 1, final line PENDING (not PASS).
         self._pre_gate()
         res = self._verify()
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("PENDING gate", res.stdout)
+        self.assertIn("verify T-VRF: PENDING", res.stdout)
+        self.assertNotIn("verify T-VRF: PASS", res.stdout)
         out = json.loads(self._verify("--json").stdout)
-        self.assertTrue(out["ok"])
+        self.assertFalse(out["ok"])
         self.assertEqual(out["gate_state"], "pending")
         gate = [c for c in out["checks"] if c["name"] == "gate"][0]
         self.assertEqual(gate["status"], "pending")

@@ -24,7 +24,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a16"
+    return "0.1.0a17"
 
 
 def build_parser():
@@ -76,7 +76,7 @@ def build_parser():
                    help="default: $KRANIAL_HEARTBEAT_THRESHOLD_MINUTES > config > 30")
     a.add_argument("--age-threshold-hours", type=int, default=None,
                    help="default: $KRANIAL_AGE_THRESHOLD_HOURS > config > 24")
-    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current time, stored UTC)")
     a.add_argument("--serve", action="store_true",
                    help="alias of `dashboard serve`: serve the page on a "
                         "loopback server instead of writing a file; enables "
@@ -117,12 +117,12 @@ def build_parser():
                     help="default: $KRANIAL_HEARTBEAT_THRESHOLD_MINUTES > config > 30")
     sv.add_argument("--age-threshold-hours", type=int, default=None,
                     help="default: $KRANIAL_AGE_THRESHOLD_HOURS > config > 24")
-    sv.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+    sv.add_argument("--now", help="ISO timestamp used as 'now' (default: current time, stored UTC)")
 
     a = sub.add_parser("metrics"); a.set_defaults(fn=cmd_metrics)
     a.add_argument("--json", action="store_true")
     a.add_argument("--baseline", help="path to a previous `metrics --json` snapshot to diff against")
-    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current time, stored UTC)")
 
     gd = sub.add_parser("guide")
     gd_sub = gd.add_subparsers(dest="guide_cmd", required=True)
@@ -138,7 +138,7 @@ def build_parser():
                    help="release expired unreleased leases (default: dry-run, touch nothing)")
     a.add_argument("--age-threshold-hours", type=int, default=24)
     a.add_argument("--heartbeat-threshold-minutes", type=int, default=30)
-    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current SGT)")
+    a.add_argument("--now", help="ISO timestamp used as 'now' (default: current time, stored UTC)")
 
     a = sub.add_parser("uninstall"); a.set_defaults(fn=cmd_uninstall)
     a.add_argument("--home")
@@ -192,7 +192,7 @@ def build_parser():
                    "ticket, assignee, attempt, status, created_date, "
                    "instructions (explicit flags win; nested/unknown/" 
                    "hash/evidence fields are rejected)")
-    a.add_argument("--created-date", help="YYYY-MM-DD (default: today, SGT)")
+    a.add_argument("--created-date", help="YYYY-MM-DD (default: today in the configured timezone)")
     a.add_argument("--attempt", choices=["v1", "v2", "v3", "v4"],
                    help="new ticket: default v1; re-registration: advance the single row")
     a.add_argument("--status",
@@ -235,6 +235,12 @@ def build_parser():
                                     "default_holder > OS user")
     a.add_argument("--outcome", required=True, choices=["PASS", "FAIL", "BLOCKED"])
     a.add_argument("--fence", type=int, default=None, help="fence from claim")
+    a.add_argument("--override", action="store_true",
+                   help="close --outcome PASS despite latest gate REJECTED/BLOCKED "
+                        "(requires --override-verbatim)")
+    a.add_argument("--override-verbatim",
+                   help="verbatim override justification, recorded in the close "
+                        "checkpoint state (required with --override)")
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--at")
 
     a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
@@ -327,8 +333,10 @@ def build_parser():
     a = sub.add_parser("gate"); a.set_defaults(fn=cmd_gate)
     a.add_argument("--ticket", required=True); a.add_argument("--gate", required=True)
     a.add_argument("--inspector",
-                   help="defaults on HUMAN gates to the configured gatekeeper "
-                        "name; REVIEWER/LEAD default to reviewer/lead")
+                   help="recorded claim, not authentication; defaults on HUMAN "
+                        "gates to the configured gatekeeper name, REVIEWER/LEAD "
+                        "default to reviewer/lead. With an active lease, APPROVED "
+                        "requires an explicit --inspector distinct from the claim holder")
     a.add_argument("--outcome", required=True)
     a.add_argument("--at"); a.add_argument("--verbatim"); a.add_argument("--decision-md-anchor")
     a.add_argument("--fence", type=int, default=None,

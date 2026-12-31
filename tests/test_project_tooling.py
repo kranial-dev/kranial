@@ -177,7 +177,9 @@ class ProjectToolingTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("name=test-arm-b", res.stdout)
         cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg, {"project_name": "test-arm-b"})
+        self.assertEqual(cfg["project_name"], "test-arm-b")
+        # Item 6: project setup records the system-local default timezone.
+        self.assertTrue(cfg.get("timezone"))
 
     def test_setup_without_name_writes_no_config(self):
         self._setup()

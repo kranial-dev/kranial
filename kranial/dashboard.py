@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from .timeutil import SGT, _fmt_iso
+from .timeutil import SGT, _fmt_iso, now_utc_dt, parse_at, parse_iso
 from .config import _config_for_args, _config_home, _resolve_db, resolve_setting
 from .db import MIGRATIONS, _has_table, _ro_conn, _ro_conn_ctx, _sha256_file, _table_counts, db_conn, user_version
 from .detect import LAYER_NAMES, _human_bytes
@@ -16,14 +16,10 @@ from .detect import LAYER_NAMES, _human_bytes
 
 
 def _parse_iso(value):
-    """Parse an ISO timestamp (naive values assumed SGT); None on failure."""
-    if not value:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=SGT)
+    """Parse an ISO timestamp; naive values are assumed in the configured
+    timezone (KRANIAL_TIMEZONE > config > SGT legacy fallback, the only
+    timezone ever written before canonical UTC storage). None on failure."""
+    return parse_iso(value)
 
 
 
@@ -39,7 +35,7 @@ def _age_str(now: datetime, then: datetime) -> str:
 
 def _dashboard_data(db: Path, limit: int = 20, heartbeat_threshold_minutes: int = 30,
                     age_threshold_hours: int = 24, now_iso: str | None = None) -> dict:
-    now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
+    now_dt = parse_iso(now_iso) if now_iso else now_utc_dt()
     now = _fmt_iso(now_dt)
     with _ro_conn_ctx(db) as conn:
         version = user_version(conn)
@@ -318,7 +314,7 @@ th{{background:#eee;white-space:nowrap}} .empty{{color:#666;font-style:italic}}
 button#cleanup-btn{{font:inherit;padding:.4rem .9rem;cursor:pointer}}
 </style></head><body>
 <h1>kranial dashboard</h1>
-<p class="meta">Generated {_esc(data["generated_at"])} (SGT) from {_esc(data["db_path"])}.
+<p class="meta">Generated {_esc(data["generated_at"])} (UTC) from {_esc(data["db_path"])}.
 Read-only: generating this page does not modify the DB.</p>
 
 <h2>Health</h2>
@@ -436,10 +432,11 @@ def cmd_dashboard(args):
         # --fallback and server; only the entry point differs.
         _dashboard_serve(db, config, args)
         return
+    now_iso = _fmt_iso(parse_at(args.now, label='--now')) if args.now else None
     data = _dashboard_data(
         db, limit=args.limit,
         heartbeat_threshold_minutes=heartbeat_minutes,
-        age_threshold_hours=age_hours, now_iso=args.now)
+        age_threshold_hours=age_hours, now_iso=now_iso)
     out = Path(resolve_setting("dashboard_out", explicit=args.out,
                                env_name="KRANIAL_DASHBOARD_OUT", config=config,
                                default="dashboard.html"))
@@ -614,7 +611,7 @@ def _dashboard_serve(db, config, args):
         return json.dumps(_data(), indent=2, ensure_ascii=False)
 
     def cleanup():
-        now_dt = _parse_iso(args.now) if args.now else datetime.now(SGT)
+        now_dt = parse_at(args.now, label='--now') if args.now else now_utc_dt()
         return _do_sweep(db, now_dt, release_expired=True, **thresholds)
 
     server = dashboard_server(host, port, render_html, render_json, cleanup)
@@ -646,7 +643,7 @@ def _metrics_data(db: Path, now_iso: str | None = None) -> dict:
     artefacts (a checkpoint, evidence, and a gate row); `resumable` counts
     tickets whose latest checkpoint hash verifies and whose lease state is
     known (active, or released after a close)."""
-    now_dt = _parse_iso(now_iso) if now_iso else datetime.now(SGT)
+    now_dt = parse_iso(now_iso) if now_iso else now_utc_dt()
     with _ro_conn_ctx(db) as conn:
         def grouped(sql):
             return [{"key": r[0], "count": r[1]} for r in conn.execute(sql)]
@@ -791,7 +788,8 @@ def _render_metrics(data: dict, diff: dict | None = None) -> str:
 
 def cmd_metrics(args):
     db = _resolve_db(args)
-    data = _metrics_data(db, now_iso=args.now)
+    now_iso = _fmt_iso(parse_at(args.now, label='--now')) if args.now else None
+    data = _metrics_data(db, now_iso=now_iso)
     # user_version needs a connection; fill it without mutating the DB.
     try:
         with _ro_conn(db) as conn:
@@ -875,7 +873,7 @@ def _do_sweep(db: Path, now_dt: datetime, age_threshold_hours: int = 24,
 
 
 def cmd_sweep(args):
-    now_dt = _parse_iso(args.now) if args.now else datetime.now(SGT)
+    now_dt = parse_at(args.now, label='--now') if args.now else now_utc_dt()
     result = _do_sweep(_resolve_db(args), now_dt,
                        age_threshold_hours=args.age_threshold_hours,
                        heartbeat_threshold_minutes=args.heartbeat_threshold_minutes,

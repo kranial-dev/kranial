@@ -56,14 +56,15 @@
   <h2>What it gives a harness</h2>
   <div class="card-grid">
     <div class="card"><h3>Ledger / state</h3><p>A single SQLite database recording tickets, leases, checkpoints, evidence, gates, and precedent decisions.</p></div>
-    <div class="card"><h3>Precedents</h3><p>Full-text search (FTS5) over recorded episodes and decisions, so past rulings can be found instead of re-argued.</p></div>
+    <div class="card"><h3>Precedents</h3><p>Full-text search (FTS5) over recorded episodes and decisions, so past rulings can be found instead of re-argued. Schema reserved, capture not shipped &mdash; search only, no write command yet.</p></div>
     <div class="card"><h3>Gates</h3><p>Named approval points recorded with inspector and outcome — so &ldquo;who approved this, and on what evidence?&rdquo; is answerable from the database, not from chat history.</p></div>
     <div class="card"><h3>Deterministic pipelines</h3><p>Leases with TTL/heartbeat, hash-verified checkpoints, and resume from the last verified checkpoint in a new process. No paid services or embeddings required.</p></div>
   </div>
   <p>Adoption is <strong>additive</strong>: keep your harness, runtime, endpoint, engine, and model; Kranial records them as separate layers and adds the ledger beside them. No existing tool needs to be replaced.</p>
 
-  <h2>What&rsquo;s new in 0.1.0a15</h2>
+  <h2>What&rsquo;s new in 0.1.0a17</h2>
   <ul>
+    <li><strong>Bug-fix pack (0.1.0a17)</strong> — gate/verify/close semantics tightened (holder self-gate rejected, no gate is not PASS, close refuses PASS after a REJECTED gate and carries acceptance_check forward), localized timestamps (canonical UTC, rendered in the project&rsquo;s configured timezone), and precedents downgraded to &ldquo;schema reserved, capture not shipped&rdquo;. Bug fixes only; no new features.</li>
     <li><strong>Cleanup with deletion</strong> — preview &rarr; select &rarr; archive/delete: <code class="inline">cleanup preview</code> inventories the project home&rsquo;s defined folders and writes an editable, hashed manifest (preview first, always); select keep/archive/delete per file, then <code class="inline">cleanup execute</code> acts only from an approved preview whose hashes still match disk. Archive is a reversible move; delete frees the bytes. See <a href="cleanup.md">cleanup.md</a>.</li>
     <li><strong>Parent tickets</strong> — for jobs too long, risky, or easy to lose track of for a single note, a parent ticket keeps the order while the orchestrator remembers it the same way workers remember tickets: the original request is kept word for word, and the orchestrator&rsquo;s reading, assumptions, and decisions are recorded separately, step by step. One parent per order; the parent holds the coordination lease only, each child names its parent, and the parent closes at the final human gate once every child has been checked from disk. See <a href="parent-tickets.md">parent-tickets.md</a>.</li>
     <li><strong>Schema v11</strong> (migration 0011) adds cleanup, and marker templates are now <strong>template v2</strong>. CI runs the test suite on Python 3.10, 3.11, 3.12, and 3.13.</li>

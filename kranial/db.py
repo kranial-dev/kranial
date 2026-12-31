@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from .timeutil import SGT, now_sgt
+from .timeutil import SGT, now_sgt, now_utc_dt, resolve_tz
 
 
 SQL_DIR = Path(__file__).resolve().parent / "migrations"
@@ -124,8 +124,9 @@ def migrate(db: Path) -> list[int]:
 # ---------------------------------------------------------------- lifecycle
 
 def _stamp() -> str:
-    """Filesystem-safe SGT timestamp for backup/archive folder names."""
-    return now_sgt().replace(":", "-")
+    """Filesystem-safe timestamp for backup/archive folder names,
+    rendered in the configured timezone (KRANIAL_TIMEZONE > SGT fallback)."""
+    return datetime.now(resolve_tz()).isoformat(timespec="seconds").replace(":", "-")
 
 
 
@@ -244,7 +245,7 @@ def _validate_fence(conn, ticket_id, fence=None, *, holder=None,
     if not _has_column(conn, "lease", "fence"):
         return 0
     cur = _active_lease(conn, ticket_id)
-    now = at if at is not None else datetime.now(SGT)
+    now = at if at is not None else now_utc_dt()
     if require_lease:
         if not cur or (check_holder and cur["holder"] != holder):
             raise SystemExit(

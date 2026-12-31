@@ -966,7 +966,8 @@ class DefaultsTests(unittest.TestCase):
         with k.db_conn(db) as conn:
             lease = conn.execute("SELECT * FROM lease").fetchone()
         self.assertEqual(lease["holder"], "CfgHolder")
-        self.assertEqual(lease["expires_at"], "2026-12-26T13:00:00+08:00")
+        # Item 6: storage is canonical UTC; 12:00+08:00 + 3600s -> 05:00Z.
+        self.assertEqual(lease["expires_at"], "2026-12-26T05:00:00+00:00")
 
 
 class Phase0Tests(unittest.TestCase):

@@ -199,7 +199,7 @@ def cmd_archive(args):
             ensure_ascii=False) + "\n", encoding="utf-8")
     (dest / "README.txt").write_text(
         "kranial archive export\n"
-        f"source db: {db}\ncreated_at (SGT): {manifest['created_at']}\n"
+        f"source db: {db}\ncreated_at (UTC): {manifest['created_at']}\n"
         f"user_version: {version}  sha256: {manifest['sha256']}\n\n"
         "Restore: copy the .sqlite file back over the live db, then\n"
         "  python kranial.py status   (verify user_version + row counts)\n"

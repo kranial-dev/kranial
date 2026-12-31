@@ -41,7 +41,7 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite <command> …
   when the `kranial` entry point is on `PATH`; the DB placeholder is
   `<home>/data/kranial.sqlite` (fresh-install default, see README
   "Fresh install").
-- All timestamps SGT. Default lease TTL **900 s**; `--ttl-seconds` may be
+- Timestamps are stored canonically in UTC (`+00:00`); date-only fields render in the project configured timezone (config `timezone`, default system local at setup; `KRANIAL_TIMEZONE` overrides). A model-supplied `--at`/`--now` offset that disagrees with the configured timezone is rejected. Default lease TTL **900 s**; `--ttl-seconds` may be
   raised only when the ticket says so. Heartbeat at least every TTL/2
   (≤450 s default) during long runs (ComfyUI batches, Kokoro bakes).
 - The live DB is opened read-write by `connect()` — never use it for setup or
@@ -246,6 +246,8 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite gate \
   [--verbatim "<decision, word-for-word>"] [--decision-md-anchor "<STATE/DECISIONS.md anchor>"]
 ```
 
+`--inspector` is a recorded claim, not authentication. With an active lease, an `APPROVED` gate (HUMAN/REVIEWER/LEAD) requires an explicit `--inspector` distinct from the claim holder; non-APPROVED outcomes and the no-lease legacy path are unchanged.
+
 The gate validates the fence and an unexpired lease, **not the holder**:
 the inspector is a separate seat from the claim holder, so pass the
 active claim's fence. A stale-fence gate is rejected with no row written.
@@ -329,10 +331,13 @@ checkpoint fence matches the active fence, no fence above the
 per-ticket `fence_high_water`); gate state; and acceptance checks.
 The gate check has three statuses: `passed` (latest gate row
 APPROVED), `pending` (no gate rows and latest checkpoint stage is not
-`done` — counts toward `ok:true`/exit 0, printed as `PENDING gate`,
-`gate_state` in JSON), and `fail` (latest row REJECTED/FAIL, BLOCKED
+`done` — does NOT count toward `ok:true`/exit 0: final line reads
+`PENDING`, printed as `PENDING gate`, `gate_state` in JSON), and `fail` (latest row REJECTED/FAIL, BLOCKED
 → `gate_state:blocked`, or stage-`done` checkpoint with no APPROVED
-row). Acceptance with nothing recorded stays `fail`. Output is one `PASS <name>` / `FAIL <name>: <detail>` line per
+row). Acceptance with nothing recorded stays `fail`. A `light`-policy
+latest checkpoint with zero evidence rows passes the evidence check
+explicitly ("evidence optional under light policy"); standard/batch
+with zero evidence rows still fail. Output is one `PASS <name>` / `FAIL <name>: <detail>` line per
 check plus a summary; exit 0 on pass, nonzero on fail. `--json`:
 `{"ticket", "ok", "checks": [{"name", "status", "detail" (fail only)}]}`.
 

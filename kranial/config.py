@@ -1,10 +1,11 @@
 """kranial.config — Path and configuration resolution. Leaf module after timeutil."""
 import getpass
+from datetime import datetime
 import json
 import os
 import sys
 from pathlib import Path
-from .timeutil import now_sgt
+from .timeutil import now_sgt, default_timezone_name, resolve_tz as _resolve_tz
 
 
 
@@ -57,7 +58,10 @@ def layout_dirs(home: Path, db: Path) -> dict[str, Path]:
         "data": Path(db).parent,
         "shared": shared,
         "jobs": shared / "jobs",
-        "jobs_today": shared / "jobs" / now_sgt()[:10],
+        # Date-only path segment: system-local date at setup (the
+        # default timezone setup records); not a UTC slice.
+        "jobs_today": shared / "jobs" /
+        datetime.now().astimezone().date().isoformat(),
         "backups": home / "backups",
         "archives": home / "archives",
     }
@@ -98,6 +102,9 @@ def default_config(home: Path, db: Path) -> dict:
         "dashboard_host": "127.0.0.1",
         "gate": "HUMAN",
         "gatekeeper_name": "HUMAN",
+        # Rendering timezone for date-only fields; storage is UTC.
+        # Default: system local at setup, recorded here.
+        "timezone": default_timezone_name(),
         "python_min": "3.10",
     }
 
@@ -121,6 +128,14 @@ def resolve_setting(name, explicit=None, env_name=None, config=None, default=Non
         return value
     return default
 
+
+
+def configured_timezone(args=None, config=None, env=None):
+    """Project configured timezone: explicit env KRANIAL_TIMEZONE >
+    config ``timezone`` > SGT legacy fallback."""
+    if config is None and args is not None:
+        config = _config_for_args(args)
+    return _resolve_tz(config=config, env=env)
 
 
 def _config_for_args(args) -> dict:

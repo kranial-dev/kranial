@@ -40,8 +40,9 @@ import difflib
 import hashlib
 import json
 import shutil
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
+from .timeutil import SGT as _SGT, now_sgt
 
 MARKER_VERSION = 1
 TEMPLATE_VERSION = 2
@@ -101,9 +102,6 @@ PROCEDURE_TEXT = (
     "checkpoint minimum, evidence/gate/close, contention, resume drill. "
     "If the guide is missing, STOP and report; do not improvise the lifecycle."
 )
-_SGT = timezone(timedelta(hours=8))
-
-
 class MarkerError(Exception):
     """The file/block/variables cannot be patched safely; nothing written."""
 
@@ -118,7 +116,7 @@ class MarkerVariablesMissing(MarkerError):
 
 
 # Standard role injection templates for this Kranial version only
-# (0.1.0a16). Texts are the ROLE_CONTRACTS soul_block values in
+# (0.1.0a17). Texts are the ROLE_CONTRACTS soul_block values in
 # kranial/__init__.py (kept in sync by tests/test_marker_patcher.py).
 # Custom templates are a veteran extension, not standardized rollout:
 # a role not listed here is undefined/custom under standardized rollout
@@ -659,7 +657,7 @@ def remove_file(path, dry_run=False, backup_dir=None, manifest_path=None):
                 "role": parsed.get("role"), "template_version": parsed.get("template_version"),
                 "template_hash": parsed.get("template_hash"),
                 "pre_sha256": pre_sha, "post_sha256": _sha256_bytes(new_data),
-                "removed_at": datetime.now(_SGT).isoformat(timespec="seconds")}
+                "removed_at": now_sgt()}
     result = {"status": "dry-run" if dry_run else "removed", "path": str(path),
               "dry_run": dry_run, "version": parsed["version"], "hash": parsed["hash"],
               "role": parsed.get("role"), "template_version": parsed.get("template_version"),
