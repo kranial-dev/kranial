@@ -35,7 +35,7 @@ from .lifecycle import (
 )
 
 SERVER_NAME = "kranial"
-SERVER_VERSION = "0.1.0a18"
+SERVER_VERSION = "0.1.0a20"
 PROTOCOL_VERSION = "2024-11-05"
 
 _FENCE_RE = re.compile(r"fence=(\d+)")
@@ -69,7 +69,8 @@ TOOL_DEFINITIONS = [
         "name": "kranial_claim",
         "description": (
             "Claim a ticket lease. Use first on every fresh ticket, "
-            "before any other work. Returns the fence issued by the "
+            "before any other work. Pass the ticket's per-ticket override "
+            "here (ttl_seconds) when the ticket states its own TTL. Returns the fence issued by the "
             "core (parsed from its output, never computed here); pass "
             "that fence unchanged on every later checkpoint, evidence, "
             "and gate write. Fails if another holder owns an unexpired "

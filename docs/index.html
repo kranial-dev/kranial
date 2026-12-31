@@ -62,6 +62,10 @@
   </div>
   <p>Adoption is <strong>additive</strong>: keep your harness, runtime, endpoint, engine, and model; Kranial records them as separate layers and adds the ledger beside them. No existing tool needs to be replaced.</p>
 
+  <h2>What&rsquo;s new in 0.1.0a20</h2>
+  <ul>
+    <li><strong>Driver poll shipped (0.1.0a20)</strong> — deterministic poll driver as thin <code class="inline">kranial/poll.py</code> adapter (copy of the workspace driver; detectors, cadence, quiet hours and safeguards unchanged; read-only DB via the core <code class="inline">_ro_conn_ctx</code>); orchestrator and orchestrator-starter role texts gain the per-ticket TTL dispatch instruction (<code class="inline">ttl_seconds</code> / <code class="inline">--ttl-seconds</code> on claim, heartbeat and checkpoint renewal). See <a href="MCP.md">MCP.md</a>.</li>
+  </ul>
   <h2>What&rsquo;s new in 0.1.0a19</h2>
   <ul>
     <li><strong>Heartbeat &amp; policy batch (0.1.0a19)</strong> — seventh typed tool <code class="inline">kranial_heartbeat</code> (holder-only, fence validated-if-given, never changed); a plain checkpoint renews the lease in the same transaction; <code class="inline">policy=light</code> milestone requirement surfaced in the MCP schema and CLI help; orchestrator and orchestrator-starter role texts gain heartbeat-reading guidance (fresh heartbeat, no checkpoint = long silent step; stale beyond TTL = stalled). See <a href="MCP.md">MCP.md</a>.</li>

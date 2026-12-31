@@ -25,7 +25,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a19"
+    return "0.1.0a20"
 
 
 def build_parser():
