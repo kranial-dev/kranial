@@ -42,8 +42,19 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite <command> …
   `<home>/data/kranial.sqlite` (fresh-install default, see README
   "Fresh install").
 - Timestamps are stored canonically in UTC (`+00:00`); date-only fields render in the project configured timezone (config `timezone`, default system local at setup; `KRANIAL_TIMEZONE` overrides). A model-supplied `--at`/`--now` offset that disagrees with the configured timezone is rejected. Default lease TTL **900 s**; `--ttl-seconds` may be
-  raised only when the ticket says so. Heartbeat at least every TTL/2
-  (≤450 s default) during long runs (ComfyUI batches, Kokoro bakes).
+  raised only when the ticket says so. First-run setup (and an
+  orchestrator-starter's first parent) asks for the longest silent job
+  — sleeping/generation wait where the agent cannot heartbeat — and
+  stores `lease_ttl_seconds` above it (answer + 300 s buffer, never
+  equal); blank/none/unknown keeps 900. A ticket with known generation
+  work states its own TTL and passes `--ttl-seconds` on claim and on
+  every heartbeat (and checkpoint renewal). Heartbeat at least every
+  TTL/2 (≤450 s default) during long runs (ComfyUI batches, Kokoro
+  bakes). A checkpoint renews the lease (proof of life) in the same
+  transaction; a heartbeat renews it during awake silent steps with no
+  completed step to checkpoint. Heartbeat age: under TTL/2 is
+  alive-and-waiting; at/past TTL/2 with the lease alive is possibly
+  stalled; expired is dead, takeover eligible.
 - The live DB is opened read-write by `connect()` — never use it for setup or
   smoke verification; use a scratch DB (e.g. `shared/jobs/<date>/<ticket>/scratch.sqlite`).
 - **Protected DB path.** `connect()` validates the SQLite header and
@@ -97,7 +108,10 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite heartbeat \
 ```
 
 Heartbeat is holder-only and fails on an already-expired lease (takeover,
-§4). If claim fails because another holder owns an unexpired lease, see §4.
+§4). The typed `kranial_heartbeat` tool (MCP) mirrors this exactly:
+`ticket` + `holder` required, optional `ttl_seconds` / `fence` / `at`;
+the fence is validated if given and never changed. If claim fails
+because another holder owns an unexpired lease, see §4.
 
 ### 2.3 Checkpoint — after every completed step (never mid-step, never before compaction)
 

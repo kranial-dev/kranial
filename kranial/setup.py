@@ -2,12 +2,49 @@
 import json
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
 from .timeutil import now_sgt
 from .config import _config_for_args, _config_home, _resolve_db, default_config, layout_dirs, load_config, resolve_setting
 from .db import _backup_db, _integrity, _latest_backup, _pending_migrations, _require_ticket, _restore_backup, _sha256_file, _stamp, _table_counts, db_conn, migrate, user_version
 from .detect import _load_hardware_json, _render_plan, build_recipe_plan, detect_hardware
 from .lifecycle import DEFAULT_GATEKEEPER, _ask_gatekeeper_name, _store_gatekeeper_profile
+
+# First-run TTL guidance: the built-in default (900 s) suits awake,
+# interactive work. A project whose longest silent job (sleeping /
+# generation wait where the agent cannot heartbeat) exceeds it should
+# set lease_ttl_seconds above that duration — answer + buffer, never
+# equal. Re-ask only when the job mix changes, not per ticket.
+LEASE_TTL_BUFFER_SECONDS = 300
+
+
+def _ask_longest_silent_job(input_fn=input, isatty=None):
+    """First-run setup prompt: longest silent job, in seconds.
+
+    Returns the project lease_ttl_seconds to store (answer + buffer),
+    or None to keep the built-in default. Only called when stdin is a
+    tty and no --lease-ttl-seconds flag was given; blank / 'none' /
+    'unknown' keep the default. Non-interactive runs never block."""
+    if isatty is None:
+        isatty = sys.stdin.isatty()
+    if not isatty:
+        return None
+    try:
+        answer = input_fn(
+            "Longest silent job this project runs (seconds; sleeping / "
+            "generation wait where the agent cannot heartbeat) "
+            f"[default 900, blank/none/unknown = keep 900]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not answer or answer.lower() in ("none", "unknown"):
+        return None
+    try:
+        seconds = int(answer)
+    except ValueError:
+        return None
+    if seconds <= 0:
+        return None
+    return seconds + LEASE_TTL_BUFFER_SECONDS
 
 
 
@@ -43,6 +80,17 @@ def cmd_setup(args):
         chosen_gatekeeper = None
     else:
         chosen_gatekeeper = _ask_gatekeeper_name()
+    # Lease TTL: --lease-ttl-seconds wins; otherwise first-run tty ask
+    # (longest silent job + buffer, above the answer, never equal);
+    # non-interactive runs keep an existing config value or the 900
+    # default — never block on stdin.
+    ttl_flag = getattr(args, "lease_ttl_seconds", None)
+    if ttl_flag:
+        chosen_ttl = int(ttl_flag)
+    elif args.dry_run or existing:
+        chosen_ttl = None
+    else:
+        chosen_ttl = _ask_longest_silent_job()
     if args.force or not existing:
         merged = defaults
         action = "write" if not existing else "rewrite (--force)"
@@ -53,6 +101,8 @@ def cmd_setup(args):
         action = "fill missing defaults"
     if chosen_gatekeeper:
         merged["gatekeeper_name"] = chosen_gatekeeper
+    if chosen_ttl:
+        merged["lease_ttl_seconds"] = chosen_ttl
     filled = [k for k, v in defaults.items()
               if k not in existing and merged.get(k) == v] if not args.force else []
     if args.dry_run:
@@ -65,6 +115,11 @@ def cmd_setup(args):
               f" (or --gatekeeper NAME)"
               + (f" — given: {chosen_gatekeeper}"
                  if chosen_gatekeeper else ""))
+        print("would ask longest silent job (seconds) for "
+              f"lease_ttl_seconds [default 900; answer + "
+              f"{LEASE_TTL_BUFFER_SECONDS}s buffer]"
+              f" (or --lease-ttl-seconds N)"
+              + (f" — given: {chosen_ttl}" if chosen_ttl else ""))
         print(f"would migrate db: {db} (adopted, no move)"
               if db.exists() else f"would migrate db: {db} (new)")
         print("\n" + _render_plan(build_recipe_plan()))
@@ -101,7 +156,8 @@ def cmd_setup(args):
         except sqlite3.Error:
             pass
     print(f"setup ok: db={db} migrated={applied if applied else 'already up to date'}"
-          + (f"; gatekeeper={chosen_gatekeeper}" if chosen_gatekeeper else ""))
+          + (f"; gatekeeper={chosen_gatekeeper}" if chosen_gatekeeper else "")
+          + (f"; lease_ttl_seconds={chosen_ttl}" if chosen_ttl else ""))
 
 
 

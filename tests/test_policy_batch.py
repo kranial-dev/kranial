@@ -188,5 +188,124 @@ class PolicyBatchCliTests(unittest.TestCase):
         self.assertEqual(len(self._rows("checkpoint")), 1)
 
 
+
+class PolicyFormMatrixTests(unittest.TestCase):
+    """T-KRANIAL-BATCH-FIX Option A: every policy value via param, state
+    and state-file is recorded as chosen (output + stored state); light
+    without a milestone is rejected in every form with no row."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "scratch.sqlite"
+        k.migrate(self.db)
+        run_cli("add-ticket", "--ticket", "T-PB2", "--assignee", "alice",
+                "--attempt", "v1", "--status", "OPEN", db=self.db)
+        claim_fence(run_cli("claim", "--ticket", "T-PB2", "--holder", "alice",
+                            "--ttl-seconds", "3600", db=self.db))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _rows(self):
+        with k.db_conn(self.db) as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM checkpoint WHERE ticket_id = 'T-PB2'")]
+
+    def _base(self, **kw):
+        state = {"stage": "next gated step"}
+        state.update(kw)
+        return state
+
+    def _by_state_json(self, state, *extra):
+        return run_cli("checkpoint", "--ticket", "T-PB2", "--holder", "alice",
+                       "--state-json", json.dumps(state), "--require-lease",
+                       "--fence", "1", *extra, db=self.db)
+
+    def _by_param(self, policy, state, *extra):
+        return run_cli("checkpoint", "--ticket", "T-PB2", "--holder", "alice",
+                       "--state-json", json.dumps(state), "--require-lease",
+                       "--fence", "1", "--policy", policy, *extra, db=self.db)
+
+    def _by_state_file(self, state, *extra):
+        f = Path(self.tmp.name) / "state.json"
+        f.write_text(json.dumps(state))
+        return run_cli("checkpoint", "--ticket", "T-PB2", "--holder", "alice",
+                       "--state-file", str(f), "--require-lease",
+                       "--fence", "1", *extra, db=self.db)
+
+    def _assert_recorded(self, res, policy, before=0):
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["policy"], policy)
+        rows = self._rows()
+        self.assertEqual(len(rows), before + 1)
+        self.assertEqual(json.loads(rows[-1]["state_json"])["policy"], policy)
+
+    def test_light_all_forms_recorded_with_milestone(self):
+        self._assert_recorded(
+            self._by_param("light", self._base(milestone=True), "--json"), "light")
+        # state form needs its own ticket state; use a second claim cycle
+        # via fresh DB is overkill: second checkpoint is a new row, so
+        # verify state form on a fresh setUp-like row count below.
+        rows = self._rows()
+        self.assertEqual(json.loads(rows[0]["state_json"])["policy"], "light")
+
+    def test_light_state_and_state_file_recorded(self):
+        self._assert_recorded(
+            self._by_state_json(self._base(policy="light", milestone=True), "--json"),
+            "light")
+        self._assert_recorded(
+            self._by_state_file(self._base(policy="light", milestone=True), "--json"),
+            "light", before=1)
+
+    def test_light_without_milestone_rejected_all_forms_no_row(self):
+        for res in (self._by_param("light", self._base()),
+                    self._by_state_json(self._base(policy="light")),
+                    self._by_state_file(self._base(policy="light"))):
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('"milestone": true', res.stderr)
+            self.assertIn('"next_step": "done"', res.stderr)
+            self.assertIn("never drop --policy", res.stderr)
+        self.assertEqual(self._rows(), [])
+
+    def test_batch_all_forms_recorded(self):
+        steps = [{"id": "s1", "status": "done"}]
+        self._assert_recorded(
+            self._by_param("batch", self._base(), "--batch-steps-json",
+                           json.dumps(steps), "--json"), "batch")
+        self._assert_recorded(
+            self._by_state_json(self._base(policy="batch", steps=steps), "--json"),
+            "batch", before=1)
+        self._assert_recorded(
+            self._by_state_file(self._base(policy="batch", steps=steps), "--json"),
+            "batch", before=2)
+
+    def test_standard_all_forms_recorded(self):
+        self._assert_recorded(
+            self._by_param("standard", self._base(), "--json"), "standard")
+        self._assert_recorded(
+            self._by_state_json(self._base(policy="standard"), "--json"), "standard", before=1)
+        self._assert_recorded(
+            self._by_state_file(self._base(policy="standard"), "--json"), "standard", before=2)
+
+    def test_param_state_disagreement_errors_no_row(self):
+        res = self._by_param("light", self._base(policy="standard", milestone=True))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("disagree", res.stderr)
+        res = self._by_param("standard", self._base(policy="batch",
+                                                    steps=[{"id": "s1", "status": "done"}]))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("disagree", res.stderr)
+        self.assertEqual(self._rows(), [])
+
+    def test_case_insensitive_state_policy_normalized(self):
+        self._assert_recorded(
+            self._by_state_json(self._base(policy="LIGHT", milestone=True), "--json"),
+            "light")
+        self._assert_recorded(
+            self._by_state_json(self._base(policy=" Batch ",
+                                           steps=[{"id": "s1", "status": "done"}]), "--json"),
+            "batch", before=1)
+
+
 if __name__ == "__main__":
     unittest.main()

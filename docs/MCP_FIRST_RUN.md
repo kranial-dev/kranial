@@ -17,7 +17,7 @@ Configure `kranial mcp` as a stdio child for exactly one agent
 (OpenBot snippet in `docs/MCP.md`; Claude Code / generic harnesses
 use the same command). Point `KRANIAL_HOME` / `KRANIAL_DB` at a
 scratch project home first — prove the tools on a scratch DB before
-the live one. Check `tools/list` shows exactly the six tools.
+the live one. Check `tools/list` shows exactly the seven tools, including `kranial_heartbeat`.
 
 ## 3. "Set up Kranial for this project"
 

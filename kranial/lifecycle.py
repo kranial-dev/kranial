@@ -630,7 +630,9 @@ def cmd_checkpoint(args):
                                        or parsed.get("next_step") == "done"):
             raise SystemExit("error: policy 'light' checkpoints only at "
                              "end/milestones: set \"milestone\": true or "
-                             "\"stage\": \"done\"")
+                             "terminal \"stage\": \"done\" / \"next_step\": "
+                             "\"done\"; re-issue the same call plus "
+                             "\"milestone\": true, never drop --policy")
         # Every checkpoint (all policies) must name the next gated step:
         # a real `next_step` field wins, legacy `stage` is the fallback.
         _ns = parsed.get("next_step")
@@ -707,19 +709,20 @@ def cmd_checkpoint(args):
                         " VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL)",
                         [(args.ticket, e["path"], e["kind"], e["bytes"],
                           e["sha256"]) for e in evidence])
-                # Heartbeat renewal in the same transaction: only an
-                # unexpired active lease is renewed; fence is preserved.
-                if _has_table(conn, "lease") and not handover:
-                    cur = _active_lease(conn, args.ticket)
-                    if cur and datetime.fromisoformat(cur["expires_at"]) > at:
-                        ttl = resolve_setting(
-                            "lease_ttl_seconds", explicit=getattr(args, "ttl_seconds", None),
-                            env_name="KRANIAL_LEASE_TTL_SECONDS",
-                            config=_config_for_args(args), default=900, cast=int)
-                        renewed_expires = _fmt_iso(at + timedelta(seconds=ttl))
-                        conn.execute(
-                            "UPDATE lease SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
-                            (_fmt_iso(at), renewed_expires, cur["id"]))
+            # Heartbeat renewal in the same transaction: a checkpoint is
+            # proof of life, so every checkpoint renews an unexpired
+            # active lease (evidence-attached or plain); fence preserved.
+            if _has_table(conn, "lease") and not handover:
+                cur = _active_lease(conn, args.ticket)
+                if cur and datetime.fromisoformat(cur["expires_at"]) > at:
+                    ttl = resolve_setting(
+                        "lease_ttl_seconds", explicit=getattr(args, "ttl_seconds", None),
+                        env_name="KRANIAL_LEASE_TTL_SECONDS",
+                        config=_config_for_args(args), default=900, cast=int)
+                    renewed_expires = _fmt_iso(at + timedelta(seconds=ttl))
+                    conn.execute(
+                        "UPDATE lease SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
+                        (_fmt_iso(at), renewed_expires, cur["id"]))
             if handover and _has_table(conn, "lease"):
                 # Mechanism A: a final checkpoint ("handover": true,
                 # fence already validated above) releases the holder's

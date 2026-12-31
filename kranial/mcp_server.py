@@ -30,6 +30,7 @@ from .lifecycle import (
     cmd_checkpoint,
     cmd_claim,
     cmd_evidence_add,
+    cmd_heartbeat,
     cmd_gate,
 )
 
@@ -41,7 +42,7 @@ _FENCE_RE = re.compile(r"fence=(\d+)")
 
 
 # ---------------------------------------------------------------------------
-# Tool schemas (holder is required on all six)
+# Tool schemas (holder is required on all seven)
 # ---------------------------------------------------------------------------
 
 def _string(desc, **extra):
@@ -85,12 +86,42 @@ TOOL_DEFINITIONS = [
             ["ticket", "holder"]),
     },
     {
+        "name": "kranial_heartbeat",
+        "description": (
+            "Renew the lease on a live ticket (liveness only: no step "
+            "completed, no checkpoint row). Use during long awake silent "
+            "steps — generation or sleep waits where the agent is alive "
+            "but cannot checkpoint. Holder-only; fails on an expired "
+            "lease (reclaim first — that failure is the takeover "
+            "signal). Pass the claim fence; it is validated if given and "
+            "never changed."),
+        "inputSchema": _schema(
+            {
+                "ticket": _string("Ticket id, e.g. T-XXX."),
+                "holder": _HOLDER,
+                "ttl_seconds": {"type": "integer",
+                                "description": "Lease TTL in seconds (default: "
+                                               "KRANIAL_LEASE_TTL_SECONDS > config > 900). "
+                                               "Pass the ticket's per-ticket override "
+                                               "here on every heartbeat."},
+                "fence": {"type": "integer",
+                          "description": "Fence from claim; validated if given, "
+                                         "never changed. Recommended: an un-fenced "
+                                         "heartbeat cannot detect a superseded claim."},
+                "at": _string("Optional ISO timestamp for the heartbeat instant."),
+            },
+            ["ticket", "holder"]),
+    },
+    {
         "name": "kranial_checkpoint",
         "description": (
             "Record a checkpoint after a completed step (never mid-step, "
             "never before compaction). Use after every completed step "
             "under standard policy; light policy only at end/milestones, "
-            "batch only for several completed micro-steps. State must "
+            "batch only for several completed micro-steps. Light policy "
+            "requires \"milestone\": true or terminal stage/next_step "
+            "\"done\" (re-issue the same call plus \"milestone\": true, "
+            "never drop policy). State must "
             "carry a non-blank next_step (preferred) or stage; the "
             "server passes state through and never synthesises one. "
             "Pass require_lease=true and the claim fence on every "
@@ -124,7 +155,9 @@ TOOL_DEFINITIONS = [
                            "description": "Worker-chosen checkpoint policy "
                                           "(uncertain: standard). May also "
                                           "be set inside state; both must "
-                                          "agree."},
+                                          "agree. Light requires "
+                                          "\"milestone\": true or terminal "
+                                          "stage/next_step \"done\"."},
                 "batch_steps": {"type": "array",
                                 "description": "Completed micro-steps "
                                                "(each {\"id\": ..., "
@@ -337,6 +370,19 @@ def _dispatch_claim(args, db, home):
     return _tool_result(out, structured=structured)
 
 
+def _dispatch_heartbeat(args, db, home):
+    err = _require(args, "ticket", "holder")
+    if err:
+        return _tool_error(err)
+    ns = _base_namespace(db, home)
+    ns.ticket, ns.holder = args["ticket"], args["holder"]
+    ns.ttl_seconds, ns.fence, ns.at = (args.get("ttl_seconds"),
+                                       args.get("fence"), args.get("at"))
+    code, out = _run_cmd(cmd_heartbeat, ns)
+    return _tool_result(out, is_error=code not in (0, None)) if out else \
+        _tool_error("error: heartbeat failed")
+
+
 def _dispatch_checkpoint(args, db, home):
     err = _require(args, "ticket", "holder")
     if err:
@@ -442,6 +488,7 @@ def _dispatch_packet(args, db, home):
 
 _DISPATCH = {
     "kranial_claim": _dispatch_claim,
+    "kranial_heartbeat": _dispatch_heartbeat,
     "kranial_checkpoint": _dispatch_checkpoint,
     "kranial_evidence": _dispatch_evidence,
     "kranial_gate": _dispatch_gate,

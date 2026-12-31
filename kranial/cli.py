@@ -25,7 +25,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a18"
+    return "0.1.0a19"
 
 
 def build_parser():
@@ -55,6 +55,10 @@ def build_parser():
     a.add_argument("--gatekeeper",
                    help="final-gate person name stored in config + DB "
                         "profile (default: ask on a tty, else HUMAN)")
+    a.add_argument("--lease-ttl-seconds", type=int, default=None,
+                   help="project lease_ttl_seconds stored in config "
+                        "(default: ask on first tty run for the longest "
+                        "silent job, answer + 300s buffer; else 900)")
 
     a = sub.add_parser("update"); a.set_defaults(fn=cmd_update)
     a.add_argument("--confirm", action="store_true")
@@ -253,18 +257,20 @@ def build_parser():
     a.add_argument("--require-lease", action="store_true")
     a.add_argument("--evidence-file", action="append", default=None, dest="evidence_file",
                    help="repeatable: record evidence for this file in the same "
-                        "call (bytes/sha256 computed from the file); renews the lease")
+                        "call (bytes/sha256 computed from the file)")
     a.add_argument("--evidence-kind", default="report",
                    help="kind for all --evidence-file entries (default: report)")
     a.add_argument("--ttl-seconds", type=int, default=None,
-                   help="lease renewal TTL when --evidence-file is given "
+                   help="lease renewal TTL for this checkpoint "
                         "(default: heartbeat default, 900)")
     a.add_argument("--json", action="store_true",
                    help="terse single-line JSON output")
     a.add_argument("--policy", choices=list(POLICY_LEVELS), default=None,
                    help="checkpoint policy, worker-chosen at preflight "
                         "(uncertain: standard): light (trivial/short; "
-                        "end/milestones only, evidence optional), batch "
+                        "end/milestones only, evidence optional; light "
+                        "requires \"milestone\": true or terminal "
+                        "stage/next_step \"done\"), batch "
                         "(large but non-critical, many micro-steps; "
                         "several completed micro-steps per checkpoint via "
                         "--batch-steps-*), or standard (default; each "
@@ -278,7 +284,7 @@ def build_parser():
     a.add_argument("--batch-steps-json",
                    help="same as --batch-steps-file, inline JSON array")
 
-    a = sub.add_parser("mcp", help="stdio JSON-RPC MCP server (local only, six tools)")
+    a = sub.add_parser("mcp", help="stdio JSON-RPC MCP server (local only, seven tools)")
     a.set_defaults(fn=cmd_mcp)
     a.add_argument("--db"); a.add_argument("--home")
 

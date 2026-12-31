@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MCP stdio server (Part A): six tools delegating to the core. Scratch
+"""MCP stdio server (Part A): seven tools delegating to the core. Scratch
 DBs only — live and legacy DBs are never touched."""
 import json
 import os
@@ -104,13 +104,14 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.server.close(), 0)  # stdin EOF -> exit 0
         self.server = None
 
-    def test_tools_list_exactly_six_holder_required(self):
+    def test_tools_list_exactly_seven_holder_required(self):
         res = self.server.call("tools/list")
         tools = res["result"]["tools"]
         self.assertEqual([t["name"] for t in tools],
-                         ["kranial_claim", "kranial_checkpoint",
-                          "kranial_evidence", "kranial_gate",
-                          "kranial_verify", "kranial_packet"])
+                         ["kranial_claim", "kranial_heartbeat",
+                          "kranial_checkpoint", "kranial_evidence",
+                          "kranial_gate", "kranial_verify",
+                          "kranial_packet"])
         for t in tools:
             schema = t["inputSchema"]
             self.assertIn("holder", schema["required"], t["name"])
@@ -127,7 +128,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(res["error"]["code"], -32602)
         self.assertIn("holder", res["error"]["message"])
 
-    # -- six tools end to end -----------------------------------------------
+    # -- seven tools end to end ---------------------------------------------
 
     def test_full_flow_and_error_paths(self):
         fence = self._claim()
@@ -174,6 +175,27 @@ class McpTests(unittest.TestCase):
         packet = res["result"]["structuredContent"]
         self.assertEqual(packet["ticket"], "T-MCP")
         self.assertIn("evidence", packet)  # refs only, contents never dumped
+
+    def test_heartbeat_end_to_end(self):
+        fence = self._claim()
+        self.assertGreaterEqual(fence, 1)
+        # Non-holder fails.
+        res = self.server.tool("kranial_heartbeat", {
+            "ticket": "T-MCP", "holder": "bob"})
+        self.assertTrue(res["result"]["isError"], res)
+        # Fence mismatch fails.
+        res = self.server.tool("kranial_heartbeat", {
+            "ticket": "T-MCP", "holder": "alice", "fence": fence + 99})
+        self.assertTrue(res["result"]["isError"], res)
+        # Live lease renews; fence preserved (read back via packet).
+        res = self.server.tool("kranial_heartbeat", {
+            "ticket": "T-MCP", "holder": "alice", "fence": fence,
+            "ttl_seconds": 900})
+        self.assertFalse(res["result"]["isError"], res)
+        self.assertIn("heartbeat T-MCP", res["result"]["content"][0]["text"])
+        packet = self.server.tool("kranial_packet", {
+            "ticket": "T-MCP", "holder": "alice"})["result"]["structuredContent"]
+        self.assertEqual(packet["lease"]["fence"], fence)
 
     def test_read_tools_create_no_lease(self):
         # verify/packet on an unclaimed ticket must not create a lease:

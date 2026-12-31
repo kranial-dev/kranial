@@ -107,7 +107,8 @@ class RolesTests(unittest.TestCase):
                        "dependencies are verified", "parallel only when",
                        "bounded", "verify", "byte-exact", "byte count",
                        "sha256", "light", "batch", "standard",
-                       "first checkpoint", "policy_reason", "surgical"):
+                       "first checkpoint", "policy_reason", "surgical",
+                       "Heartbeat-reading", "heartbeat_at", "expires_at"):
             self.assertIn(phrase, starter["soul_block"], phrase)
         self.assertEqual(starter["soul_block"],
                          _marker.STANDARD_ROLE_TEMPLATES["orchestrator-starter"])
@@ -384,6 +385,25 @@ class LeanTemplateSyncTests(unittest.TestCase):
             self.assertIn("1. ", template, name)
             self.assertNotIn("before any long", template, name)
             self.assertNotIn("before every long", template, name)
+
+    def test_heartbeat_reading_lines_verbatim_and_synced(self):
+        orch = k.ROLE_CONTRACTS["orchestrator"]["soul_block"]
+        starter = k.ROLE_CONTRACTS["orchestrator-starter"]["soul_block"]
+        self.assertIn(
+            "6. Heartbeat-reading: before escalating or reclaiming a "
+            "silent ticket, read `kranial packet --ticket <id> --json` and "
+            "compare the lease `heartbeat_at`/`expires_at` against the "
+            "latest checkpoint `created_at`", orch)
+        self.assertIn("never reclaim or escalate on silence alone", orch)
+        self.assertIn(
+            "8a. Heartbeat-reading: before escalating or reclaiming a "
+            "silent child ticket, read `kranial packet --ticket <id> --json` "
+            "and compare the child's lease `heartbeat_at`/`expires_at` "
+            "against its latest checkpoint `created_at`", starter)
+        self.assertIn("warn before reclaiming", starter)
+        self.assertEqual(orch, _marker.STANDARD_ROLE_TEMPLATES["orchestrator"])
+        self.assertEqual(starter,
+                         _marker.STANDARD_ROLE_TEMPLATES["orchestrator-starter"])
 
     def test_role_exclusive_forms_survive(self):
         worker = k.ROLE_CONTRACTS["worker"]["soul_block"]
