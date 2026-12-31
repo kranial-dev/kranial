@@ -15,8 +15,12 @@ safely. Nothing is deleted or moved without a reviewed preview first.
    ```
 
    Preview writes nothing except the manifest file. Each entry records
-   its path, size, category, reason, and references (tickets, evidence,
-   registered agents). Categories are facts, not decisions:
+   its path, size, category, reason, references (tickets, evidence,
+   registered agents), and an `entry_sha256` — a SHA-256 over the
+   entry's canonical facts (path, size, mtime, kind, category, refs).
+   Execute re-hashes every selected entry and refuses a stale manifest
+   (file changed, or manifest hand-edited without recomputing hashes).
+   Categories are facts, not decisions:
    `active-use`, `keep`, `archive`, `delete-eligible`, and `unknown`.
 
 2. **Select.** The manifest is editable. Use preview flags
@@ -53,8 +57,25 @@ safely. Nothing is deleted or moved without a reviewed preview first.
   `active-use`, default to keep, and cannot be selected for deletion
   in the preview that first flags them. Deleting one later needs a
   second, per-file confirmation naming the impact.
-- Active leases block execution outright; open tickets intersecting
-  the selection need an explicit acknowledgement.
+- Active leases block execution outright, except the executing
+  ticket's own lease: pass `--ticket T-XXX` to `cleanup execute` and
+  that ticket's lease no longer blocks (other leases still do).
+  Open tickets intersecting the selection need an explicit
+  acknowledgement.
+- SQLite sidecar files (`<db>-shm`, `<db>-wal`) are always `active-use`,
+  never delete-eligible: deleting one corrupts the database it belongs to.
+
+## Roots scope
+
+Default scan roots are the project home's existing layout
+subdirectories — `data/`, `workspace/`, `evidence/`, `archives/`,
+`backups/`, `shared/` — plus config-defined directories inside the
+home and database-derived directories inside an already-accepted root
+or the home. Explicit `--root DIR` replaces the default set. The
+project home itself, ancestors of the home, the filesystem root, the
+user home, and anything inside the default/global home are refused as
+roots; references outside the accepted roots are reported as
+out-of-scope, never scanned.
 - "Only copy" material (flagged in the ledger, or the sole copy in
   the scanned roots) defaults to keep and needs an exact per-path
   delete selection.

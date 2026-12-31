@@ -116,8 +116,77 @@ class VerifyTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         by_name = {c["name"]: c for c in json.loads(res.stdout)["checks"]}
         self.assertEqual(by_name["evidence"]["status"], "fail")
-        self.assertEqual(by_name["gate"]["status"], "fail")
+        # No checkpoint at all: gate is pending (not failed) — overall
+        # still fails on evidence/checkpoint_chain.
+        self.assertEqual(by_name["gate"]["status"], "pending")
+        self.assertEqual(by_name["gate"]["gate_state"], "pending")
         self.assertEqual(by_name["checkpoint_chain"]["status"], "fail")
+
+    def _pre_gate(self, stage="next gated step"):
+        fence = claim_fence(run_cli(
+            "claim", "--ticket", "T-VRF", "--holder", "alice",
+            "--ttl-seconds", "3600", db=self.db))
+        state = {"stage": stage, "must_remain_unchanged": ["none"],
+                 "acceptance_check": "echo ok"}
+        res = run_cli("checkpoint", "--ticket", "T-VRF", "--holder", "alice",
+                      "--state-json", json.dumps(state),
+                      "--require-lease", "--fence", str(fence),
+                      "--evidence-file", str(self.ev), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return fence
+
+    def test_pre_gate_pending_ok_true_exit_0(self):
+        self._pre_gate()
+        res = self._verify()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("PENDING gate", res.stdout)
+        out = json.loads(self._verify("--json").stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["gate_state"], "pending")
+        gate = [c for c in out["checks"] if c["name"] == "gate"][0]
+        self.assertEqual(gate["status"], "pending")
+        self.assertEqual(gate["gate_state"], "pending")
+
+    def test_gated_pass_and_fail(self):
+        fence = self._pre_gate()
+        res = run_cli("gate", "--ticket", "T-VRF", "--gate", "REVIEWER",
+                      "--inspector", "reviewer", "--outcome", "APPROVED",
+                      "--fence", str(fence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(self._verify("--json").stdout)
+        self.assertTrue(out["ok"])
+        gate = [c for c in out["checks"] if c["name"] == "gate"][0]
+        self.assertEqual((gate["status"], gate["gate_state"], gate["outcome"]),
+                         ("pass", "passed", "APPROVED"))
+        # Latest row wins: a later REJECTED flips it to failed.
+        res = run_cli("gate", "--ticket", "T-VRF", "--gate", "REVIEWER",
+                      "--inspector", "reviewer", "--outcome", "REJECTED",
+                      "--fence", str(fence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self._verify("--json")
+        self.assertNotEqual(res.returncode, 0)
+        out = json.loads(res.stdout)
+        self.assertFalse(out["ok"])
+        gate = [c for c in out["checks"] if c["name"] == "gate"][0]
+        self.assertEqual((gate["status"], gate["gate_state"]), ("fail", "failed"))
+
+    def test_blocked_gate_state(self):
+        fence = self._pre_gate()
+        res = run_cli("gate", "--ticket", "T-VRF", "--gate", "REVIEWER",
+                      "--inspector", "reviewer", "--outcome", "BLOCKED",
+                      "--fence", str(fence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(self._verify("--json").stdout)
+        self.assertFalse(out["ok"])
+        gate = [c for c in out["checks"] if c["name"] == "gate"][0]
+        self.assertEqual((gate["status"], gate["gate_state"]), ("fail", "blocked"))
+
+    def test_done_stage_no_approved_gate_is_failed(self):
+        self._pre_gate(stage="done")
+        out = json.loads(self._verify("--json").stdout)
+        gate = [c for c in out["checks"] if c["name"] == "gate"][0]
+        self.assertEqual((gate["status"], gate["gate_state"]), ("fail", "failed"))
+        self.assertFalse(out["ok"])
 
     def test_checkpoint_chain_hash_tamper(self):
         self._setup()

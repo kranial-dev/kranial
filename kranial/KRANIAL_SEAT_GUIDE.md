@@ -147,6 +147,7 @@ active fenced lease, matching fence required.
   "ticket": "T-XXX",
   "attempt": "v1",
   "holder": "<Seat>",
+  "next_step": "<next gated step, verbatim from the ticket; preferred — `stage` is the legacy fallback>",
   "stage": "<next gated step, verbatim from the ticket>",
   "inputs": ["<exact paths read>"],
   "outputs_so_far": [{"path": "<exact path>", "status": "done|in-progress|failed"}],
@@ -157,8 +158,26 @@ active fenced lease, matching fence required.
 }
 ```
 
+Every checkpoint (all policies) must carry a non-blank `next_step` or
+`stage` fallback — a missing next step is rejected before the DB opens.
+`packet`/`resume` derive `next_step` from the real `next_step` field
+first, falling back to `stage`; `packet --json` also carries the
+bounded (≤4000 chars, `state_truncated` when cut) latest-checkpoint
+`state`, so compaction resume can recover e.g. `child_ticket_ids`
+from the packet alone.
+A final checkpoint may carry `"handover": true`: after fence
+validation it releases the holder's lease in the same transaction
+(ticket status/gate untouched), so the inspector claims immediately
+with a higher fence. Non-final checkpoints never release.
 A checkpoint missing any field is incomplete — re-issue it after the
-completed step it records. This state is what makes the §5 resume drill sufficient.
+completed step it records.
+
+Worked example (handover):
+
+```sh
+kranial project run --home <home> -- kranial checkpoint --ticket T-XXX --holder <Seat> --require-lease --fence 1 --state-json '{"ticket": "T-XXX", "attempt": "v1", "holder": "<Seat>", "next_step": "inspector REVIEWER gate", "inputs": ["<exact paths read>"], "outputs_so_far": [{"path": "<exact path>", "status": "done"}], "lease_expires_at": "<claim expiry>", "fence": "1", "acceptance_check": "<exact CLI command>", "must_remain_unchanged": ["none"], "handover": true}'
+# lease released immediately; inspector: claim (new fence) -> gate --fence <new fence>
+``` This state is what makes the §5 resume drill sufficient.
 
 **Checkpoint policy (no schema change).** The worker decides the
 policy at preflight, after inspecting the work — the worker knows
@@ -264,7 +283,12 @@ python <KRANIAL_PY> --db <home>/data/kranial.sqlite close \
 
 Close releases the lease inside the same transaction as the final
 checkpoint and ticket update (auto-release; `sweep --release-expired`
-is the backup for leases that were never closed).
+is the backup for leases that were never closed). A worker may hand
+the ticket over earlier with a final checkpoint carrying
+`"handover": true` (see §2.3): the lease releases in that checkpoint's
+transaction, the inspector claims at once with a higher fence, and
+the worker's old fence is stale for every later write. REVIEWER gates
+with an active lease require `inspector != claim holder`.
 
 Guards: unexpired lease held by `--holder`, ≥1 prior checkpoint, ≥1 gate row.
 Close only after the ticket's named gate has been recorded — never close past
@@ -302,8 +326,13 @@ and re-hashes to its recorded bytes/sha256; checkpoint seqs are
 contiguous from 1 and every stored `state_json` re-hashes to its
 `state_sha256`; lease/fence state (unexpired active lease, latest
 checkpoint fence matches the active fence, no fence above the
-per-ticket `fence_high_water`); at least one gate row; and acceptance
-checks. Output is one `PASS <name>` / `FAIL <name>: <detail>` line per
+per-ticket `fence_high_water`); gate state; and acceptance checks.
+The gate check has three statuses: `passed` (latest gate row
+APPROVED), `pending` (no gate rows and latest checkpoint stage is not
+`done` — counts toward `ok:true`/exit 0, printed as `PENDING gate`,
+`gate_state` in JSON), and `fail` (latest row REJECTED/FAIL, BLOCKED
+→ `gate_state:blocked`, or stage-`done` checkpoint with no APPROVED
+row). Acceptance with nothing recorded stays `fail`. Output is one `PASS <name>` / `FAIL <name>: <detail>` line per
 check plus a summary; exit 0 on pass, nonzero on fail. `--json`:
 `{"ticket", "ok", "checks": [{"name", "status", "detail" (fail only)}]}`.
 
@@ -510,9 +539,16 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
   LF and no trailing newline. Marker lines are not hashed. A block is
   current (no-op) only when declared hash, recomputed hash, body,
   role and template_hash all equal the desired values.
+- **Naming.** `marker_version` is the marker *format* version (`version=1`);
+  `template_version` is the role-template version (`template=2`).
+  `marker show` prints both: `marker_version=<n> (format)` and
+  `template: <block>/<current> stale|current|unknown`, derived from the
+  target file (no registry rename/migration). Blocks with `template=1`
+  are accepted as stale and migrated to template 2 in place by `patch`
+  (outside bytes preserved).
 - **Registry (schema v9).** `agent_profile` holds `db_path`,
   `cli_invocation`, `holder`, `marker_target_path`, and the last-applied
-  `marker_version` / `marker_hash` / `marker_updated_at`. Pre-v9 rows
+  `marker_version` (format, 1/0) / `marker_hash` / `marker_updated_at`. Pre-v9 rows
   keep empty defaults and refuse until pinned exactly.
 - **Patch.** `marker patch --seat-id <seat>` updates registered seats
   only; `marker patch --all` does every registered seat. An explicit

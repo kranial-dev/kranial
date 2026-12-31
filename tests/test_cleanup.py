@@ -171,6 +171,46 @@ class CleanupTests(unittest.TestCase):
         self.assertIn("lease", (res.stderr + res.stdout).lower())
         self.assertTrue((self.ws / "leased.txt").exists())
 
+    def test_shm_wal_sidecars_never_delete_eligible(self):
+        self._make_second_root()
+        self._write("data.sqlite", b"db")
+        self._write("data.sqlite-wal", b"wal")
+        self._write("data.sqlite-shm", b"shm")
+        self._write("junk.txt", b"junk")
+        res = self._preview("--delete", "*", "--mode", "delete")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        by_rel = {e["rel_path"]: e for e in self._load()["entries"]}
+        for rel in ("data.sqlite-wal", "data.sqlite-shm"):
+            self.assertEqual(by_rel[rel]["category"], "active-use", rel)
+            self.assertNotEqual(by_rel[rel]["category"], "delete-eligible", rel)
+            self.assertNotEqual(by_rel[rel]["selection"], "delete", rel)
+        self.assertEqual(by_rel["junk.txt"]["selection"], "delete")
+
+    def test_execute_own_lease_does_not_block_other_leases_do(self):
+        self._make_second_root()
+        path = self._write("own.txt", b"data")
+        for tid in ("T-OWN", "T-OTHER"):
+            self.assertEqual(run_cli("--db", str(self.db), "add-ticket",
+                                     "--ticket", tid, "--assignee", "tester").returncode, 0)
+        self.assertEqual(run_cli("--db", str(self.db), "claim", "--ticket", "T-OWN",
+                                 "--holder", "tester").returncode, 0)
+        res = self._preview("--delete", "own.txt", "--mode", "delete")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        # Own lease alone: --ticket T-OWN lets execute through.
+        res = self._execute("--mode", "delete", "--confirm", "--ticket", "T-OWN")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertFalse(path.exists())
+        # A second lease on another ticket still blocks, even for T-OWN.
+        self._write("other.txt", b"data")
+        self.assertEqual(run_cli("--db", str(self.db), "claim", "--ticket", "T-OTHER",
+                                 "--holder", "tester").returncode, 0)
+        res = self._preview("--delete", "other.txt", "--mode", "delete")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        res = self._execute("--mode", "delete", "--confirm", "--ticket", "T-OWN")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("T-OTHER", res.stderr + res.stdout)
+        self.assertTrue((self.ws / "other.txt").exists())
+
     def test_archive_round_trip_with_manifest(self):
         self._make_second_root()
         path = self._write("old/report.txt", b"archived-content")

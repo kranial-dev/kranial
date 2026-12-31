@@ -593,10 +593,17 @@ def cmd_checkpoint(args):
                 raise SystemExit(f"error: {exc}")
             parsed = dict(parsed, steps=steps_in_state)
         if policy == "light" and not (parsed.get("milestone") is True
-                                       or parsed.get("stage") == "done"):
+                                       or parsed.get("stage") == "done"
+                                       or parsed.get("next_step") == "done"):
             raise SystemExit("error: policy 'light' checkpoints only at "
                              "end/milestones: set \"milestone\": true or "
                              "\"stage\": \"done\"")
+        # Every checkpoint (all policies) must name the next gated step:
+        # a real `next_step` field wins, legacy `stage` is the fallback.
+        _ns = parsed.get("next_step")
+        if not (isinstance(_ns, str) and _ns.strip()) and not (isinstance(parsed.get("stage"), str) and parsed.get("stage").strip()):
+            raise SystemExit("error: checkpoint requires 'next_step' (preferred) "
+                             "or 'stage' naming the next gated step")
         if "policy_reason" in parsed:
             _reason = parsed["policy_reason"]
             if not isinstance(_reason, str) or not _reason.strip():
@@ -606,10 +613,10 @@ def cmd_checkpoint(args):
         if policy == "batch" and not steps_in_state:
             raise SystemExit("error: policy 'batch' requires completed "
                              "steps (state 'steps' or --batch-steps)")
-        if (batch_steps is not None or policy != DEFAULT_POLICY) and not parsed.get("stage"):
-            # Resume must stay unambiguous: the next step is `stage`.
+        if (batch_steps is not None or policy != DEFAULT_POLICY) and not (parsed.get("next_step") or parsed.get("stage")):
+            # Resume must stay unambiguous: the next step is next_step/stage.
             raise SystemExit("error: policy/batch checkpoint requires "
-                             "'stage' naming the next step (resume next_step)")
+                             "'next_step' or 'stage' naming the next step (resume next_step)")
     # One-call form: hash every --evidence-file before opening the DB,
     # so a missing file is a clean error with no checkpoint/evidence
     # row written. Hashes are computed from the file bytes only.
@@ -628,6 +635,7 @@ def cmd_checkpoint(args):
                          "sha256": _sha256_file(path), "kind": evidence_kind})
     at = datetime.now(SGT)
     renewed_expires = None
+    handover = isinstance(parsed, dict) and parsed.get("handover") is True
     with db_conn(_resolve_db(args)) as conn:
         _require_ticket(conn, args.ticket)
         _require_table(conn, "checkpoint")
@@ -668,7 +676,7 @@ def cmd_checkpoint(args):
                           e["sha256"]) for e in evidence])
                 # Heartbeat renewal in the same transaction: only an
                 # unexpired active lease is renewed; fence is preserved.
-                if _has_table(conn, "lease"):
+                if _has_table(conn, "lease") and not handover:
                     cur = _active_lease(conn, args.ticket)
                     if cur and datetime.fromisoformat(cur["expires_at"]) > at:
                         ttl = resolve_setting(
@@ -679,6 +687,15 @@ def cmd_checkpoint(args):
                         conn.execute(
                             "UPDATE lease SET heartbeat_at = ?, expires_at = ? WHERE id = ?",
                             (_fmt_iso(at), renewed_expires, cur["id"]))
+            if handover and _has_table(conn, "lease"):
+                # Mechanism A: a final checkpoint ("handover": true,
+                # fence already validated above) releases the holder's
+                # lease in this same transaction. Ticket status/gate
+                # are untouched; the next claim issues a higher fence.
+                cur = _active_lease(conn, args.ticket)
+                if cur and cur["holder"] == args.holder:
+                    conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                                 (_fmt_iso(at), cur["id"]))
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -686,12 +703,12 @@ def cmd_checkpoint(args):
     if getattr(args, "json", False):
         print(json.dumps({"ticket": args.ticket, "seq": seq, "sha256": digest,
                           "fence": fence, "evidence": evidence,
-                          "policy": policy,
+                          "handover": bool(handover), "policy": policy,
                           "policy_reason": parsed.get("policy_reason") if isinstance(parsed, dict) else None,
                           "batch_steps": len(steps_in_state or []),
                           "lease_expires_at": renewed_expires}, ensure_ascii=False))
         return
-    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest} fence={fence} policy={policy}" + (f" batch_steps={len(steps_in_state)}" if steps_in_state else ""))
+    print(f"checkpoint seq={seq} for {args.ticket} sha256={digest} fence={fence} policy={policy}" + (f" batch_steps={len(steps_in_state)}" if steps_in_state else "") + (" handover: lease released" if handover else ""))
     for e in evidence:
         print(f"evidence recorded for {args.ticket}: {e['path']} "
               f"bytes={e['bytes']} sha256={e['sha256']} fence={fence}")
@@ -761,7 +778,7 @@ def cmd_resume(args):
                 preamble["conflict_detail"] = detail
                 if conflict:
                     print(f"CONFLICT: {detail} — stop and ask", file=sys.stderr)
-                preamble["next_step"] = state.get("stage") if isinstance(state, dict) else None
+                preamble["next_step"] = _checkpoint_next_step(state) if isinstance(state, dict) else None
                 preamble["original_instructions"] = _bound_instructions(
                     stored_text, limit=getattr(args, "instructions_limit", None)
                     or ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS,
@@ -782,6 +799,45 @@ def cmd_resume(args):
                     offset=getattr(args, "instructions_offset", 0) or 0)
         print(json.dumps(out, ensure_ascii=False, indent=2))
 
+
+
+PACKET_STATE_LIMIT_CHARS = 4000
+
+
+def _checkpoint_next_step(state):
+    """Real `next_step` field wins; legacy `stage` is the fallback."""
+    if not isinstance(state, dict):
+        return None
+    for key in ("next_step", "stage"):
+        value = state.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _bounded_packet_state(state, limit=PACKET_STATE_LIMIT_CHARS):
+    """Return (state, truncated): full dict if its canonical JSON fits
+    `limit`, else a reduced dict (largest keys dropped first, keeping
+    next_step/stage/child_ticket_ids/policy) that fits the budget."""
+    if not isinstance(state, dict):
+        return {}, False
+    def _size(d):
+        return len(json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    if _size(state) <= limit:
+        return dict(state), False
+    keep = {k: state[k] for k in ("next_step", "stage", "child_ticket_ids", "policy") if k in state}
+    rest = {k: v for k, v in state.items() if k not in keep}
+    for key in sorted(rest, key=lambda k: _size({k: rest[k]}), reverse=True):
+        candidate = dict(keep); candidate.update(rest)
+        if _size(candidate) <= limit:
+            return candidate, True
+        rest.pop(key)
+    candidate = dict(keep)
+    # Still over budget: a single kept value is oversized — truncate it.
+    for key in list(candidate):
+        if isinstance(candidate[key], str) and len(candidate[key]) > limit:
+            candidate[key] = candidate[key][:max(0, limit - 32)] + "…[truncated]"
+    return candidate, True
 
 
 PACKET_DEFAULT_MAX_CHARS = 8000
@@ -863,13 +919,15 @@ def build_packet(conn, ticket_id, *, max_chars=PACKET_DEFAULT_MAX_CHARS,
                 policy = DEFAULT_POLICY
             conflict, detail = _instructions_conflict(
                 stored_text, stored_hash, state)
+            _cp_state, _cp_state_truncated = _bounded_packet_state(state)
             checkpoint = {
                 "seq": row["seq"], "sha256": row["state_sha256"],
                 "sha256_ok": hashlib.sha256(
                     row["state_json"].encode("utf-8")).hexdigest()
                     == row["state_sha256"],
                 "holder": row["holder"], "created_at": row["created_at"],
-                "fence": cp_fence, "next_step": state.get("stage"),
+                "fence": cp_fence, "next_step": _checkpoint_next_step(state),
+                "state": _cp_state, "state_truncated": _cp_state_truncated,
                 "policy": policy,
                 "acceptance_check": state.get("acceptance_check"),
                 "must_remain_unchanged": state.get("must_remain_unchanged"),
@@ -941,6 +999,11 @@ def build_packet(conn, ticket_id, *, max_chars=PACKET_DEFAULT_MAX_CHARS,
             packet["instructions"]["excerpt"] = excerpt[:len(excerpt) // 2]
             packet["instructions"]["truncated"] = True
             packet["truncated"] = True
+        elif packet.get("latest_checkpoint") and packet["latest_checkpoint"].get("state") and not packet["latest_checkpoint"].get("state_truncated"):
+            _cp = packet["latest_checkpoint"]
+            _cp["state"] = {k: _cp["state"][k] for k in ("next_step", "stage", "child_ticket_ids", "policy") if k in _cp["state"]}
+            _cp["state_truncated"] = True
+            packet["truncated"] = True
         elif packet["evidence"]:
             packet["evidence"].pop()
             packet["evidence_truncated"] = True
@@ -985,6 +1048,7 @@ def _render_packet_text(packet):
             f"latest_checkpoint: seq={cp['seq']} sha256={cp['sha256']} "
             f"sha256_ok={cp['sha256_ok']} holder={cp['holder']} "
             f"fence={cp['fence']} policy={cp['policy']} next_step={cp['next_step']} "
+            f"state_truncated={cp.get('state_truncated')} "
             f"conflict={cp['conflict']}")
         if cp.get("acceptance_check"):
             lines.append(f"acceptance_check: {cp['acceptance_check']}")
@@ -1055,9 +1119,11 @@ VERIFY_DEFAULT_MAX_OUTPUT = 500
 
 
 
-def _verify_check(name, ok, detail=None):
-    check = {"name": name, "status": "pass" if ok else "fail"}
-    if not ok and detail is not None:
+def _verify_check(name, ok, detail=None, status=None):
+    if status is None:
+        status = "pass" if ok else "fail"
+    check = {"name": name, "status": status}
+    if detail is not None and status != "pass":
         check["detail"] = str(detail)
     return check
 
@@ -1232,16 +1298,61 @@ def build_verify(conn, ticket_id, *, run_checks=False,
                 f"fence {max(over)} exceeds fence_high_water {high_water}")
     checks.append(_verify_check("lease_fence", lease_ok, lease_detail))
 
+    gate_state = None
     if _has_table(conn, "ticket_gate"):
-        gates = conn.execute(
-            "SELECT COUNT(*) FROM ticket_gate WHERE ticket_id = ?",
-            (ticket_id,)).fetchone()[0]
-        if gates:
-            checks.append(_verify_check("gate", True))
+        gate_rows = conn.execute(
+            "SELECT * FROM ticket_gate WHERE ticket_id = ? ORDER BY id ASC",
+            (ticket_id,)).fetchall()
+        latest_cp_state = {}
+        if _has_table(conn, "checkpoint"):
+            _cp = conn.execute(
+                "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+                "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+            if _cp:
+                try:
+                    _parsed = json.loads(_cp[0])
+                    if isinstance(_parsed, dict):
+                        latest_cp_state = _parsed
+                except (ValueError, TypeError):
+                    latest_cp_state = {}
+        named = trow["gate"] if "gate" in trow.keys() else "NONE"
+        if gate_rows:
+            latest = gate_rows[-1]
+            outcome = latest["outcome"]
+            extra = {"gate_state": None, "outcome": outcome,
+                     "inspector": latest["inspector"]}
+            if outcome == "APPROVED":
+                extra["gate_state"] = "passed"
+                check = _verify_check("gate", True)
+            elif outcome == "BLOCKED":
+                extra["gate_state"] = "blocked"
+                check = _verify_check("gate", False, "latest gate outcome BLOCKED",
+                                      status="fail")
+            elif outcome in ("REJECTED", "FAIL"):
+                extra["gate_state"] = "failed"
+                check = _verify_check("gate", False,
+                                      f"latest gate outcome {outcome}", status="fail")
+            else:
+                extra["gate_state"] = "failed"
+                check = _verify_check("gate", False,
+                                      f"latest gate outcome {outcome}", status="fail")
+            check.update(extra)
+            gate_state = extra["gate_state"]
+        elif latest_cp_state.get("stage") == "done":
+            gate_state = "failed"
+            check = _verify_check(
+                "gate", False,
+                "latest checkpoint stage is done but no APPROVED gate row recorded",
+                status="fail")
+            check["gate_state"] = "failed"
         else:
-            named = trow["gate"] if "gate" in trow.keys() else "NONE"
-            checks.append(_verify_check(
-                "gate", False, f"no gate row recorded (named gate: {named or 'NONE'})"))
+            gate_state = "pending"
+            check = _verify_check(
+                "gate", False,
+                f"no gate row recorded (named gate: {named or 'NONE'}) — pending",
+                status="pending")
+            check["gate_state"] = "pending"
+        checks.append(check)
     else:
         checks.append(_verify_check("gate", False, "table ticket_gate missing"))
 
@@ -1273,8 +1384,12 @@ def build_verify(conn, ticket_id, *, run_checks=False,
                 checks.append(_verify_check(
                     name, False,
                     f"exit={proc.returncode}: {cmd}" + (f" tail: {tail}" if tail else "")))
-    return {"ticket": ticket_id,
-            "ok": all(c["status"] == "pass" for c in checks), "checks": checks}
+    result = {"ticket": ticket_id,
+              "ok": all(c["status"] in ("pass", "pending") for c in checks),
+              "checks": checks}
+    if gate_state is not None:
+        result["gate_state"] = gate_state
+    return result
 
 
 
@@ -1290,6 +1405,9 @@ def cmd_verify(args):
         for c in result["checks"]:
             if c["status"] == "pass":
                 print(f"PASS {c['name']}")
+            elif c["status"] == "pending":
+                suffix = f" gate_state={c['gate_state']}" if c.get("gate_state") else ""
+                print(f"PENDING {c['name']}: {c.get('detail', '')}{suffix}")
             else:
                 print(f"FAIL {c['name']}: {c.get('detail', '')}")
         passed = sum(1 for c in result["checks"] if c["status"] == "pass")
@@ -1449,6 +1567,14 @@ def cmd_gate(args):
                 # Non-HUMAN gates keep the historical lowercase labels.
                 inspector = {"REVIEWER": "reviewer", "LEAD": "lead"}.get(
                     args.gate, "human")
+        # REVIEWER gate separation (handover): with an active lease the
+        # inspector must differ from the claim holder. Legacy no-lease
+        # path is unchanged.
+        if args.gate == "REVIEWER" and _has_table(conn, "lease"):
+            _lease = _active_lease(conn, args.ticket)
+            if _lease and _lease["holder"] == inspector:
+                raise SystemExit(f"error: REVIEWER inspector {inspector!r} is the "
+                                 f"claim holder for {args.ticket} — inspector must differ from holder")
         if _has_column(conn, "ticket_gate", "fence"):
             conn.execute(
                 "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"

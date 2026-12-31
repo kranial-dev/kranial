@@ -118,7 +118,7 @@ class MarkerVariablesMissing(MarkerError):
 
 
 # Standard role injection templates for this Kranial version only
-# (0.1.0a15). Texts are the ROLE_CONTRACTS soul_block values in
+# (0.1.0a16). Texts are the ROLE_CONTRACTS soul_block values in
 # kranial/__init__.py (kept in sync by tests/test_marker_patcher.py).
 # Custom templates are a veteran extension, not standardized rollout:
 # a role not listed here is undefined/custom under standardized rollout
@@ -394,12 +394,15 @@ def parse_block(data):
     if role is not None:
         if not role or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in role):
             raise MarkerError(f"malformed #kranial start marker role: {start_line!r} — no write")
-        if not fields["template"].isdigit() or int(fields["template"]) != TEMPLATE_VERSION:
-            raise MarkerError(f"unsupported #kranial template={fields['template']} (expected {TEMPLATE_VERSION}) — no write")
+        if not fields["template"].isdigit() or not 1 <= int(fields["template"]) <= TEMPLATE_VERSION:
+            raise MarkerError(f"unsupported #kranial template={fields['template']} (expected 1..{TEMPLATE_VERSION}) — no write")
         if len(fields["template_hash"]) != 64 or any(c not in "0123456789abcdef" for c in fields["template_hash"]):
             raise MarkerError(f"malformed #kranial start marker template_hash: {start_line!r} — no write")
         template_version, template_hash = int(fields["template"]), fields["template_hash"]
-        if is_standard_role(role) and template_hash != role_template_hash(role):
+        # Current-template blocks verify against the current template
+        # hash; older (stale) blocks predate it — body hash still
+        # governs validity, and patch migrates them in place to v2.
+        if template_version == TEMPLATE_VERSION and is_standard_role(role) and template_hash != role_template_hash(role):
             raise MarkerError(f"malformed #kranial block: template_hash mismatch for standard role {role!r} — no write")
     if end_line.rstrip("\r") != END_MARKER:
         raise MarkerError(f"malformed #kranial end marker: {end_line!r} — no write")
@@ -605,6 +608,7 @@ def patch_file(path, variables, dry_run=False, backup_dir=None):
         action = "injected"
     result = {"status": "dry-run" if dry_run else action, "path": str(path),
               "dry_run": dry_run, "version": MARKER_VERSION, "hash": desired_hash,
+              "template_from": parsed.get("template_version") if parsed else None,
               "role": variables.get("role"),
               "template_version": TEMPLATE_VERSION if variables.get("role") else None,
               "template_hash": role_template_hash(variables["role"]) if variables.get("role") else None,

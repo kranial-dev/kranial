@@ -66,7 +66,7 @@ class KranialTests(unittest.TestCase):
         fresh connection, resume returns byte-identical canonical state."""
         k.migrate(self.db)
         self._seed_ticket()
-        state = {"step": 3, "files": ["a.py", "b.sql"], "gate": "HUMAN",
+        state = {"step": 3, "stage": "next gated step", "files": ["a.py", "b.sql"], "gate": "HUMAN",
                  "nested": {"z": 1, "a": [1, 2, 3]}}
         self.assertEqual(run_cli("claim", "--ticket", "T-K1", "--holder", "alice",
                                  "--ttl-seconds", "3600", db=self.db).returncode, 0)
@@ -84,11 +84,11 @@ class KranialTests(unittest.TestCase):
         self.assertEqual(out["checkpoint"]["seq"], 1)
         # A second checkpoint supersedes; resume returns the latest only.
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-K1", "--holder", "alice",
-                                 "--state-json", '{"step": 4}', "--fence", "1",
+                                 "--state-json", '{"step": 4, "stage": "next"}', "--fence", "1",
                                  db=self.db).returncode, 0)
         out2 = json.loads(run_cli("resume", "--ticket", "T-K1", db=self.db).stdout)
         self.assertEqual((out2["checkpoint"]["seq"], out2["checkpoint"]["state"]),
-                         (2, {"step": 4}))
+                         (2, {"step": 4, "stage": "next"}))
 
     def test_add_ticket_unblocks_claim_and_full_hash(self):
         """README-only flow: claim fails before add-ticket, then add-ticket
@@ -116,7 +116,7 @@ class KranialTests(unittest.TestCase):
         self.assertEqual(tuple(row), ("alice", "v2", "OPEN"))
         self.assertEqual(run_cli("claim", "--ticket", "T-K2", "--holder", "alice",
                                  db=self.db).returncode, 0)
-        state = {"step": 1, "status": "claimed"}
+        state = {"step": 1, "status": "claimed", "stage": "next gated step"}
         res = run_cli("checkpoint", "--ticket", "T-K2", "--holder", "alice",
                       "--state-json", json.dumps(state), "--fence", "1", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -274,7 +274,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(_claim.returncode, 0)
         _fence = claim_fence(_claim)
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-DASH", "--holder", "alice",
-                                 "--state-json", '{"step": 1}', "--fence", _fence,
+                                 "--state-json", '{"step": 1, "stage": "work"}', "--fence", _fence,
                                  db=self.db).returncode, 0)
         self.assertEqual(run_cli("gate", "--ticket", "T-DASH", "--gate", "HUMAN",
                                  "--inspector", "human", "--outcome", "APPROVED",
@@ -689,7 +689,7 @@ class DashboardV2Tests(unittest.TestCase):
                                  db=self.db).returncode, 0)
         self.assertEqual(run_cli("checkpoint", "--ticket", "T-HEALTHY",
                                  "--holder", "alice",
-                                 "--state-json", '{"step": 1}', "--fence", "1",
+                                 "--state-json", '{"step": 1, "stage": "work"}', "--fence", "1",
                                  db=self.db).returncode, 0)
 
     def _dashboard_json(self):

@@ -245,6 +245,34 @@ class MarkerTests(unittest.TestCase):
                              hashlib.sha256(
                                  f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n{template}".encode()).hexdigest())
 
+    def test_template1_block_accepted_and_migrated_in_place(self):
+        # Hand-build a stale template=1 worker block (body says template=1).
+        vars_worker = dict(self.vars, role="worker")
+        body = m.canonical_body(vars_worker).replace(
+            "Role template (standard, role=worker, template=2):",
+            "Role template (standard, role=worker, template=1):")
+        v1_thash = hashlib.sha256(
+            f"role=worker\ntemplate=1\n{m.STANDARD_ROLE_TEMPLATES['worker']}".encode()).hexdigest()
+        block = (f"<!-- #kranial:start version=1 role=worker template=1 "
+                 f"template_hash={v1_thash} hash={m.body_hash(body)} -->\n"
+                 f"{body}\n{m.END_MARKER}\n")
+        prefix, suffix = "# Seat\n\nBefore the block.\n\n", "\nAfter the block.\n"
+        self.target.write_text(prefix + block + suffix, encoding="utf-8")
+        parsed = m.parse_block(self.target.read_bytes())
+        self.assertEqual(parsed["template_version"], 1)
+        result = m.patch_file(self.target, vars_worker)
+        self.assertEqual(result["status"], "patched")
+        self.assertEqual(result["template_from"], 1)
+        self.assertEqual(result["template_version"], m.TEMPLATE_VERSION)
+        after = self.target.read_text(encoding="utf-8")
+        self.assertTrue(after.startswith(prefix))
+        self.assertTrue(after.endswith(suffix))
+        self.assertIn(f"role=worker template={m.TEMPLATE_VERSION}", after)
+        self.assertEqual(m.parse_block(self.target.read_bytes())["template_version"],
+                         m.TEMPLATE_VERSION)
+        # Now current: re-patch is a no-op.
+        self.assertEqual(m.patch_file(self.target, vars_worker)["status"], "no-op")
+
     def test_standard_role_update_and_noop(self):
         result = m.patch_file(self.target, dict(self.vars, role="worker"))
         self.assertEqual(result["status"], "injected")
@@ -336,6 +364,44 @@ class MarkerTests(unittest.TestCase):
                                          "--json", db=self.db).stdout)
         self.assertEqual(show_custom["role_kind"], "custom")
         self.assertIsNone(show_custom["template_hash"])
+
+
+    def test_marker_show_template_status_current_stale_unknown(self):
+        res = run_cli("marker", "setup", "--seat-id", "std", "--path", str(self.target),
+                      "--kranial-db", str(self.db), "--role", "worker",
+                      "--cli-invocation", f"kranial --db {self.db}", "--confirm", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        show = json.loads(run_cli("marker", "show", "--seat-id", "std",
+                                  "--json", db=self.db).stdout)
+        self.assertEqual((show["template_version"], show["template_current"],
+                          show["upgrade"]), (2, 2, "current"))
+        self.assertEqual(show["registered"]["marker_version"], 1)  # format, not template
+        text = run_cli("marker", "show", "--seat-id", "std", db=self.db).stdout
+        self.assertIn("template: 2/2 current", text)
+        self.assertIn("marker_version=1 (format)", text)
+        # Downgrade the block to template=1: show reports stale.
+        vars_worker = dict(self.vars, role="worker")
+        body = m.canonical_body(vars_worker).replace(
+            "Role template (standard, role=worker, template=2):",
+            "Role template (standard, role=worker, template=1):")
+        v1_thash = hashlib.sha256(
+            f"role=worker\ntemplate=1\n{m.STANDARD_ROLE_TEMPLATES['worker']}".encode()).hexdigest()
+        self.target.write_text(
+            f"<!-- #kranial:start version=1 role=worker template=1 "
+            f"template_hash={v1_thash} hash={m.body_hash(body)} -->\n"
+            f"{body}\n{m.END_MARKER}\n", encoding="utf-8")
+        show = json.loads(run_cli("marker", "show", "--seat-id", "std",
+                                  "--json", db=self.db).stdout)
+        self.assertEqual((show["template_version"], show["template_current"],
+                          show["upgrade"]), (1, 2, "stale"))
+        # Patch migrates back; registry marker_version stays 1.
+        res = run_cli("marker", "patch", "--seat-id", "std", db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("template: 1 -> 2", res.stdout)
+        show = json.loads(run_cli("marker", "show", "--seat-id", "std",
+                                  "--json", db=self.db).stdout)
+        self.assertEqual(show["upgrade"], "current")
+        self.assertEqual(show["registered"]["marker_version"], 1)
 
 
 class RoleAwareInjectionTests(unittest.TestCase):

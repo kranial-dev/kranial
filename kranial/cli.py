@@ -1,6 +1,7 @@
 """kranial.cli — Argument parser and entry point."""
 import argparse
 import sqlite3
+from pathlib import Path
 from .detect import cmd_detect
 from .lifecycle import CHECKPOINT_PAGE_SIZE, ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS, PACKET_DEFAULT_MAX_CHARS, PACKET_MIN_MAX_CHARS, POLICY_LEVELS, VERIFY_DEFAULT_MAX_OUTPUT, VERIFY_DEFAULT_TIMEOUT_SECONDS, cmd_add_ticket, cmd_checkpoint, cmd_claim, cmd_close, cmd_evidence_add, cmd_gate, cmd_gatekeeper_rename, cmd_gatekeeper_show, cmd_heartbeat, cmd_migrate, cmd_packet, cmd_precedents, cmd_release, cmd_resume, cmd_status, cmd_ticket_checkpoints, cmd_ticket_list, cmd_verify
 from .agents import cmd_agent_add, cmd_agent_list, cmd_agent_show, cmd_stack_capture, cmd_stack_list, cmd_stack_show
@@ -13,8 +14,23 @@ from .cleanup import cmd_cleanup_execute, cmd_cleanup_preview
 
 
 
+def _package_version():
+    """Version from pyproject.toml (single source of truth), else fallback."""
+    try:
+        import re
+        text = Path(__file__).resolve().parent.parent.joinpath("pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return "0.1.0a16"
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="kranial alpha CLI")
+    p.add_argument("--version", action="version", version=_package_version(),
+                   help="print the kranial version and exit 0")
     p.add_argument("--db", default=None,
                    help="DB path (--db > $KRANIAL_DB > $KRANIAL_PROJECT_DB > config db "
                         "> <home>/data/kranial.sqlite)")
@@ -447,6 +463,7 @@ def build_parser():
     a.add_argument("--confirm-active-use", action="append", default=[])
     a.add_argument("--allow-open-tickets", action="store_true")
     a.add_argument("--acknowledge-open-tickets", action="store_true")
+    a.add_argument("--ticket", help="executing ticket: its own active lease does not block execution (other leases still block)")
     a.add_argument("--home")
 
     a = tk_sub.add_parser("list", help="read-only ticket enumeration by assignee/status")

@@ -366,6 +366,16 @@ def classify_entry(entry, refs, ctx):
         if wf and (key == _norm_key(wf) or _within(path, wf)):
             _mark_ticket(ticket["id"])
 
+    # SQLite sidecars (-shm/-wal) of a live database: never selectable,
+    # never delete-eligible — deleting one corrupts the database it
+    # belongs to, even when the database itself is a forbidden target.
+    _name_lower = Path(entry["path"]).name.lower()
+    if entry.get("kind") == "file" and (_name_lower.endswith("-shm") or _name_lower.endswith("-wal")):
+        return ("active-use", "SQLite sidecar (-shm/-wal) — never delete-eligible; "
+                "belongs to a live database", refs_out,
+                _active([{"type": "db", "id": entry["path"]}],
+                        "checkpoint/close the database first; never delete a sidecar in place"))
+
     # Forbidden: DB, config, home itself, global home/DB, filesystem root.
     if key in forbidden_keys or key == db_key or key == config_key or key == home_key:
         if key == db_key:
@@ -727,7 +737,8 @@ def _archive_dest(home, manifest, entry):
 
 
 def execute_manifest(manifest, mode, *, home, db, confirm_active_use=None,
-                     allow_open_tickets=False, manifest_path=None, skipped=None):
+                     allow_open_tickets=False, manifest_path=None, skipped=None,
+                     executing_ticket=None):
     """Execute an approved manifest. Returns a result dict; writes the audit ledger."""
     if mode != manifest.get("mode"):
         _refuse(f"mode mismatch: preview recorded {manifest.get('mode')!r}, "
@@ -745,10 +756,13 @@ def execute_manifest(manifest, mode, *, home, db, confirm_active_use=None,
                                       "WHERE status IN ('OPEN','HOLD')"):
                 open_tickets.append({"ticket_id": r[0], "status": r[1],
                                      "working_folder": r[2] or ""})
-    if leases:
+    # The executing ticket's own lease never blocks its own cleanup;
+    # every other active lease still blocks (release/heartbeat first).
+    blocking = [l for l in leases if l["ticket_id"] != executing_ticket]
+    if blocking:
         _refuse("active lease(s) block execution: "
                 + ", ".join(f"{l['ticket_id']} ({l['holder']}, until {l['expires_at']})"
-                            for l in leases)
+                            for l in blocking)
                 + " — wait, heartbeat, or release first")
 
     selected = [e for e in manifest["entries"] if e.get("selection") in ("archive", "delete")]
@@ -991,7 +1005,8 @@ def cmd_cleanup_execute(args):
         confirm_active_use=getattr(args, "confirm_active_use", None) or [],
         allow_open_tickets=bool(getattr(args, "allow_open_tickets", False)
                                 or getattr(args, "acknowledge_open_tickets", False)),
-        manifest_path=manifest_path, skipped=skipped)
+        manifest_path=manifest_path, skipped=skipped,
+        executing_ticket=getattr(args, "ticket", None) or None)
     print(f"cleanup execute {result['status']}: run_id={result['run_id']} "
           f"mode={result['mode']} manifest_sha256={result['manifest_sha256']}")
     print(f"  counts: {json.dumps(result['counts'], sort_keys=True)}")

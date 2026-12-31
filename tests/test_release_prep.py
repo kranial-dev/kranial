@@ -156,7 +156,7 @@ class ReleasePrepTests(unittest.TestCase):
         self._add()
         for i in range(5):
             res = run_cli("checkpoint", "--ticket", "T-RP", "--holder", "alice",
-                          "--state-json", json.dumps({"n": i}), db=self.db)
+                          "--state-json", json.dumps({"n": i, "stage": "next"}), db=self.db)
             self.assertEqual(res.returncode, 0, res.stderr)
         page = json.loads(run_cli("ticket", "checkpoints", "--ticket", "T-RP",
                                   db=self.db).stdout)
@@ -183,17 +183,17 @@ class ReleasePrepTests(unittest.TestCase):
         self._add()
         env = {"KRANIAL_DEFAULT_HOLDER": "seat-alice"}
         res = run_cli("checkpoint", "--ticket", "T-RP",
-                      "--state-json", '{"n": 1}', db=self.db, env=env)
+                      "--state-json", '{"n": 1, "stage": "next"}', db=self.db, env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("seq=1", res.stdout)
         res = run_cli("checkpoint", "--ticket", "T-RP",
-                      "--state-json", '{"n": 2}', db=self.db, env=env)
+                      "--state-json", '{"n": 2, "stage": "next"}', db=self.db, env=env)
         self.assertIn("seq=2", res.stdout)  # increments without --seq
         res = run_cli("checkpoint", "--ticket", "T-RP", "--holder", "other",
-                      "--state-json", '{"n": 3}', "--seq", "9", db=self.db)
+                      "--state-json", '{"n": 3, "stage": "next"}', "--seq", "9", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)  # explicit override
         dup = run_cli("checkpoint", "--ticket", "T-RP", "--holder", "other",
-                      "--state-json", '{"n": 4}', "--seq", "9", db=self.db)
+                      "--state-json", '{"n": 4, "stage": "next"}', "--seq", "9", db=self.db)
         self.assertNotEqual(dup.returncode, 0)
         self.assertIn("seq 9 already exists", dup.stderr + dup.stdout)
         with k.db_conn(self.db) as conn:

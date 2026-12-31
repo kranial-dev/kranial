@@ -104,6 +104,8 @@ def _print_marker_result(result, json_mode=False):
               f"version={result.get('version')} hash={result.get('hash')}"
               + (f" role={result['role']} template={result.get('template_version')}"
                  if result.get('role') else ""))
+        if result.get('template_from') is not None and result.get('template_from') != result.get('template_version'):
+            print(f"  template: {result['template_from']} -> {result.get('template_version')} (migrated)")
         if result.get("reason"):
             print(f"  {result['reason']}")
         if result.get("legacy_variant"):
@@ -128,11 +130,31 @@ def cmd_marker_show(args):
     role, role_source = _resolve_marker_role(args, row)
     if role:
         variables = dict(variables, role=role)
+    # Block-derived template version: what the seat's file actually
+    # carries (None when there is no parseable block). Kept distinct
+    # from the registry's marker_version (marker *format*, 1).
+    _block_template_version = None
+    try:
+        _target = row.get("marker_target_path")
+        if _target and Path(_target).is_file():
+            _parsed = _marker.parse_block(Path(_target).read_bytes())
+            if _parsed:
+                _block_template_version = _parsed.get("template_version")
+    except Exception:
+        _block_template_version = None
+    if _block_template_version is None:
+        _upgrade = "unknown"
+    elif _block_template_version == _marker.TEMPLATE_VERSION:
+        _upgrade = "current"
+    else:
+        _upgrade = "stale"
     report = {"seat_id": args.seat_id, "registered": row,
               "role": role, "role_source": role_source,
               "role_kind": ("standard" if _marker.is_standard_role(role)
                             else "custom" if role else "undefined"),
-              "template_version": _marker.TEMPLATE_VERSION if _marker.is_standard_role(role) else None,
+              "template_version": _block_template_version,
+              "template_current": _marker.TEMPLATE_VERSION if _marker.is_standard_role(role) else None,
+              "upgrade": _upgrade,
               "template_hash": _marker.role_template_hash(role) if _marker.is_standard_role(role) else None,
               "variables": variables, "missing": [], "hash": None, "body": None}
     try:
@@ -151,8 +173,9 @@ def cmd_marker_show(args):
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(f"seat {args.seat_id}: target={row.get('marker_target_path') or '(unset)'} "
-              f"marker_version={row.get('marker_version')} hash={row.get('marker_hash') or '(none)'} "
-              f"role={role or '(undefined)'} ({report['role_kind']}) template={report['template_version']}")
+              f"marker_version={row.get('marker_version')} (format) hash={row.get('marker_hash') or '(none)'} "
+              f"role={role or '(undefined)'} ({report['role_kind']}) "
+              f"template: {report['template_version']}/{report['template_current']} {report['upgrade']}")
         if report["missing"]:
             print("missing pinned local variables: " + ", ".join(report["missing"])
                   + " — patch will refuse until supplied exactly")

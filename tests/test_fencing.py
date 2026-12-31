@@ -191,6 +191,58 @@ class FencingTests(unittest.TestCase):
         self.assertEqual(claim_fence(res), 2)
 
 
+    def test_handover_final_checkpoint_releases_lease_immediately(self):
+        wfence = claim_fence(self._claim("alice"))
+        # Non-final checkpoint does NOT release.
+        res = run_cli("checkpoint", "--ticket", "T-F1", "--holder", "alice",
+                      "--state-json", json.dumps({"stage": "working"}),
+                      "--require-lease", "--fence", str(wfence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotEqual(self._claim("inspector").returncode, 0)
+        # Final handover checkpoint releases in the same transaction.
+        res = run_cli("checkpoint", "--ticket", "T-F1", "--holder", "alice",
+                      "--state-json", json.dumps(
+                          {"stage": "done", "handover": True}),
+                      "--require-lease", "--fence", str(wfence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("handover", res.stdout)
+        self.assertEqual(self._rows("lease")[0]["released_at"] is not None, True)
+        # Inspector claims at once, with a higher fence.
+        infence = claim_fence(self._claim("inspector-seat"))
+        self.assertGreater(infence, wfence)
+        res = run_cli("gate", "--ticket", "T-F1", "--gate", "REVIEWER",
+                      "--inspector", "reviewer", "--outcome", "APPROVED",
+                      "--fence", str(infence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Worker writes with the old fence are stale — no row written.
+        before_cp, before_ev, before_gate = (len(self._rows("checkpoint")),
+            len(self._rows("evidence")), len(self._rows("ticket_gate")))
+        res = run_cli("checkpoint", "--ticket", "T-F1", "--holder", "alice",
+                      "--state-json", json.dumps({"stage": "late"}),
+                      "--require-lease", "--fence", str(wfence), db=self.db)
+        self.assertNotEqual(res.returncode, 0)
+        f = Path(self.tmp.name) / "late.txt"; f.write_text("x")
+        self.assertNotEqual(run_cli("evidence", "add", "--ticket", "T-F1",
+                                    "--path", str(f), "--kind", "report",
+                                    "--fence", str(wfence), db=self.db).returncode, 0)
+        self.assertNotEqual(run_cli("gate", "--ticket", "T-F1", "--gate", "REVIEWER",
+                                    "--inspector", "reviewer", "--outcome", "APPROVED",
+                                    "--fence", str(wfence), db=self.db).returncode, 0)
+        self.assertEqual((len(self._rows("checkpoint")), len(self._rows("evidence")),
+                          len(self._rows("ticket_gate"))),
+                         (before_cp, before_ev, before_gate))
+
+    def test_reviewer_inspector_must_differ_from_holder(self):
+        fence = claim_fence(self._claim("alice"))
+        res = run_cli("gate", "--ticket", "T-F1", "--gate", "REVIEWER",
+                      "--inspector", "alice", "--outcome", "APPROVED",
+                      "--fence", str(fence), db=self.db)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self._rows("ticket_gate"), [])
+        res = run_cli("gate", "--ticket", "T-F1", "--gate", "REVIEWER",
+                      "--inspector", "reviewer", "--outcome", "APPROVED",
+                      "--fence", str(fence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
 class OrchestratorMarkerTests(unittest.TestCase):
     def test_orchestrator_contract_distinct_from_router(self):
         orch, rout = k.ROLE_CONTRACTS["orchestrator"], k.ROLE_CONTRACTS["router"]
@@ -226,7 +278,3 @@ class OrchestratorMarkerTests(unittest.TestCase):
         self.assertIn("Use the fence returned by claim", m.STANDARD_ROLE_TEMPLATES["worker"])
         self.assertIn("validates the fence and an unexpired lease, not the claim holder",
                       m.STANDARD_ROLE_TEMPLATES["inspector"])
-
-
-if __name__ == "__main__":
-    unittest.main()

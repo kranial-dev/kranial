@@ -175,8 +175,67 @@ class PacketTests(unittest.TestCase):
                                  db_path=self.db)
         # Latest checkpoint only; evidence refs only; no full history.
         self.assertEqual(pkt["latest_checkpoint"]["seq"], 1)
-        self.assertNotIn("state", pkt["latest_checkpoint"])
         self.assertNotIn("state_json", json.dumps(pkt))
+        # Bounded state body is present (not truncated at this size).
+        state = pkt["latest_checkpoint"]["state"]
+        self.assertFalse(pkt["latest_checkpoint"]["state_truncated"])
+        self.assertEqual(state["stage"], "next gated step")
+        self.assertEqual(state["policy"], "batch")
+        self.assertLessEqual(len(json.dumps(state)), 4000)
+
+    def _claim(self):
+        return claim_fence(run_cli(
+            "claim", "--ticket", "T-PKT", "--holder", "alice",
+            "--ttl-seconds", "3600", db=self.db))
+
+    def _checkpoint(self, fence, state):
+        res = run_cli("checkpoint", "--ticket", "T-PKT", "--holder", "alice",
+                      "--state-json", json.dumps(state),
+                      "--require-lease", "--fence", str(fence), db=self.db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res
+
+    def test_next_step_real_field_wins_over_stage(self):
+        fence = self._claim()
+        self._checkpoint(fence, {"stage": "legacy stage",
+                                 "next_step": "real next step",
+                                 "must_remain_unchanged": ["none"]})
+        cp = json.loads(self._packet("--json").stdout)["latest_checkpoint"]
+        self.assertEqual(cp["next_step"], "real next step")
+        self.assertEqual(cp["state"]["next_step"], "real next step")
+
+    def test_checkpoint_requires_next_step_or_stage(self):
+        fence = self._claim()
+        res = run_cli("checkpoint", "--ticket", "T-PKT", "--holder", "alice",
+                      "--state-json", json.dumps({"must_remain_unchanged": ["none"]}),
+                      "--require-lease", "--fence", str(fence), db=self.db)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("next_step", res.stderr + res.stdout)
+        out = json.loads(self._packet("--json").stdout)
+        self.assertIsNone(out["latest_checkpoint"])
+
+    def test_packet_compaction_resume_parent_from_packet_alone(self):
+        fence = self._claim()
+        self._checkpoint(fence, {
+            "next_step": "dispatch child T-CHILD-1",
+            "child_ticket_ids": ["T-CHILD-1", "T-CHILD-2"],
+            "ticket_kind": "parent", "must_remain_unchanged": ["none"]})
+        # Packet alone (no resume / ticket checkpoints call):
+        cp = json.loads(self._packet("--json").stdout)["latest_checkpoint"]
+        self.assertEqual(cp["next_step"], "dispatch child T-CHILD-1")
+        self.assertEqual(cp["state"]["child_ticket_ids"],
+                         ["T-CHILD-1", "T-CHILD-2"])
+
+    def test_packet_oversized_state_bounded_and_truncated(self):
+        fence = self._claim()
+        self._checkpoint(fence, {"next_step": "next", "blob": "x" * 9000,
+                                 "must_remain_unchanged": ["none"]})
+        res = self._packet("--json", "--max-chars", "3000")
+        self.assertLessEqual(len(res.stdout), 3000)
+        cp = json.loads(res.stdout)["latest_checkpoint"]
+        self.assertTrue(cp["state_truncated"])
+        self.assertEqual(cp["next_step"], "next")
+        self.assertLessEqual(len(json.dumps(cp["state"])), 4000)
 
 
 if __name__ == "__main__":

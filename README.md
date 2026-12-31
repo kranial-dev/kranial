@@ -101,15 +101,21 @@ full report, reproducible script, and sanitized results.
 > releases the lease in the same transaction.
 
 Prerequisites: **Python 3.10+** (CI-tested on 3.10, 3.11, 3.12, and 3.13). No third-party
-dependencies — the CLI uses only the Python standard library. Use a
-venv (recommended):
+dependencies — the CLI uses only the Python standard library, including
+its built-in `sqlite3` module. **The `sqlite3` command-line tool is not
+required**; every database operation goes through Python.
+Use a venv (recommended):
 
 ```sh
 # bash / zsh / PowerShell
 python -m venv .venv && source .venv/bin/activate   # PowerShell: .venv\Scripts\Activate.ps1
 # fish
 python -m venv .venv && source .venv/bin/activate.fish
-pip install kranial
+# Pre-release (alpha) build:
+pip install --pre kranial
+# Pin a known alpha revision instead of tracking the latest pre-release:
+pip install "kranial==0.1.0a16"
+kranial --version   # prints 0.1.0a16, exit 0
 kranial --help
 ```
 
@@ -129,7 +135,8 @@ fails, fix that step before continuing — do not skip ahead.
 1. **Install.** Explicitly install the CLI from PyPI (alpha):
 
    ```sh
-   pip install kranial
+   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a16"
+   kranial --version
    kranial --help
    ```
 
