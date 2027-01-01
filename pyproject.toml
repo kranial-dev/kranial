@@ -8,6 +8,7 @@ version = "0.1.0a23"
 description = "Harness-agnostic lease/checkpoint/resume ledger over SQLite for agent work in progress."
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = ["tomli>=2.0; python_version < \"3.11\""]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "kranial-dev" }]

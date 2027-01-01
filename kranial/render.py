@@ -51,7 +51,10 @@ import os
 import re
 import shutil
 import sqlite3
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -286,7 +289,7 @@ def check_seat(composition: dict, seat_name: str, base_dir: str | Path,
                registry: dict | None = None) -> int:
     """0 ok, 1 validation error, 2 over budget. Never writes."""
     try:
-        from tomllib import load as _toml_load
+        _toml_load = tomllib.load  # module-level import already falls back to tomli on 3.10
         with open(checks_path, "rb") as _fh:
             _checks = _toml_load(_fh)
         report = render_seat_report(composition, seat_name, base_dir, packaged_dir,
