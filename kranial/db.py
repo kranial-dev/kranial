@@ -21,7 +21,9 @@ MIGRATIONS = [(1, SQL_DIR / "schema_v1.sql"),
               (8, SQL_DIR / "0008_original_instructions.sql"),
               (9, SQL_DIR / "0009_marker_registry.sql"),
               (10, SQL_DIR / "0010_fencing.sql"),
-              (11, SQL_DIR / "0011_cleanup.sql")]
+              (11, SQL_DIR / "0011_cleanup.sql"),
+              (12, SQL_DIR / "0012_structure.sql"),
+              (13, SQL_DIR / "0013_dependencies_inspector.sql")]
 
 
 
@@ -238,7 +240,7 @@ def _integrity(db: Path) -> tuple[bool, int]:
 
 
 
-_KNOWN_TABLES = ("schema_migrations", "ticket", "ticket_gate", "evidence",
+_KNOWN_TABLES = ("schema_migrations", "ticket", "ticket_gate", "ticket_dependency", "evidence",
                  "pr_link", "cost_event", "job_folder", "retention_event",
                  "export_jsonl", "lease", "checkpoint", "episode", "decision",
                  "agent_profile", "stack_snapshot", "gatekeeper_profile")

@@ -140,7 +140,7 @@ def test_archive_manifest_matches_backup_file(tmp_path):
     archived = dest / db.name
     assert manifest["bytes"] == archived.stat().st_size
     assert manifest["sha256"] == _sha256_file(archived)
-    assert manifest["user_version"] == 11
+    assert manifest["user_version"] == 13
     assert manifest["tables"]["ticket"] == 1
     ok, _version = _integrity(archived)
     assert ok

@@ -48,7 +48,7 @@ class FencingTests(unittest.TestCase):
 
     def test_migrate_v10_columns_and_backcompat_defaults(self):
         with k.db_conn(self.db) as conn:
-            self.assertEqual(k.user_version(conn), 11)
+            self.assertEqual(k.user_version(conn), 13)
             self.assertIn("fence_high_water",
                           [r[1] for r in conn.execute("PRAGMA table_info(ticket)")])
             for table in ("lease", "checkpoint", "evidence", "ticket_gate"):
@@ -123,8 +123,11 @@ class FencingTests(unittest.TestCase):
     def test_close_auto_releases_lease_in_same_transaction(self):
         self.assertEqual(claim_fence(self._claim()), 1)
         run_cli("checkpoint", "--ticket", "T-F1", "--holder", "alice",
-                "--state-json", '{"stage": "work"}', "--require-lease",
+                "--state-json", '{"stage": "done"}', "--require-lease",
                 "--fence", "1", db=self.db)
+        _ev = Path(self.tmp.name) / "close-ev.txt"; _ev.write_text("x")
+        run_cli("evidence", "add", "--ticket", "T-F1", "--path", str(_ev),
+                "--kind", "report", "--fence", "1", db=self.db)
         run_cli("gate", "--ticket", "T-F1", "--gate", "HUMAN",
                 "--inspector", "human", "--outcome", "APPROVED",
                 "--fence", "1", db=self.db)

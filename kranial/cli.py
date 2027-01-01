@@ -3,7 +3,7 @@ import argparse
 import sqlite3
 from pathlib import Path
 from .detect import cmd_detect
-from .lifecycle import CHECKPOINT_PAGE_SIZE, ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS, PACKET_DEFAULT_MAX_CHARS, PACKET_MIN_MAX_CHARS, POLICY_LEVELS, VERIFY_DEFAULT_MAX_OUTPUT, VERIFY_DEFAULT_TIMEOUT_SECONDS, cmd_add_ticket, cmd_checkpoint, cmd_claim, cmd_close, cmd_evidence_add, cmd_gate, cmd_gatekeeper_rename, cmd_gatekeeper_show, cmd_heartbeat, cmd_migrate, cmd_packet, cmd_precedents, cmd_release, cmd_resume, cmd_status, cmd_ticket_checkpoints, cmd_ticket_list, cmd_verify
+from .lifecycle import CHECKPOINT_PAGE_SIZE, ORIGINAL_INSTRUCTIONS_PREVIEW_CHARS, PACKET_DEFAULT_MAX_CHARS, PACKET_MIN_MAX_CHARS, POLICY_LEVELS, STRUCTURE_KINDS, VERIFY_DEFAULT_MAX_OUTPUT, VERIFY_DEFAULT_TIMEOUT_SECONDS, cmd_add_ticket, cmd_checkpoint, cmd_claim, cmd_close, cmd_evidence_add, cmd_gate, cmd_gatekeeper_rename, cmd_gatekeeper_show, cmd_heartbeat, cmd_migrate, cmd_packet, cmd_parent_rollup, cmd_precedents, cmd_profile_show, cmd_release, cmd_resume, cmd_status, cmd_ticket_cancel, cmd_ticket_children, cmd_ticket_checkpoints, cmd_ticket_list, cmd_ticket_new, cmd_ticket_retry, cmd_verify
 from .agents import cmd_agent_add, cmd_agent_list, cmd_agent_show, cmd_stack_capture, cmd_stack_list, cmd_stack_show
 from .dashboard import cmd_dashboard, cmd_dashboard_serve, cmd_guide_install, cmd_guide_path, cmd_guide_show, cmd_metrics, cmd_sweep
 from .setup import cmd_archive, cmd_setup, cmd_uninstall, cmd_update
@@ -26,7 +26,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a21"
+    return "0.1.0a22"
 
 
 def cmd_poll(args):
@@ -239,6 +239,20 @@ def build_parser():
     a.add_argument("--instructions-file",
                    help="file with original instructions, stored verbatim "
                         "(wins over --instructions)")
+    a.add_argument("--parent-id",
+                   help="parent ticket id (schema v12; nullable, REFERENCES ticket(id) ON DELETE RESTRICT)")
+    a.add_argument("--kind", choices=["task", "parent", "instance", "qa", "publish", "standing"],
+                   help="ticket kind (schema v12; default 'task')")
+    a.add_argument("--depends-on",
+                   help="JSON array of ticket id strings, e.g. '[\"T-A\"]' (schema v12; default '[]')")
+    a.add_argument("--deliverable",
+                   help="deliverable (schema v12; default '')")
+    a.add_argument("--auto-close", type=int, choices=[0, 1],
+                   help="auto-close flag 0/1 (schema v12; default 0)")
+    a.add_argument("--supersedes",
+                   help="single predecessor ticket id (schema v12; default '')")
+    a.add_argument("--schedule-routine-id",
+                   help="schedule routine id (schema v12; default '')")
 
     a = sub.add_parser("claim"); a.set_defaults(fn=cmd_claim)
     a.add_argument("--ticket", required=True)
@@ -276,6 +290,13 @@ def build_parser():
     a.add_argument("--override-verbatim",
                    help="verbatim override justification, recorded in the close "
                         "checkpoint state (required with --override)")
+    a.add_argument("--force-orphan", action="store_true",
+                   help="close a parent despite unfinished children "
+                        "(requires --force-orphan-verbatim; recorded in the "
+                        "closing checkpoint)")
+    a.add_argument("--force-orphan-verbatim",
+                   help="verbatim force-orphan exception, recorded in the "
+                        "closing checkpoint (required with --force-orphan)")
     a.add_argument("--state-file"); a.add_argument("--state-json"); a.add_argument("--at")
 
     a = sub.add_parser("checkpoint"); a.set_defaults(fn=cmd_checkpoint)
@@ -410,6 +431,8 @@ def build_parser():
                         "requires an explicit --inspector distinct from the claim holder")
     a.add_argument("--outcome", required=True)
     a.add_argument("--at"); a.add_argument("--verbatim"); a.add_argument("--decision-md-anchor")
+    a.add_argument("--self-gate", action="store_true",
+                   help="instance LEAD self-gate only: allow inspector == holder")
     a.add_argument("--fence", type=int, default=None,
                    help="fence from claim; validates fence + unexpired lease, not holder")
 
@@ -419,6 +442,16 @@ def build_parser():
     a.add_argument("--home")
     a = gk_sub.add_parser("rename"); a.set_defaults(fn=cmd_gatekeeper_rename)
     a.add_argument("--name", required=True); a.add_argument("--home")
+
+    pf = sub.add_parser("profile", help="project profile (read-only)")
+    pf_sub = pf.add_subparsers(dest="profile_cmd", required=True)
+    a = pf_sub.add_parser("show", help="read-only aggregation of config, "
+                        "agents, gatekeeper and version")
+    a.set_defaults(fn=cmd_profile_show)
+    a.add_argument("--ticket", help="show status dimensions for this "
+                   "ticket only (default: all tickets)")
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--home")
 
     a = sub.add_parser("precedents"); a.set_defaults(fn=cmd_precedents)
     a.add_argument("query"); a.add_argument("--kind", default="all",
@@ -555,6 +588,53 @@ def build_parser():
     a.add_argument("--limit", type=int, default=None,
                    help=f"page size (default: {CHECKPOINT_PAGE_SIZE})")
     a.add_argument("--offset", type=int, default=0)
+    a = tk_sub.add_parser("children", help="read-only direct children of a parent ticket")
+    a.set_defaults(fn=cmd_ticket_children)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--json", action="store_true")
+    a = tk_sub.add_parser("rollup", help="read-only parent rollup from direct children")
+    a.set_defaults(fn=cmd_parent_rollup)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--json", action="store_true")
+    a = tk_sub.add_parser("retry", help="create a retry ticket superseding a prior failure")
+    a.set_defaults(fn=cmd_ticket_retry)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--assignee", required=True)
+    a.add_argument("--supersedes", required=True,
+                   help="prior failed ticket id (status FAIL/BLOCKED or latest gate REJECTED/FAIL/BLOCKED)")
+    a.add_argument("--attempt", choices=["v1", "v2", "v3", "v4"],
+                   help="default: one step above the prior ticket's attempt")
+    a.add_argument("--parent-id")
+    a.add_argument("--kind", choices=["task", "parent", "instance", "qa", "publish", "standing"])
+    a.add_argument("--depends-on")
+    a.add_argument("--deliverable")
+    a.add_argument("--schedule-routine-id")
+    a.add_argument("--instructions")
+    a.add_argument("--instructions-file")
+    a = tk_sub.add_parser("new", help="reference-only ticket skeleton "
+                        "(parent, kind, deliverable, acceptance; <= 800 chars)")
+    a.set_defaults(fn=cmd_ticket_new)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--parent-id", required=True)
+    a.add_argument("--kind", required=True, choices=list(STRUCTURE_KINDS))
+    a.add_argument("--deliverable", required=True)
+    a.add_argument("--acceptance", required=True)
+    a.add_argument("--assignee")
+    a = tk_sub.add_parser("cancel", help="standing parent cancel: close/release OPEN children, then parent gate")
+    a.set_defaults(fn=cmd_ticket_cancel)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--holder", help="default: $KRANIAL_DEFAULT_HOLDER > config default_holder > OS user")
+    a.add_argument("--outcome", choices=["BLOCKED", "FAIL"], default="BLOCKED")
+    a.add_argument("--gate", choices=["REVIEWER", "LEAD", "HUMAN"], default="LEAD")
+    a.add_argument("--inspector")
+    a.add_argument("--verbatim")
+    a.add_argument("--at")
+    pr = sub.add_parser("parent", help="parent rollup")
+    pr_sub = pr.add_subparsers(dest="parent_cmd", required=True)
+    a = pr_sub.add_parser("rollup", help="read-only parent rollup from direct children")
+    a.set_defaults(fn=cmd_parent_rollup)
+    a.add_argument("--ticket", required=True)
+    a.add_argument("--json", action="store_true")
     return p
 
 

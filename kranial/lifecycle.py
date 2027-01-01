@@ -7,6 +7,8 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+
 from .timeutil import SGT, _fmt_iso, fmt_in, now_sgt, now_utc_dt, parse_at, today_in
 from .config import _config_for_args, _config_home, _default_holder, _resolve_db, _resolve_holder, configured_timezone, resolve_setting
 from .db import _active_lease, _has_column, _has_table, _lease_fence, _require_table, _require_ticket, _ro_conn, _sha256_file, _validate_fence, db_conn, migrate, user_version
@@ -125,6 +127,250 @@ def cmd_gatekeeper_rename(args):
 
 
 
+def _package_version():
+    """Version from pyproject.toml (single source of truth), else fallback."""
+    try:
+        import re
+        text = Path(__file__).resolve().parent.parent.joinpath(
+            "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return "0.1.0a20"
+
+
+# ---------------------------------------------------------------- structure 2A
+# Reference implementations only; no lifecycle code change in 2A.
+# `derived_status` is the single definition shared with the 2B packet
+# helper: CLAIMED when an unexpired active lease exists regardless of
+# stage, REVIEW when no active lease and the latest checkpoint stage is
+# done or handover and no APPROVED gate row exists, otherwise OPEN.
+# Stored status, derived status, and named gate + latest gate outcome
+# are three separate dimensions — never merged into one field.
+
+def derived_status(conn, ticket_id, *, now=None):
+    """Derived status (CLAIMED / REVIEW / OPEN) from lease, latest
+    checkpoint stage/handover, and gate rows only."""
+    if now is None:
+        now = now_utc_dt()
+    if _has_table(conn, "lease"):
+        lease = _active_lease(conn, ticket_id)
+        if lease:
+            try:
+                if datetime.fromisoformat(lease["expires_at"]) > now:
+                    return "CLAIMED"
+            except (ValueError, TypeError):
+                pass
+    if _has_table(conn, "checkpoint"):
+        row = conn.execute(
+            "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+            "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+        if row:
+            try:
+                state = json.loads(row["state_json"])
+            except (ValueError, TypeError):
+                state = {}
+            if isinstance(state, dict) and (
+                    state.get("stage") == "done"
+                    or state.get("handover") is True):
+                if _has_table(conn, "ticket_gate") and conn.execute(
+                        "SELECT 1 FROM ticket_gate WHERE ticket_id = ? "
+                        "AND outcome = 'APPROVED' LIMIT 1",
+                        (ticket_id,)).fetchone():
+                    return "OPEN"
+                return "REVIEW"
+    return "OPEN"
+
+
+def status_dimensions(conn, ticket_id, *, now=None):
+    """The three separate status dimensions for one ticket."""
+    if not _has_table(conn, "ticket"):
+        raise SystemExit("error: table ticket missing — run migrate first")
+    trow = conn.execute("SELECT * FROM ticket WHERE id = ?",
+                        (ticket_id,)).fetchone()
+    if trow is None:
+        raise SystemExit(f"error: unknown ticket {ticket_id!r} (add-ticket first)")
+    latest_gate = None
+    if _has_table(conn, "ticket_gate"):
+        grow = conn.execute(
+            "SELECT * FROM ticket_gate WHERE ticket_id = ? "
+            "ORDER BY id DESC LIMIT 1", (ticket_id,)).fetchone()
+        if grow:
+            latest_gate = {"gate": grow["gate"],
+                           "outcome": grow["outcome"],
+                           "inspector": grow["inspector"], "at": grow["at"]}
+    return {
+        "ticket": ticket_id,
+        "stored_status": trow["status"] if "status" in trow.keys() else None,
+        "derived_status": derived_status(conn, ticket_id, now=now),
+        "named_gate": (trow["gate"] if "gate" in trow.keys()
+                       and trow["gate"] else "NONE"),
+        "latest_gate": latest_gate,
+        "latest_gate_outcome": latest_gate["outcome"] if latest_gate else None,
+    }
+
+
+_PROFILE_SAFE_CONFIG_KEYS = (
+    "version", "project_name", "home", "db", "data_dir", "shared_dir",
+    "jobs_dir", "backup_dir", "archive_dir", "default_holder",
+    "lease_ttl_seconds", "heartbeat_threshold_minutes",
+    "age_threshold_hours", "dashboard_out", "dashboard_port",
+    "dashboard_host", "gate", "gatekeeper_name", "timezone", "python_min")
+
+
+def _secret_config_keys(config):
+    """Names only of config keys that look secret-bearing — values are
+    never printed, stored, or included in the profile."""
+    return sorted(key for key in config
+                  if any(marker in str(key).lower() for marker in
+                         ("secret", "token", "password", "passwd",
+                          "api_key", "apikey", "credential")))
+
+
+def build_profile(conn, *, config=None, db_path=None, now=None):
+    """Read-only profile aggregation: config, agent_profile,
+    gatekeeper_profile, and version, plus hygiene / signing / no-secret
+    references and the three status dimensions. Writes nothing."""
+    config = config or {}
+    agents = []
+    if _has_table(conn, "agent_profile"):
+        agents = [dict(r) for r in conn.execute(
+            "SELECT * FROM agent_profile ORDER BY seat_id")]
+    db_gatekeeper = _gatekeeper_from_db(conn)
+    env_gatekeeper = (os.environ.get("KRANIAL_GATEKEEPER") or "").strip()
+    config_gatekeeper = (config.get("gatekeeper_name") or "").strip()
+    if env_gatekeeper:
+        gatekeeper_name, gatekeeper_source = env_gatekeeper, "env"
+    elif db_gatekeeper:
+        gatekeeper_name, gatekeeper_source = db_gatekeeper, "db"
+    elif config_gatekeeper:
+        gatekeeper_name, gatekeeper_source = config_gatekeeper, "config"
+    else:
+        gatekeeper_name, gatekeeper_source = DEFAULT_GATEKEEPER, "default"
+    dimensions = []
+    if _has_table(conn, "ticket"):
+        for row in conn.execute("SELECT id FROM ticket ORDER BY id"):
+            dimensions.append(status_dimensions(conn, row["id"], now=now))
+    secret_keys = _secret_config_keys(config)
+    return {
+        "version": _package_version(),
+        "db": str(db_path) if db_path is not None else None,
+        "schema_version": user_version(conn),
+        "config": {key: config[key] for key in _PROFILE_SAFE_CONFIG_KEYS
+                   if key in config},
+        "secret_keys_present": secret_keys,
+        "agents": agents,
+        "agent_count": len(agents),
+        "gatekeeper": {"name": gatekeeper_name,
+                       "source": gatekeeper_source,
+                       "db_name": db_gatekeeper,
+                       "config_name": config_gatekeeper or None},
+        "hygiene": {"read_only": True, "writes_nothing": True,
+                    "no_secret_values": True,
+                    "secret_keys_present": secret_keys,
+                    "note": "profile show opens the DB read-only and "
+                            "prints no environment variable or secret value; "
+                            "presence is reported by key name only."},
+        "signing": {"mode": "reference-only", "key": None,
+                    "evidence_hash": "sha256",
+                    "note": "Reference only: no signing key is stored in "
+                            "the DB or config. Evidence identity is the "
+                            "SHA-256 of the file bytes, computed by the CLI."},
+        "no_secret": {"reference": "No secret values are printed or stored "
+                                   "in the profile: environment variables "
+                                   "and secret-bearing config keys are "
+                                   "reported by presence/length only, "
+                                   "values redacted.",
+                      "secret_keys_present": secret_keys},
+        "status_definition": (
+            "CLAIMED when an unexpired active lease exists regardless of "
+            "stage; REVIEW when no active lease and the latest checkpoint "
+            "stage is done or handover and no APPROVED gate row exists; "
+            "otherwise OPEN."),
+        "status_dimensions_by_ticket": dimensions,
+    }
+
+
+def cmd_profile_show(args):
+    db = _resolve_db(args)
+    if not db.exists():
+        raise SystemExit(f"error: db missing: {db} — run migrate first")
+    config = _config_for_args(args)
+    conn = _ro_conn(db)
+    try:
+        profile = build_profile(conn, config=config, db_path=db)
+    finally:
+        conn.close()
+    if getattr(args, "ticket", None):
+        dims = next((d for d in profile["status_dimensions_by_ticket"]
+                     if d["ticket"] == args.ticket), None)
+        if dims is None:
+            raise SystemExit(
+                f"error: unknown ticket {args.ticket!r} (add-ticket first)")
+        profile = {**profile, "status_dimensions": dims}
+    if getattr(args, "json", False):
+        print(json.dumps(profile, ensure_ascii=False, indent=2,
+                         sort_keys=True))
+        return
+    print(f"version: {profile['version']}  db: {profile['db']}  "
+          f"schema: {profile['schema_version']}")
+    print(f"gatekeeper: {profile['gatekeeper']['name']} "
+          f"(source: {profile['gatekeeper']['source']}; "
+          f"db: {profile['gatekeeper']['db_name']})")
+    print(f"agents ({profile['agent_count']}): "
+          + ", ".join(a['seat_id'] for a in profile['agents']))
+    print(f"hygiene: read-only, writes nothing, no secret values "
+          f"(secret keys present: "
+          f"{', '.join(profile['secret_keys_present']) or 'none'})")
+    print("signing: reference-only (no signing key stored; evidence "
+          "identity is SHA-256 of file bytes)")
+    print(f"no-secret: {profile['no_secret']['reference']}")
+    print(f"status definition: {profile['status_definition']}")
+    rows = ([profile["status_dimensions"]] if "status_dimensions" in profile
+            else profile["status_dimensions_by_ticket"])
+    for d in rows:
+        print(f"ticket {d['ticket']}: stored_status: {d['stored_status']}  "
+              f"derived_status: {d['derived_status']}  "
+              f"named_gate: {d['named_gate']}  "
+              f"latest_gate_outcome: {d['latest_gate_outcome'] or 'none'}")
+
+
+TICKET_NEW_MAX_CHARS = 800
+
+
+def cmd_ticket_new(args):
+    """Reference-only ticket skeleton: parent id, kind, deliverable path
+    and acceptance command. Emits text only — no DB write, and no
+    instructions are accepted or re-quoted."""
+    if args.kind not in STRUCTURE_KINDS:
+        raise SystemExit(f"error: --kind {args.kind!r} — expected one of "
+                         f"{', '.join(STRUCTURE_KINDS)}")
+    for name in ("ticket", "parent_id", "deliverable", "acceptance"):
+        value = getattr(args, name, None)
+        if not value or not str(value).strip():
+            raise SystemExit(f"error: --{name.replace('_', '-')} must be "
+                             "non-empty")
+    lines = [
+        f"[{args.ticket}] [Assignee: {args.assignee or '<assignee>'}]",
+        "- Attempt: v1",
+        f"- Parent: {args.parent_id}",
+        f"- Kind: {args.kind}",
+        f"- Deliverable: {args.deliverable}",
+        f"- Acceptance Check: {args.acceptance}",
+        f"- Instructions: reference only — see parent ticket "
+        f"{args.parent_id}; no instructions re-quoted.",
+    ]
+    skeleton = "\n".join(lines)
+    if len(skeleton) > TICKET_NEW_MAX_CHARS:
+        raise SystemExit(
+            f"error: ticket new skeleton is {len(skeleton)} chars "
+            f"(> {TICKET_NEW_MAX_CHARS}) — shorten the deliverable path "
+            "or acceptance command")
+    print(skeleton)
+
+
 def cmd_migrate(args):
     applied = migrate(_resolve_db(args))
     print(f"migrated: {applied}" if applied else "already up to date")
@@ -186,6 +432,363 @@ def _instructions_conflict(stored_text, stored_hash, state):
 
 
 
+# Schema v12 structure fields (CLI flags only; --ticket-json stays
+# flat-string-only, so these never come from JSON).
+STRUCTURE_KINDS = ("task", "parent", "instance", "qa", "publish", "standing")
+
+
+def _structure_values(args):
+    """Validated v12 add-ticket fields, explicit flags only.
+
+    Returns {column: value} for flags given (None = not given, so a
+    re-register keeps the existing value). depends_on must be a JSON
+    array of non-empty ticket id strings; stored canonically as JSON.
+    Validation raises before any write."""
+    values = {}
+    if getattr(args, "parent_id", None) is not None:
+        values["parent_id"] = args.parent_id
+    if getattr(args, "kind", None) is not None:
+        if args.kind not in STRUCTURE_KINDS:
+            raise SystemExit(f"error: --kind {args.kind!r} — expected one of "
+                             f"{', '.join(STRUCTURE_KINDS)}")
+        values["kind"] = args.kind
+    if getattr(args, "depends_on", None) is not None:
+        try:
+            parsed = json.loads(args.depends_on)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"error: --depends-on: invalid JSON array: {exc} "
+                             "(expected e.g. '[\"T-A\"]')")
+        if not isinstance(parsed, list) or any(
+                not isinstance(item, str) or not item.strip() for item in parsed):
+            raise SystemExit("error: --depends-on: expected a JSON array of "
+                             "non-empty ticket id strings")
+        if len(set(parsed)) != len(parsed):
+            raise SystemExit("error: --depends-on: duplicate ticket ids")
+        values["depends_on"] = json.dumps(parsed)
+    if getattr(args, "deliverable", None) is not None:
+        values["deliverable"] = args.deliverable
+    if getattr(args, "auto_close", None) is not None:
+        if isinstance(args.auto_close, bool) or args.auto_close not in (0, 1):
+            raise SystemExit(f"error: --auto-close {args.auto_close!r} — "
+                             "expected 0 or 1")
+        values["auto_close"] = args.auto_close
+    if getattr(args, "supersedes", None) is not None:
+        values["supersedes"] = args.supersedes
+    if getattr(args, "schedule_routine_id", None) is not None:
+        values["schedule_routine_id"] = args.schedule_routine_id
+    return values
+
+
+# ---------------------------------------------------------------- structure 1B
+# Claim / close / children / rollup enforcement over the v12 storage only
+# (0012_structure.sql, 1A): no schema change, no add-ticket surface change.
+# A child is a direct parent_id link; "derived done" means a terminal
+# status (PASS/FAIL/BLOCKED) whose latest checkpoint stage is "done"
+# (or the child has no checkpoint at all).
+
+def _parse_depends_on(raw, ticket_id):
+    try:
+        parsed = json.loads(raw or "[]")
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"error: {ticket_id}: depends_on is not valid JSON: {exc}")
+    if not isinstance(parsed, list) or any(
+            not isinstance(item, str) or not item.strip() for item in parsed):
+        raise SystemExit(f"error: {ticket_id}: depends_on must be a JSON array "
+                         "of non-empty ticket id strings")
+    return parsed
+
+
+def _dependency_graph(conn, override_ticket=None, override_deps=None):
+    """Adjacency {ticket_id: [depends_on, ...]}.
+
+    ticket_dependency is the source of truth when present (v13);
+    pre-v13 DBs fall back to the depends_on JSON, tolerantly (invalid
+    JSON / non-array / non-string entries contribute no edges)."""
+    graph = {}
+    if _has_table(conn, "ticket_dependency"):
+        for r in conn.execute(
+                "SELECT ticket_id, depends_on FROM ticket_dependency "
+                "ORDER BY ticket_id, depends_on"):
+            graph.setdefault(r["ticket_id"], []).append(r["depends_on"])
+    elif _has_column(conn, "ticket", "depends_on"):
+        for r in conn.execute("SELECT id, depends_on FROM ticket"):
+            try:
+                parsed = json.loads(r["depends_on"] or "[]")
+            except (TypeError, ValueError):
+                parsed = []
+            if isinstance(parsed, list) and all(
+                    isinstance(x, str) and x.strip() for x in parsed):
+                graph[r["id"]] = list(parsed)
+    if override_ticket is not None:
+        graph[override_ticket] = list(override_deps or [])
+    return graph
+
+
+def _find_dependency_cycle(graph, start):
+    """DFS cycle reachable from start; returns the cycle path or None."""
+    stack, on_stack, visited = [], set(), set()
+
+    def visit(node):
+        if node in on_stack:
+            return stack[stack.index(node):] + [node]
+        if node in visited:
+            return None
+        visited.add(node)
+        stack.append(node)
+        on_stack.add(node)
+        for dep in graph.get(node, []):
+            found = visit(dep)
+            if found:
+                return found
+        stack.pop()
+        on_stack.discard(node)
+        return None
+
+    return visit(start)
+
+
+def _validate_dependency_edges(conn, ticket_id, deps):
+    """Reject self-dependency, unknown ids, and cycles (DFS over the
+    table with this ticket's prospective edges). Raises before writes."""
+    if ticket_id in deps:
+        raise SystemExit(
+            f"error: --depends-on cycle: {ticket_id} depends on itself")
+    for dep in deps:
+        if not conn.execute("SELECT 1 FROM ticket WHERE id = ?",
+                            (dep,)).fetchone():
+            raise SystemExit(
+                f"error: --depends-on {dep!r} is not an existing ticket "
+                f"(add-ticket it first)")
+    graph = _dependency_graph(conn, override_ticket=ticket_id,
+                              override_deps=deps)
+    cycle = _find_dependency_cycle(graph, ticket_id)
+    if cycle:
+        raise SystemExit(
+            f"error: --depends-on cycle: {' -> '.join(cycle)}")
+
+
+def _sync_ticket_dependencies(conn, ticket_id, deps):
+    """Replace ticket_dependency rows for one ticket to match deps."""
+    if not _has_table(conn, "ticket_dependency"):
+        return
+    conn.execute("DELETE FROM ticket_dependency WHERE ticket_id = ?",
+                 (ticket_id,))
+    conn.executemany(
+        "INSERT OR IGNORE INTO ticket_dependency (ticket_id, depends_on)"
+        " VALUES (?, ?)", [(ticket_id, d) for d in deps])
+
+
+def _unmet_dependencies(conn, ticket_id):
+    """[(dep_id, status-or-None)] for every dependency not PASS.
+
+    Source of truth is ticket_dependency (v13); PASS is the stored
+    status only — a latest gate APPROVED alone is not PASS. Unknown
+    ids (no ticket row) are unmet."""
+    if _has_table(conn, "ticket_dependency"):
+        deps = [r[0] for r in conn.execute(
+            "SELECT depends_on FROM ticket_dependency "
+            "WHERE ticket_id = ? ORDER BY depends_on", (ticket_id,))]
+    elif _has_column(conn, "ticket", "depends_on"):
+        row = conn.execute("SELECT depends_on FROM ticket WHERE id = ?",
+                           (ticket_id,)).fetchone()
+        if not row:
+            return []
+        try:
+            deps = _parse_depends_on(row["depends_on"], ticket_id)
+        except SystemExit:
+            return []
+    else:
+        return []
+    unmet = []
+    for dep in deps:
+        dep_row = conn.execute("SELECT status FROM ticket WHERE id = ?",
+                               (dep,)).fetchone()
+        if not dep_row or dep_row["status"] != "PASS":
+            unmet.append((dep, dep_row["status"] if dep_row else None))
+    return unmet
+
+
+def _resolve_inspector_id(conn, inspector):
+    """Seat_id for an inspector string, via agent_profile seat_id or
+    display_name; None when unmapped."""
+    if not _has_table(conn, "agent_profile"):
+        return None
+    for clause in ("seat_id = ?", "display_name = ?",
+                   "seat_id = ? COLLATE NOCASE",
+                   "display_name = ? COLLATE NOCASE"):
+        row = conn.execute(
+            f"SELECT seat_id FROM agent_profile WHERE {clause} LIMIT 1",
+            (inspector,)).fetchone()
+        if row:
+            return row["seat_id"]
+    return None
+
+
+def _latest_checkpoint_state(conn, ticket_id):
+    if not _has_table(conn, "checkpoint"):
+        return None
+    row = conn.execute(
+        "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+        "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+    if not row:
+        return None
+    try:
+        state = json.loads(row["state_json"])
+    except (ValueError, TypeError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _inspector_id_nullable(conn):
+    for r in conn.execute("PRAGMA table_info(ticket_gate)"):
+        if r[1] == "inspector_id":
+            return not r[3]
+    return False
+
+
+def _direct_children(conn, parent_id):
+    if not _has_column(conn, "ticket", "parent_id"):
+        return []
+    return conn.execute(
+        "SELECT * FROM ticket WHERE parent_id = ? ORDER BY id",
+        (parent_id,)).fetchall()
+
+
+def _latest_checkpoint_stage(conn, ticket_id):
+    if not _has_table(conn, "checkpoint"):
+        return None
+    row = conn.execute(
+        "SELECT state_json FROM checkpoint WHERE ticket_id = ? "
+        "ORDER BY seq DESC LIMIT 1", (ticket_id,)).fetchone()
+    if not row:
+        return None
+    try:
+        state = json.loads(row[0])
+    except (ValueError, TypeError):
+        return None
+    return state.get("stage") if isinstance(state, dict) else None
+
+
+def _latest_evidence_by_path(conn, ticket_id):
+    """(all evidence rows id-ASC, {path: latest row}) — latest is the
+    highest evidence.id for (ticket_id, path); earlier rows supersede."""
+    rows = conn.execute(
+        "SELECT * FROM evidence WHERE ticket_id = ? ORDER BY id ASC",
+        (ticket_id,)).fetchall() if _has_table(conn, "evidence") else []
+    latest = {}
+    for row in rows:
+        latest[row["path"]] = row
+    return rows, latest
+
+
+def _evidence_rehash_failure(conn, ticket_id):
+    """First latest-per-path evidence re-hash failure as (row, reason),
+    or None when every latest row re-hashes. Superseded rows are never
+    checked, and a failing latest row never falls back to them.
+    Read-only: writes nothing."""
+    _, latest = _latest_evidence_by_path(conn, ticket_id)
+    for row in sorted(latest.values(), key=lambda r: r["id"]):
+        path = Path(row["path"])
+        if not path.is_file():
+            return row, f"{row['path']}: missing file"
+        if row["sha256"] is None:
+            return row, f"{row['path']}: no recorded sha256"
+        try:
+            actual_bytes, actual_sha = path.stat().st_size, _sha256_file(path)
+        except OSError as exc:
+            return row, f"{row['path']}: {exc}"
+        if actual_sha.lower() != str(row["sha256"]).lower():
+            return row, (f"{row['path']}: sha256 mismatch "
+                         f"(recorded {row['sha256']}, computed {actual_sha})")
+        if row["bytes"] is not None and actual_bytes != row["bytes"]:
+            return row, (f"{row['path']}: bytes mismatch "
+                         f"(recorded {row['bytes']}, computed {actual_bytes})")
+    return None
+
+
+def _ticket_auto_close(conn, ticket_id):
+    if not _has_column(conn, "ticket", "auto_close"):
+        return False
+    row = conn.execute("SELECT auto_close FROM ticket WHERE id = ?",
+                       (ticket_id,)).fetchone()
+    return bool(row and row["auto_close"] == 1)
+
+
+def _child_blocker_reason(conn, row):
+    """Why a child blocks its parent's close, or None when it does not."""
+    if row["status"] in ("OPEN", "HOLD"):
+        return row["status"]
+    stage = _latest_checkpoint_stage(conn, row["id"])
+    if stage is not None and stage != "done":
+        return "derived-not-done"
+    return None
+
+
+def _parent_close_blockers(conn, parent_id):
+    out = []
+    for child in _direct_children(conn, parent_id):
+        reason = _child_blocker_reason(conn, child)
+        if reason:
+            out.append({"id": child["id"], "status": child["status"],
+                        "reason": reason})
+    return out
+
+
+def _is_prior_failure(conn, ticket_id):
+    row = conn.execute("SELECT status FROM ticket WHERE id = ?",
+                       (ticket_id,)).fetchone()
+    if not row:
+        return False
+    if row["status"] in ("FAIL", "BLOCKED"):
+        return True
+    gate = conn.execute(
+        "SELECT outcome FROM ticket_gate WHERE ticket_id = ? "
+        "ORDER BY id DESC LIMIT 1", (ticket_id,)).fetchone()
+    return bool(gate and gate["outcome"] in ("REJECTED", "FAIL", "BLOCKED"))
+
+
+def _validate_supersedes(conn, supersedes):
+    """A supersedes link must name an existing prior failure."""
+    if not supersedes:
+        return
+    if not conn.execute("SELECT 1 FROM ticket WHERE id = ?",
+                        (supersedes,)).fetchone():
+        raise SystemExit(f"error: --supersedes {supersedes!r} is not an "
+                         "existing ticket (add-ticket it first)")
+    if not _is_prior_failure(conn, supersedes):
+        raise SystemExit(
+            f"error: --supersedes {supersedes!r} is not a prior failure "
+            "(status must be FAIL/BLOCKED or latest gate REJECTED/FAIL/BLOCKED)")
+
+
+def _child_summary(conn, row):
+    summary = {"id": row["id"], "assignee": row["assignee"],
+               "attempt": row["attempt"], "status": row["status"],
+               "closed_date": row["closed_date"]}
+    if _has_column(conn, "ticket", "parent_id"):
+        summary["parent_id"] = row["parent_id"]
+    if _has_column(conn, "ticket", "kind"):
+        summary["kind"] = row["kind"]
+    if _has_column(conn, "ticket", "supersedes"):
+        summary["supersedes"] = row["supersedes"]
+    if _has_column(conn, "ticket", "depends_on"):
+        try:
+            summary["depends_on"] = json.loads(row["depends_on"] or "[]")
+        except ValueError:
+            summary["depends_on"] = row["depends_on"]
+    stage = _latest_checkpoint_stage(conn, row["id"])
+    summary["latest_checkpoint_stage"] = stage
+    summary["derived_done"] = row["status"] in ("PASS", "FAIL", "BLOCKED") \
+        and (stage is None or stage == "done")
+    summary["blocker"] = _child_blocker_reason(conn, row)
+    if _has_table(conn, "lease"):
+        lease = _active_lease(conn, row["id"])
+        summary["active_lease"] = ({"holder": lease["holder"],
+                                    "fence": _lease_fence(lease)}
+                                   if lease else None)
+    return summary
+
+
 def cmd_add_ticket(args):
     # Single row per ticket id (design §2.1): re-registration updates the
     # attempt progression in place — never a second row, never a duplicate
@@ -227,8 +830,17 @@ def cmd_add_ticket(args):
             instructions.encode("utf-8")).hexdigest()
     else:
         instructions_hash = None
+    structure = _structure_values(args)
+    _deps = None
+    if "depends_on" in structure:
+        try:
+            _deps = json.loads(structure["depends_on"])
+        except (TypeError, ValueError):
+            _deps = None
     with db_conn(_resolve_db(args)) as conn:
         _require_table(conn, "ticket")
+        if _deps is not None and _has_column(conn, "ticket", "depends_on"):
+            _validate_dependency_edges(conn, args.ticket, _deps)
         known = _registered_seat_ids(conn)
         if (not conn.execute("SELECT 1 FROM ticket WHERE id = ?",
                              (args.ticket,)).fetchone()
@@ -247,29 +859,38 @@ def cmd_add_ticket(args):
                 sets.append("original_instructions = ?"); params.append(instructions)
                 sets.append("original_instructions_sha256 = ?")
                 params.append(instructions_hash)
+            # v12 structure: explicit flags only; pre-v12 DBs have no
+            # such columns, so write none and error on none.
+            for column, value in structure.items():
+                if _has_column(conn, "ticket", column):
+                    sets.append(f"{column} = ?"); params.append(value)
             if sets:
                 conn.execute(f"UPDATE ticket SET {', '.join(sets)} WHERE id = ?",
                              (*params, args.ticket))
+                if _deps is not None:
+                    _sync_ticket_dependencies(conn, args.ticket, _deps)
                 conn.commit()
                 print(f"updated ticket {args.ticket} (single row): "
                       f"""{', '.join(f'{s.split(" = ")[0]}={v}' for s, v in zip(sets, params))}""")
             else:
                 print(f"ticket {args.ticket} already exists (single row, unchanged)")
             return
+        columns = ["id", "created_date", "assignee", "attempt", "status"]
+        values = [args.ticket,
+                  args.created_date or today_in(configured_timezone(args)),
+                  args.assignee, args.attempt or "v1", args.status or "OPEN"]
         if instructions is not None:
-            conn.execute(
-                "INSERT INTO ticket (id, created_date, assignee, attempt, status,"
-                " original_instructions, original_instructions_sha256)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (args.ticket, args.created_date or today_in(configured_timezone(args)),
-                 args.assignee, args.attempt or "v1", args.status or "OPEN",
-                 instructions, instructions_hash))
-        else:
-            conn.execute(
-                "INSERT INTO ticket (id, created_date, assignee, attempt, status)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (args.ticket, args.created_date or today_in(configured_timezone(args)),
-                 args.assignee, args.attempt or "v1", args.status or "OPEN"))
+            columns += ["original_instructions", "original_instructions_sha256"]
+            values += [instructions, instructions_hash]
+        # v12 structure: guarded so a pre-v12 DB writes no new columns.
+        for column, value in structure.items():
+            if _has_column(conn, "ticket", column):
+                columns.append(column); values.append(value)
+        conn.execute(
+            f"INSERT INTO ticket ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})", values)
+        if _deps is not None:
+            _sync_ticket_dependencies(conn, args.ticket, _deps)
         conn.commit()
     print(f"added ticket {args.ticket} for {args.assignee}")
 
@@ -291,6 +912,18 @@ def cmd_claim(args):
             conn.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError:
             pass  # already inside a transaction
+        cycle = _find_dependency_cycle(_dependency_graph(conn), args.ticket)
+        if cycle:
+            conn.rollback()
+            raise SystemExit(
+                f"error: {args.ticket} dependency cycle: "
+                + " -> ".join(cycle))
+        unmet = _unmet_dependencies(conn, args.ticket)
+        if unmet:
+            conn.rollback()
+            raise SystemExit(
+                f"error: {args.ticket} blocked by depends_on not PASS: "
+                + ", ".join(f"{dep}={status or 'missing'}" for dep, status in unmet))
         cur = _active_lease(conn, args.ticket)
         if cur and datetime.fromisoformat(cur["expires_at"]) > at and cur["holder"] != holder:
             conn.rollback()
@@ -444,11 +1077,13 @@ def cmd_close(args):
         if override != bool(override_verbatim):
             raise SystemExit("error: --override and --override-verbatim are required together "
                              "(verbatim text is the audit trail)")
-        if args.outcome == "PASS" and last_gate["outcome"] in ("REJECTED", "BLOCKED") and not override:
+        if args.outcome == "PASS" and last_gate["outcome"] != "APPROVED" \
+                and not (override and last_gate["outcome"] in ("REJECTED", "BLOCKED")):
             raise SystemExit(
                 f"error: latest gate for {args.ticket} is {last_gate['outcome']} — "
-                "close --outcome PASS requires a newer approving gate, or "
-                "--override with --override-verbatim")
+                "close --outcome PASS requires latest gate APPROVED, or "
+                "--override with --override-verbatim for REJECTED/BLOCKED only")
+        _supplied_state = not (bool(args.state_file) == bool(args.state_json))
         if bool(args.state_file) == bool(args.state_json):
             state = {"stage": "done", "outcome": args.outcome, "holder": args.holder}
         else:
@@ -458,6 +1093,19 @@ def cmd_close(args):
                 state = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise SystemExit(f"error: state is not JSON: {exc}")
+        # Stage-done honesty: the checkpoint being closed on must already
+        # be done — prior latest checkpoint or a caller-supplied state
+        # with stage done. --override bypasses REJECTED/BLOCKED gates
+        # only, never this requirement.
+        _prior_state = _latest_checkpoint_state(conn, args.ticket)
+        if not ((_supplied_state and isinstance(state, dict)
+                 and state.get("stage") == "done")
+                or isinstance(_prior_state, dict)
+                and _prior_state.get("stage") == "done"):
+            raise SystemExit(
+                f"error: latest checkpoint for {args.ticket} is not stage "
+                "done — checkpoint stage done before close (--override "
+                "never bypasses the stage-done requirement)")
         # Carry forward durable fields from the latest checkpoint so the
         # final 'done' state does not erase them (acceptance in particular:
         # build_verify reads the latest checkpoint only). Caller-supplied
@@ -478,6 +1126,36 @@ def cmd_close(args):
                              "must_remain_unchanged"):
                     if _key in _prior_state and _key not in state:
                         state[_key] = _prior_state[_key]
+        # Parent close (1B): blocked while any direct child is OPEN/HOLD
+        # or derived-not-done, unless a force-orphan exception is given
+        # verbatim (--force-orphan + --force-orphan-verbatim, or both in
+        # the closing state) and recorded in this closing checkpoint.
+        blockers = _parent_close_blockers(conn, args.ticket)
+        _force_orphan = bool(getattr(args, "force_orphan", False)) \
+            or state.get("force_orphan") is True
+        _force_verbatim = ((getattr(args, "force_orphan_verbatim", None) or "")
+                           or (state.get("force_orphan_verbatim") or ""))
+        if not isinstance(_force_verbatim, str):
+            _force_verbatim = ""
+        _force_verbatim = _force_verbatim.strip()
+        if blockers and not (_force_orphan and _force_verbatim):
+            raise SystemExit(
+                f"error: {args.ticket} has unfinished children: "
+                + ", ".join(f"{b['id']}={b['reason']}" for b in blockers)
+                + " — close children first, or pass --force-orphan with "
+                  "--force-orphan-verbatim (recorded in the closing checkpoint)")
+        if _force_orphan and _force_verbatim:
+            state["force_orphan"] = True
+            state["force_orphan_verbatim"] = _force_verbatim
+            state["force_orphan_children"] = [b["id"] for b in blockers]
+        # auto_close (2C): same latest-per-path rehash guard, before any
+        # write — failure leaves checkpoint, status and lease untouched.
+        if _ticket_auto_close(conn, args.ticket):
+            _bad = _evidence_rehash_failure(conn, args.ticket)
+            if _bad:
+                raise SystemExit(
+                    f"error: auto_close rehash failed for {args.ticket}: "
+                    f"evidence:{_bad[0]['id']} {_bad[1]} — close aborted")
         state["stage"] = "done"
         state["outcome"] = args.outcome
         if override:
@@ -993,11 +1671,19 @@ def build_packet(conn, ticket_id, *, max_chars=PACKET_DEFAULT_MAX_CHARS,
                 "outcome": r["outcome"], "at": r["at"],
                 "verbatim": r["verbatim"],
                 "decision_md_anchor": r["decision_md_anchor"],
-                "fence": int(r["fence"]) if "fence" in r.keys() else 0})
+                "fence": int(r["fence"]) if "fence" in r.keys() else 0,
+                "inspector_id": r["inspector_id"]
+                if "inspector_id" in r.keys() else None})
     named_gate = ticket.get("gate") or "NONE"
     if named_gate in ("", "NONE"):
         named_gate = gates[-1]["gate"] if gates else None
     packet = {
+        # 2A shared helper: three separate status dimensions (stored,
+        # derived, named gate + latest gate outcome).
+        "derived_status": derived_status(conn, ticket_id),
+        "status_dimensions": status_dimensions(conn, ticket_id),
+        "stored_status": ticket.get("status"),
+        "latest_gate_outcome": gates[-1]["outcome"] if gates else None,
         "ticket": ticket_id,
         "assignee": ticket.get("assignee"),
         "attempt": ticket.get("attempt"),
@@ -1048,10 +1734,23 @@ def build_packet(conn, ticket_id, *, max_chars=PACKET_DEFAULT_MAX_CHARS,
             packet["gates"].pop()
             packet["gates_truncated"] = True
             packet["truncated"] = True
+        elif "status_dimensions" in packet:
+            # Fixed 2A dimensions are derivable from stored/lease/gate
+            # rows; drop the bundle (derived_status stays) when tight.
+            del packet["status_dimensions"]
+            packet["truncated"] = True
         elif len(packet["next_commands"]) > 1:
             # Keep claim + checkpoint (the essentials) until only claim
             # remains; drop verify/evidence first.
             packet["next_commands"].pop()
+            packet["truncated"] = True
+        elif packet.get("latest_checkpoint") and packet["latest_checkpoint"].get("state"):
+            packet["latest_checkpoint"]["state"] = {}
+            packet["latest_checkpoint"]["state_truncated"] = True
+            packet["truncated"] = True
+        elif packet["instructions"].get("excerpt"):
+            packet["instructions"]["excerpt"] = ""
+            packet["instructions"]["truncated"] = True
             packet["truncated"] = True
         else:
             break
@@ -1068,6 +1767,10 @@ def _render_packet_text(packet):
         f"assignee: {packet['assignee']}",
         f"attempt: {packet['attempt']}  status: {packet['status']}  "
         f"policy: {packet['policy']}  named_gate: {packet['named_gate']}",
+        f"stored_status: {packet.get('stored_status')}  "
+        f"derived_status: {packet.get('derived_status')}  "
+        f"named_gate: {packet['named_gate']}  "
+        f"latest_gate_outcome: {packet.get('latest_gate_outcome') or 'none'}",
         f"db: {packet['db']}  cli: {packet['cli']}",
     ]
     ins = packet["instructions"]
@@ -1265,7 +1968,14 @@ def build_verify(conn, ticket_id, *, run_checks=False,
                 checks.append(_ev)
             else:
                 checks.append(_verify_check("evidence", False, "no evidence recorded"))
+        _latest_ids = {r["path"]: r["id"] for r in rows}
         for r in rows:
+            if r["id"] != _latest_ids[r["path"]]:
+                _sup = _verify_check(f"evidence:{r['id']}", True)
+                _sup["detail"] = (f"superseded by evidence:"
+                                  f"{_latest_ids[r['path']]}")
+                checks.append(_sup)
+                continue
             path = Path(r["path"])
             if not path.is_file():
                 checks.append(_verify_check(
@@ -1557,6 +2267,138 @@ def cmd_ticket_checkpoints(args):
 
 
 
+def cmd_ticket_children(args):
+    """Read-only: direct children (parent_id) of a ticket, by id."""
+    conn = _ro_conn(_resolve_db(args))
+    try:
+        _require_table(conn, "ticket")
+        _require_ticket(conn, args.ticket)
+        children = [_child_summary(conn, r)
+                    for r in _direct_children(conn, args.ticket)]
+    finally:
+        conn.close()
+    if getattr(args, "json", False):
+        print(json.dumps({"ticket": args.ticket, "children": children},
+                         ensure_ascii=False, indent=2))
+    else:
+        for c in children:
+            print(f"{c['id']} status={c['status']} kind={c.get('kind')} "
+                  f"derived_done={c['derived_done']} blocker={c['blocker']}")
+        if not children:
+            print("no children")
+
+
+def cmd_parent_rollup(args):
+    """Read-only derived status of a parent from its direct children."""
+    conn = _ro_conn(_resolve_db(args))
+    try:
+        _require_table(conn, "ticket")
+        _require_ticket(conn, args.ticket)
+        parent = conn.execute("SELECT * FROM ticket WHERE id = ?",
+                              (args.ticket,)).fetchone()
+        parent_kind = parent["kind"] if _has_column(conn, "ticket", "kind") else None
+        children = [_child_summary(conn, r)
+                    for r in _direct_children(conn, args.ticket)]
+    finally:
+        conn.close()
+    by_status = {}
+    for c in children:
+        by_status[c["status"]] = by_status.get(c["status"], 0) + 1
+    done = sum(1 for c in children if c["derived_done"])
+    blockers = [{"id": c["id"], "status": c["status"], "reason": c["blocker"]}
+                for c in children if c["blocker"]]
+    out = {"ticket": args.ticket, "parent": {"id": parent["id"],
+            "status": parent["status"], "kind": parent_kind},
+           "total": len(children), "open": by_status.get("OPEN", 0),
+           "done": done, "not_done": len(children) - done,
+           "by_status": by_status, "blockers": blockers,
+           "derived_status": "empty" if not children else
+                             ("done" if not blockers else "not-done"),
+           "can_close": not blockers, "children": children}
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"rollup {args.ticket}: total={out['total']} open={out['open']} "
+              f"done={out['done']} derived_status={out['derived_status']} "
+              f"can_close={out['can_close']}")
+        for b in blockers:
+            print(f"  blocker {b['id']} status={b['status']} reason={b['reason']}")
+
+
+def cmd_ticket_retry(args):
+    """Create a retry ticket superseding a prior failure (attempt advanced)."""
+    with db_conn(_resolve_db(args)) as conn:
+        _require_table(conn, "ticket")
+        _validate_supersedes(conn, args.supersedes)
+        prior = conn.execute("SELECT attempt FROM ticket WHERE id = ?",
+                             (args.supersedes,)).fetchone()
+    attempt = getattr(args, "attempt", None)
+    if not attempt:
+        attempt = {"v1": "v2", "v2": "v3", "v3": "v4"}.get(
+            prior["attempt"] if prior else None, prior["attempt"] if prior else "v1")
+    ns = SimpleNamespace(
+        ticket=args.ticket, assignee=args.assignee, attempt=attempt,
+        status=None, created_date=None, instructions=getattr(args, "instructions", None),
+        instructions_file=getattr(args, "instructions_file", None),
+        parent_id=getattr(args, "parent_id", None), kind=getattr(args, "kind", None),
+        depends_on=getattr(args, "depends_on", None),
+        deliverable=getattr(args, "deliverable", None),
+        auto_close=getattr(args, "auto_close", None),
+        supersedes=args.supersedes,
+        schedule_routine_id=getattr(args, "schedule_routine_id", None),
+        ticket_json=None, db=getattr(args, "db", None),
+        home=getattr(args, "home", None))
+    cmd_add_ticket(ns)
+    print(f"retry {args.ticket} supersedes {args.supersedes} "
+          f"(prior failure linked, attempt {attempt})")
+
+
+def cmd_ticket_cancel(args):
+    """Standing parent cancel: close+release every OPEN child first, then
+    record the parent gate. The parent itself stays OPEN and leased."""
+    args.holder = _resolve_holder(args)
+    at = parse_at(args.at, tz=configured_timezone(args)) if args.at else now_utc_dt()
+    outcome = getattr(args, "outcome", None) or "BLOCKED"
+    with db_conn(_resolve_db(args)) as conn:
+        _require_ticket(conn, args.ticket)
+        _require_table(conn, "lease")
+        row = conn.execute("SELECT * FROM ticket WHERE id = ?",
+                           (args.ticket,)).fetchone()
+        if _has_column(conn, "ticket", "kind") and row["kind"] != "standing":
+            raise SystemExit(
+                f"error: {args.ticket} kind={row['kind']!r} — cancel is for "
+                "standing parents only")
+        cur = _active_lease(conn, args.ticket)
+        if not cur or cur["holder"] != args.holder:
+            raise SystemExit(f"error: {args.ticket} not leased by {args.holder}")
+        if datetime.fromisoformat(cur["expires_at"]) <= at:
+            raise SystemExit(f"error: lease for {args.ticket} expired at {cur['expires_at']}")
+        fence = _lease_fence(cur) if _has_column(conn, "lease", "fence") else None
+        closed = []
+        for child in _direct_children(conn, args.ticket):
+            if child["status"] != "OPEN":
+                continue
+            lease = _active_lease(conn, child["id"])
+            if lease:
+                conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                             (_fmt_iso(at), lease["id"]))
+            conn.execute(
+                "UPDATE ticket SET status = ?, closed_date = ? WHERE id = ?",
+                (outcome, fmt_in(at, configured_timezone(args))[:10], child["id"]))
+            closed.append(child["id"])
+        conn.commit()
+    gate_ns = SimpleNamespace(
+        ticket=args.ticket, gate=getattr(args, "gate", None) or "LEAD",
+        inspector=getattr(args, "inspector", None), outcome=outcome,
+        at=getattr(args, "at", None), verbatim=getattr(args, "verbatim", None),
+        decision_md_anchor=None, fence=fence, db=getattr(args, "db", None),
+        home=getattr(args, "home", None))
+    cmd_gate(gate_ns)
+    print(f"cancelled standing parent {args.ticket}: closed/released "
+          f"{len(closed)} open instance(s) "
+          f"({', '.join(closed) or 'none'}), then parent gate {outcome}")
+
+
 def cmd_evidence_add(args):
     # bytes/sha256 are computed from the file itself (design §2.4); caller-
     # supplied values, when given, are validated against the computed ones.
@@ -1632,35 +2474,114 @@ def cmd_gate(args):
         # no-lease path are unchanged; the holder may still gate after
         # claiming (inspector-string != lease-holder-string is the rule,
         # not "holder never gates").
-        if _has_table(conn, "lease"):
-            _lease = _active_lease(conn, args.ticket)
-            if _lease and args.outcome == "APPROVED" and args.gate in ("HUMAN", "REVIEWER", "LEAD"):
-                if not inspector_explicit:
+        _lease = _active_lease(conn, args.ticket) \
+            if _has_table(conn, "lease") else None
+        _kind_row = conn.execute("SELECT kind FROM ticket WHERE id = ?",
+                                 (args.ticket,)).fetchone() \
+            if _has_column(conn, "ticket", "kind") else None
+        _kind = _kind_row["kind"] if _kind_row else None
+        has_iid = _has_column(conn, "ticket_gate", "inspector_id")
+        inspector_id = _resolve_inspector_id(conn, inspector) if has_iid else None
+        _self_gate = bool(getattr(args, "self_gate", False))
+        _holder_id = _resolve_inspector_id(conn, _lease["holder"]) \
+            if _lease else None
+        _is_self = bool(_lease and (inspector.strip() == _lease["holder"].strip()
+                                    or (inspector_id and _holder_id
+                                        and inspector_id == _holder_id)))
+        if _lease and _kind == "instance" and args.gate == "LEAD" \
+                and _is_self and not _self_gate:
+            raise SystemExit(
+                f"error: instance LEAD self-gate for {args.ticket} requires "
+                "explicit --self-gate")
+        if _lease and args.outcome == "APPROVED" and args.gate in ("HUMAN", "REVIEWER", "LEAD"):
+            _instance_self = (_kind == "instance" and args.gate == "LEAD"
+                              and _self_gate)
+            if not inspector_explicit:
+                raise SystemExit(
+                    f"error: {args.gate} APPROVED for {args.ticket} with an active "
+                    f"lease requires an explicit --inspector (a recorded claim, "
+                    "not authentication) distinct from claim holder "
+                    f"{_lease['holder']!r} — the default inspector does not count")
+            if _is_self and not _instance_self:
+                raise SystemExit(f"error: {args.gate} inspector {inspector!r} is the "
+                                 f"claim holder for {args.ticket} — inspector must differ from holder")
+            # Mapped / evidence honesty applies once seats are registered;
+            # legacy unregistered flows keep the name-only rule.
+            if _has_table(conn, "agent_profile") and conn.execute(
+                    "SELECT 1 FROM agent_profile LIMIT 1").fetchone():
+                if inspector_id is None:
                     raise SystemExit(
-                        f"error: {args.gate} APPROVED for {args.ticket} with an active "
-                        f"lease requires an explicit --inspector (a recorded claim, "
-                        "not authentication) distinct from claim holder "
-                        f"{_lease['holder']!r} — the default inspector does not count")
-                if _lease["holder"].strip() == inspector.strip():
-                    raise SystemExit(f"error: {args.gate} inspector {inspector!r} is the "
-                                     f"claim holder for {args.ticket} — inspector must differ from holder")
-        if _has_column(conn, "ticket_gate", "fence"):
+                        f"error: {args.gate} APPROVED inspector {inspector!r} is not "
+                        "mapped to agent_profile (seat_id or display_name) for "
+                        f"{args.ticket}")
+                if _has_table(conn, "evidence") and not conn.execute(
+                        "SELECT 1 FROM evidence WHERE ticket_id = ? LIMIT 1",
+                        (args.ticket,)).fetchone():
+                    _latest = _latest_checkpoint_state(conn, args.ticket)
+                    if not (_latest and _latest.get("policy") == "light"):
+                        raise SystemExit(
+                            f"error: {args.gate} APPROVED for {args.ticket} requires "
+                            "at least one evidence row (explicit light-policy "
+                            "latest checkpoint is evidence-optional)")
+        _iid_value = inspector_id if _inspector_id_nullable(conn) \
+            else (inspector_id or "")
+        _at = _fmt_iso(parse_at(args.at, tz=configured_timezone(args))) \
+            if args.at else now_sgt()
+        # auto_close (2C): an APPROVED gate re-hashes every latest-per-path
+        # evidence file BEFORE any gate insert, in the same transaction
+        # as the gate. A failure raises here — no gate row, ticket open.
+        _auto_close = _ticket_auto_close(conn, args.ticket)
+        _stage_done = _latest_checkpoint_stage(conn, args.ticket) == "done"
+        if _auto_close and args.outcome == "APPROVED":
+            _bad = _evidence_rehash_failure(conn, args.ticket)
+            if _bad:
+                raise SystemExit(
+                    f"error: auto_close rehash failed for {args.ticket}: "
+                    f"evidence:{_bad[0]['id']} {_bad[1]} — no gate recorded")
+        if _has_column(conn, "ticket_gate", "fence") and has_iid:
+            conn.execute(
+                "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
+                " decision_md_anchor, fence, inspector_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.gate, inspector, args.outcome, _at,
+                 args.verbatim, args.decision_md_anchor, fence, _iid_value))
+        elif _has_column(conn, "ticket_gate", "fence"):
             conn.execute(
                 "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
                 " decision_md_anchor, fence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (args.ticket, args.gate, inspector, args.outcome,
-                 _fmt_iso(parse_at(args.at, tz=configured_timezone(args))) if args.at else now_sgt(),
+                (args.ticket, args.gate, inspector, args.outcome, _at,
                  args.verbatim, args.decision_md_anchor, fence))
+        elif has_iid:
+            conn.execute(
+                "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
+                " decision_md_anchor, inspector_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (args.ticket, args.gate, inspector, args.outcome, _at,
+                 args.verbatim, args.decision_md_anchor, _iid_value))
         else:
             conn.execute(
                 "INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at, verbatim,"
                 " decision_md_anchor) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (args.ticket, args.gate, inspector, args.outcome,
-                 _fmt_iso(parse_at(args.at, tz=configured_timezone(args))) if args.at else now_sgt(),
+                (args.ticket, args.gate, inspector, args.outcome, _at,
                  args.verbatim, args.decision_md_anchor))
+        # auto_close: stage done + rehash passed (checked above) closes
+        # in this same transaction; stage not done records the gate and
+        # stays open — not an error. auto_close=0 is untouched.
+        _auto_closed = False
+        if _auto_close and args.outcome == "APPROVED" and _stage_done:
+            conn.execute(
+                "UPDATE ticket SET status = 'PASS', gate = ?, "
+                "closed_date = ? WHERE id = ?",
+                (args.gate,
+                 fmt_in(datetime.fromisoformat(_at),
+                        configured_timezone(args))[:10], args.ticket))
+            if _lease:
+                conn.execute("UPDATE lease SET released_at = ? WHERE id = ?",
+                             (_at, _lease["id"]))
+            _auto_closed = True
         conn.commit()
     print(f"gate {args.outcome} recorded for {args.ticket} "
-          f"(gate={args.gate} inspector={inspector} fence={fence})")
+          f"(gate={args.gate} inspector={inspector} fence={fence})"
+          + (" auto-closed" if _auto_closed else ""))
 
 
 

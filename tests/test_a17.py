@@ -81,6 +81,13 @@ class A17Tests(unittest.TestCase):
 
     def test_item1_holder_human_approved_other_explicit_passes(self):
         f = self._claim()
+        run_cli("agent", "add", "--seat-id", "albert",
+                "--display-name", "Albert", db=self.db)
+        ev = self.dir / "albert-ev.txt"
+        ev.write_text("evidence", encoding="utf-8")
+        self.assertEqual(run_cli("evidence", "add", "--ticket", "T-A17",
+                                 "--path", str(ev), "--kind", "report",
+                                 "--fence", str(f), db=self.db).returncode, 0)
         res = run_cli("gate", "--ticket", "T-A17", "--gate", "HUMAN",
                       "--inspector", "Albert", "--outcome", "APPROVED",
                       "--fence", str(f), db=self.db)
@@ -104,7 +111,7 @@ class A17Tests(unittest.TestCase):
     # --- Items 3+4: close gate outcome + state carry-forward ----------
     def _gated(self, outcome):
         f = self._claim()
-        state = {"stage": "next gated step", "must_remain_unchanged": ["none"],
+        state = {"stage": "done", "next_step": "done", "must_remain_unchanged": ["none"],
                  "acceptance_check": "echo ok", "policy": "standard",
                  "policy_reason": "precise", "inputs": ["in.txt"],
                  "outputs_so_far": [{"path": "out.txt", "status": "done"}],
@@ -200,6 +207,10 @@ class A17Tests(unittest.TestCase):
         conn.execute("INSERT INTO ticket_gate (ticket_id, gate, inspector, outcome, at)"
                      " VALUES ('T-A17', 'REVIEWER', 'reviewer', 'APPROVED',"
                      " '2026-01-01T00:00:00+00:00')")
+        conn.execute("INSERT INTO checkpoint (ticket_id, holder, seq, state_json,"
+                     " state_sha256, created_at, fence) VALUES"
+                     " ('T-A17', 'alice', 2, '{\"stage\": \"done\"}', '" + 'x' * 64 + "',"
+                     " '2026-01-01T00:00:00+00:00', 1)")
         conn.commit(); conn.close()
         res = run_cli("close", "--ticket", "T-A17", "--holder", "alice",
                       "--outcome", "PASS", "--fence", str(f), db=self.db)

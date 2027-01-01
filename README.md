@@ -4,7 +4,7 @@
 
 CI runs the test suite on Python 3.10, 3.11, 3.12, and 3.13.
 
-> **Status: alpha, version `0.1.0a21`. Community-supported. No support
+> **Status: alpha, version `0.1.0a22`. Community-supported. No support
 > commitment and no SLA.** Expect rough edges and breaking changes between
 > alpha releases. Issues and pull requests are welcome; response times are
 > best-effort.
@@ -64,6 +64,11 @@ that core, not in any one harness.
   command-line tool is not required.
 - `status` reports the resolved DB path, `user_version`, and row
   counts. `verify` re-checks the ledger read-only (see below).
+  The current schema version is 13: migration v12 added the ticket
+  structure fields (`parent_id`, `kind`, `depends_on`, `deliverable`,
+  `auto_close`, `supersedes`, `schedule_routine_id`) and
+  `ticket_gate.inspector_id`; migration v13 added the relational
+  `ticket_dependency` table and made `inspector_id` nullable.
 
 ### Parent and child tickets
 
@@ -79,6 +84,27 @@ and gated.
   and checkpointed by exactly one worker.
 - The parent closes at the final human gate, only once every child has
   been checked from disk — evidence re-hashed, not taken on trust.
+  Closing a parent with unfinished children needs an explicit
+  `--force-orphan` with a recorded `--force-orphan-verbatim`.
+
+Ticket structure (schema v12, dependency table in v13) is stored on
+the ticket row itself. `add-ticket` accepts `--parent-id`, `--kind`
+(`task`, `parent`, `instance`, `qa`, `publish`, `standing`; default
+`task`), `--depends-on` (a JSON array of ticket ids), `--deliverable`,
+`--auto-close` (0/1), `--supersedes` (one predecessor ticket id), and
+`--schedule-routine-id`. `ticket.depends_on` is mirrored in the
+relational `ticket_dependency` table, which claim reads as the source
+of truth: claim is blocked until every dependency is `PASS` (unknown
+ids also block), and a dependency cycle is a dispatch error, not a
+claimable ticket. `ticket children` and `ticket rollup` (alias:
+`parent rollup`) report a parent's direct children read-only;
+`ticket retry` creates a retry ticket superseding a prior failure;
+`ticket cancel` closes or releases the open children of a standing
+parent, then records the parent gate. With `auto_close` set, an
+`APPROVED` gate on a ticket whose latest checkpoint stage is `done`
+re-hashes the latest evidence per path and closes the ticket in the
+same transaction — the close is still gate-before-close, never
+automatic on checkpoint alone.
 
 Depth: [`docs/parent-tickets.md`](docs/parent-tickets.md).
 
@@ -167,6 +193,60 @@ fence and an unexpired lease, not the holder. `close` is atomic — final
 release in one transaction — and requires an unexpired holder lease,
 at least one prior checkpoint, and at least one gate row. A worker
 never records its own acceptance gate and stops at the named gate.
+
+Gate honesty, in detail:
+
+- The `--inspector` value is a recorded claim, not authentication —
+  the same trust boundary as `holder` (see "Security boundary").
+  The single exception is an `instance` ticket's LEAD gate: the
+  holder may inspect it only with an explicit `--self-gate`, which
+  is recorded with the gate.
+- `ticket_gate.inspector_id` (schema v12) is additive and
+  unpopulated by the current `gate` command, so the `inspector`
+  name stays the authority. Migration v13 made the column nullable
+  and converted legacy empty strings to `NULL`; non-empty values
+  are preserved as-is, and legacy rows are not backfilled or
+  reinterpreted.
+
+### Status dimensions
+
+A ticket's state is three separate dimensions, never merged into
+one field:
+
+1. **Stored status** — the `ticket.status` column as written.
+2. **Derived status** — computed from the lease, the latest
+   checkpoint, and gate rows only: `CLAIMED` when an unexpired
+   active lease exists, regardless of stage; `REVIEW` when no
+   active lease exists and the latest checkpoint stage is `done`
+   or a handover and no `APPROVED` gate row exists; otherwise
+   `OPEN`.
+3. **Named gate plus latest gate outcome** — the ticket's named
+   gate and the most recent `ticket_gate` outcome (or none).
+
+`packet --ticket <id> [--json]` reports all three dimensions, and
+`profile show` reports them per ticket (or for one ticket with
+`--ticket <id>`). A derived status of `REVIEW` means work is
+recorded as done but not yet gated — it is not an approval.
+
+### Profile and ticket skeletons
+
+`kranial profile show` is a read-only aggregation of version,
+schema version, safe config values, registered agents, the
+resolved gatekeeper (name and source), and the status dimensions
+above. It opens the DB read-only and writes nothing. Secret
+handling is by presence only: secret-bearing config keys are
+listed by key name, and no environment variable or secret value
+is ever printed. Signing is reference-only — no signing key is
+stored in the DB or config; evidence identity is the SHA-256 of
+the file bytes, computed by the CLI. It is built for one laptop:
+one local database, one trusted set of people running it.
+
+`kranial ticket new --ticket <id> --parent-id <id> --kind <kind>
+--deliverable <path> --acceptance <command>` emits a reference-only
+skeleton of at most 800 characters — parent, kind, deliverable,
+and acceptance command. It writes no DB row, accepts no
+instructions, and re-quotes none: the parent ticket stays the
+source of the original request.
 
 ### MCP: seven typed tools
 
@@ -346,8 +426,8 @@ Prerequisites: **Python 3.10+** (CI-tested on 3.10, 3.11, 3.12, and
 ```sh
 python -m venv .venv && source .venv/bin/activate   # PowerShell: .venv\Scripts\Activate.ps1
 # fish: python -m venv .venv && source .venv/bin/activate.fish
-pip install --pre kranial          # or pin: pip install "kranial==0.1.0a21"
-kranial --version                  # prints 0.1.0a21, exit 0
+pip install --pre kranial          # or pin: pip install "kranial==0.1.0a22"
+kranial --version                  # prints 0.1.0a22, exit 0
 kranial --help
 ```
 
@@ -379,7 +459,7 @@ fails, fix that step before continuing — do not skip ahead.
 1. **Install.** Install the CLI from PyPI (alpha):
 
    ```sh
-   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a21"
+   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a22"
    kranial --version
    kranial --help
    ```
@@ -549,6 +629,11 @@ and [`kranial/ROLES.md`](kranial/ROLES.md).
 - Gates in order (REVIEWER, then LEAD / HUMAN), atomic `close`,
   parent/child tickets, `add-ticket` with verbatim original
   instructions, `sweep` for expired leases.
+- Ticket structure on schema v13: parent/kind/`depends_on`/
+  deliverable/`auto_close`/`supersedes`/schedule, claim blocked
+  until dependencies are `PASS`, dependency-cycle check,
+  `ticket children` / `rollup` / `retry` / `cancel`, and
+  `profile show` / `ticket new` (read-only, reference-only).
 - Seven MCP typed tools over stdio; OpenCode adapter with pre-tool
   check (fail-closed mutations, fail-open reads) and shell wrapper.
 - `kranial poll` — code-only detection with the kind/action executor

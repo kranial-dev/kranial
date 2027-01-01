@@ -306,8 +306,8 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(rows["good.txt"], "archive")
         self.assertEqual(rows["clash.txt"], "failed")
 
-    def test_migration_0011_user_version_11(self):
-        self.assertEqual(_query(self.db, "PRAGMA user_version")[0][0], 11)
+    def test_migration_0012_user_version_13(self):
+        self.assertEqual(_query(self.db, "PRAGMA user_version")[0][0], 13)
         tables = {r[0] for r in _query(self.db, "SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn("cleanup_run", tables)
         self.assertIn("cleanup_entry", tables)

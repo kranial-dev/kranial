@@ -261,7 +261,10 @@ def validate_structured_ticket(data, known_assignees=None):
 
 
 
-def lint_ticket_text(text, known_assignees=None):
+TICKET_KINDS = ("task", "parent", "instance", "qa", "publish", "standing")
+
+
+def lint_ticket_text(text, known_assignees=None, known_ticket_ids=None):
     """Lint one atomic ticket (AGENTS.md section 5) for weak orchestrators.
 
     Returns {ok, errors, warnings, fields_found}. Missing or empty labelled
@@ -287,11 +290,60 @@ def lint_ticket_text(text, known_assignees=None):
     errors, found = [], []
     if not TICKET_HEADER_RE.search(text):
         errors.append("missing [T-XXX] ticket header")
+    _kind_m = re.search(r"(?m)^\s*[-*]?\s*Kind:\s*(\S+)", text, re.IGNORECASE)
+    _kind = _kind_m.group(1).strip().strip(",\"'") if _kind_m else None
+    if _kind and _kind.lower() not in TICKET_KINDS:
+        errors.append(f"Kind: {_kind!r} is not a valid kind — expected one of "
+                      f"{', '.join(TICKET_KINDS)}")
     for label, pattern in TICKET_FIELDS:
         if re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE):
             found.append(label)
         else:
             errors.append(f"missing or empty field: {label}")
+    if _kind and _kind.lower() in ("parent", "standing"):
+        # Parent/standing tickets carry no single deliverable or
+        # acceptance command of their own.
+        errors = [e for e in errors if e not in (
+            "missing or empty field: Deliverable",
+            "missing or empty field: Acceptance Check")]
+    if known_ticket_ids is not None:
+        _parent_m = re.search(
+            r"(?im)^\s*[-*]?\s*(?:Parent ticket|Parent-id|Parent)\s*:\s*(\S+)",
+            text)
+        if _parent_m:
+            _parent = _parent_m.group(1).strip().strip(",\"'")
+            if _parent not in known_ticket_ids:
+                errors.append(f"Parent: {_parent!r} is not an existing ticket")
+        _dep_m = re.search(
+            r"(?im)^\s*[-*]?\s*(?:Depends-on|Depends on|depends_on)\s*:\s*(.+)$",
+            text)
+        if _dep_m:
+            _raw = _dep_m.group(1).strip()
+            _deps = []
+            if _raw.startswith("["):
+                try:
+                    _parsed = json.loads(_raw)
+                    if isinstance(_parsed, list):
+                        _deps = [str(x).strip().strip(",\"'")
+                                 for x in _parsed if str(x).strip()]
+                except ValueError:
+                    _deps = []
+            else:
+                _deps = [part.strip().strip(",\"'\"")
+                         for part in re.split(r"[,\s]+", _raw) if part.strip()]
+            for _dep in _deps:
+                if _dep and _dep not in known_ticket_ids:
+                    errors.append(f"Depends-on: {_dep!r} is not an "
+                                  "existing ticket")
+    _seen_secret_keys = set()
+    for _m in re.finditer(
+            r"(?i)\b(api[_-]?key|apikey|access[_-]?key|token|password|"
+            r"passwd|secret|credential)\b\s*[:=]\s*['\"]?\S+", text):
+        _key = _m.group(1).lower()
+        if _key not in _seen_secret_keys:
+            _seen_secret_keys.add(_key)
+            errors.append(f"secret-looking value for {_key!r} — redact the "
+                          "value; secret-looking values are not echoed")
     if known_assignees:
         m = re.search(r"\[Assignee:\s*([^\]]+)\]", text)
         if m and m.group(1).strip() not in known_assignees:
@@ -976,6 +1028,7 @@ def cmd_ticket_lint(args):
     except OSError as exc:
         raise SystemExit(f"error: cannot read ticket file: {exc}")
     known = None
+    known_ticket_ids = None
     explicit = getattr(args, "known_assignees", None)
     if explicit:
         known = [s.strip() for s in explicit.split(",") if s.strip()] or None
@@ -983,11 +1036,17 @@ def cmd_ticket_lint(args):
         try:
             with db_conn(_resolve_db(args)) as conn:
                 known = _registered_seat_ids(conn)
+                if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='ticket'").fetchone():
+                    known_ticket_ids = {r[0] for r in conn.execute(
+                        "SELECT id FROM ticket")}
         except SystemExit:
             raise
         except Exception:
             known = None  # registry unreadable -> skip, never guess
-    result = lint_ticket_text(text, known_assignees=known)
+    result = lint_ticket_text(text, known_assignees=known,
+                              known_ticket_ids=known_ticket_ids)
     result["file"] = args.file
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))

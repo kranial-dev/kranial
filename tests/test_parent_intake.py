@@ -39,7 +39,8 @@ class ParentIntakeTests(unittest.TestCase):
         k.migrate(self.db)
         for seat, role in (("orch-1", "orchestrator-starter"),
                            ("worker-1", "worker"),
-                           ("insp-1", "inspector")):
+                           ("insp-1", "inspector"),
+                           ("HUMAN", "gatekeeper")):
             res = run_cli("agent", "add", "--seat-id", seat, "--role", role,
                           db=self.db)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -156,11 +157,17 @@ class ParentIntakeTests(unittest.TestCase):
         self._add_parent()
         fence = self._claim("T-P-ALPHA")
         self._first_parent_checkpoint("T-P-ALPHA", fence)
+        _ev = self.dir / "parent-ev.txt"
+        _ev.write_text("evidence", encoding="utf-8")
+        self.assertEqual(run_cli("evidence", "add", "--ticket", "T-P-ALPHA",
+                                 "--path", str(_ev), "--kind", "report",
+                                 "--fence", str(fence), db=self.db).returncode, 0)
         res = run_cli("gate", "--ticket", "T-P-ALPHA", "--gate", "HUMAN",
                       "--inspector", "HUMAN", "--outcome", "APPROVED",
                       "--verbatim", "2026-12-31: release approved.",
                       "--fence", str(fence), db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
+        self._checkpoint("T-P-ALPHA", fence, self._state("T-P-ALPHA", "done"))
         res = run_cli("close", "--ticket", "T-P-ALPHA", "--holder", "orch-1",
                       "--outcome", "PASS", "--fence", str(fence), db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)

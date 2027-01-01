@@ -263,7 +263,7 @@ class AdapterTests(unittest.TestCase):
         fence = claim_fence(run_cli(
             "claim", "--ticket", "T-ADP", "--holder", "alice",
             "--ttl-seconds", "3600", db=self.db))
-        state = make_state("T-ADP", "alice", fence)
+        state = make_state("T-ADP", "alice", fence, stage="done")
         res = run_cli("checkpoint", "--ticket", "T-ADP", "--holder", "alice",
                       "--state-json", json.dumps(state), "--require-lease",
                       "--fence", str(fence), "--evidence-file", str(self.ev),

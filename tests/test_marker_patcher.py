@@ -159,7 +159,7 @@ class MarkerTests(unittest.TestCase):
             self.assertTrue({"db_path", "cli_invocation", "holder",
                              "marker_target_path", "marker_version",
                              "marker_hash", "marker_updated_at"} <= cols)
-            self.assertEqual(k.user_version(conn), 11)
+            self.assertEqual(k.user_version(conn), 13)
         # Pre-v9 row shape: insert without the new columns, defaults apply.
         with k.db_conn(self.db) as conn:
             conn.execute("INSERT INTO agent_profile (seat_id, updated_at) VALUES ('legacy', '2026-01-01T00:00:00+08:00')")
