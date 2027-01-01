@@ -35,7 +35,7 @@ from .lifecycle import (
 )
 
 SERVER_NAME = "kranial"
-SERVER_VERSION = "0.1.0a20"
+SERVER_VERSION = "0.1.0a21"
 PROTOCOL_VERSION = "2024-11-05"
 
 _FENCE_RE = re.compile(r"fence=(\d+)")

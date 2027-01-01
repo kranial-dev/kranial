@@ -12,6 +12,7 @@ from .marker_cli import cmd_marker_migrate, cmd_marker_patch, cmd_marker_setup, 
 from .project import cmd_project_env, cmd_project_run, cmd_project_setup
 from .cleanup import cmd_cleanup_execute, cmd_cleanup_preview
 from .mcp_server import cmd_mcp
+from .adapter import cmd_adapter_check, cmd_adapter_wrap
 
 
 
@@ -25,7 +26,36 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a20"
+    return "0.1.0a21"
+
+
+def cmd_poll(args):
+    """Forwarding adapter: delegate to poll.main, preserving exit codes.
+    Global --db wins over poll-level --db; --config db_path is resolved
+    inside poll.main. stdout is poll's single JSON line, unchanged."""
+    from .poll import main as poll_main
+    forwarded = []
+    if getattr(args, "db", None):
+        forwarded += ["--db", args.db]
+    elif getattr(args, "poll_db", None):
+        forwarded += ["--db", args.poll_db]
+    if getattr(args, "config", None):
+        forwarded += ["--config", args.config]
+    if getattr(args, "dry_run", False):
+        forwarded.append("--dry-run")
+    if getattr(args, "now", None):
+        forwarded += ["--now", args.now]
+    if getattr(args, "agents_json", None):
+        forwarded += ["--agents-json", args.agents_json]
+    if getattr(args, "url_file", None):
+        forwarded += ["--url-file", args.url_file]
+    if getattr(args, "token_file", None):
+        forwarded += ["--token-file", args.token_file]
+    if getattr(args, "enablement", None):
+        forwarded += ["--enablement", args.enablement]
+    if getattr(args, "once", False):
+        forwarded.append("--once")
+    raise SystemExit(poll_main(forwarded))
 
 
 def build_parser():
@@ -284,9 +314,39 @@ def build_parser():
     a.add_argument("--batch-steps-json",
                    help="same as --batch-steps-file, inline JSON array")
 
+    a = sub.add_parser("poll", help="deterministic driver poll (single pass; --once is explicit only)")
+    a.set_defaults(fn=cmd_poll)
+    a.add_argument("--db", dest="poll_db", default=None, help="project DB path (global --db wins)")
+    a.add_argument("--config", help="JSON config: base_url, token, db_path")
+    a.add_argument("--dry-run", action="store_true",
+                   help="read DB + --agents-json, print one JSON line, write nothing")
+    a.add_argument("--now", help="ISO timestamp override (tests/dry-run)")
+    a.add_argument("--agents-json", help="file with a JSON list of agent objects")
+    a.add_argument("--url-file", help="file containing base_url (automation/url)")
+    a.add_argument("--token-file", help="file containing Bearer token (automation/token)")
+    a.add_argument("--enablement", help="enablement JSON (department names + enabled flags only)")
+    a.add_argument("--once", action="store_true", help="single pass (only mode)")
+
     a = sub.add_parser("mcp", help="stdio JSON-RPC MCP server (local only, seven tools)")
     a.set_defaults(fn=cmd_mcp)
     a.add_argument("--db"); a.add_argument("--home")
+
+    ad = sub.add_parser("adapter", help="OpenCode adapter: pre-tool check + guarded shell wrap")
+    ad_sub = ad.add_subparsers(dest="adapter_cmd", required=True)
+    a = ad_sub.add_parser("check", help="fail-closed pre-tool check from packet (read-only)")
+    a.set_defaults(fn=cmd_adapter_check)
+    a.add_argument("--ticket", required=True); a.add_argument("--holder", required=True)
+    a.add_argument("--fence", type=int, default=None)
+    a.add_argument("--kind", choices=["mutation", "read", "checkpoint", "gate",
+                                      "close", "evidence", "claim", "heartbeat"],
+                   default="mutation")
+    a.add_argument("--json", action="store_true")
+    a = ad_sub.add_parser("wrap", help="guard + pre-tool check, then run a kranial command")
+    a.set_defaults(fn=cmd_adapter_wrap)
+    a.add_argument("--ticket"); a.add_argument("--holder")
+    a.add_argument("--fence", type=int, default=None)
+    a.add_argument("command", nargs=argparse.REMAINDER,
+                   help="kranial command after --, e.g. -- checkpoint --ticket T-XXX ...")
 
     a = sub.add_parser("packet"); a.set_defaults(fn=cmd_packet)
     a.add_argument("--ticket", required=True)

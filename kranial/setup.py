@@ -222,7 +222,19 @@ def cmd_archive(args):
     if dest.exists() and not args.force:
         raise SystemExit(f"error: archive already exists: {dest} (use --force)")
     dest.mkdir(parents=True, exist_ok=True)
-    with db_conn(db) as conn:
+    backup_path = dest / db.name
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(backup_path) + suffix).unlink(missing_ok=True)
+    # Connection.backup() inside the open source scope, then recompute
+    # every exported fact from the backup file so counts/dump/
+    # ticket_rows describe the archived bytes, not a neighbouring instant.
+    with db_conn(db) as source:
+        dest_conn = sqlite3.connect(str(backup_path))
+        try:
+            source.backup(dest_conn)
+        finally:
+            dest_conn.close()
+    with db_conn(backup_path) as conn:
         counts = _table_counts(conn)
         version = user_version(conn)
         dump = "\n".join(conn.iterdump())
@@ -238,13 +250,16 @@ def cmd_archive(args):
                     ticket_rows[table] = [dict(r) for r in conn.execute(
                         f"SELECT * FROM {table} WHERE {col} = ? ORDER BY rowid",
                         (args.ticket,))]
-    shutil.copyfile(db, dest / db.name)
+    ok, _backup_version = _integrity(backup_path)
+    if not ok:
+        raise SystemExit(
+            f"error: archive integrity_check failed: {backup_path} "
+            "(no manifest written)")
     manifest = {"created_at": now_sgt(), "source_db": str(db), "file": db.name,
-                "bytes": db.stat().st_size, "sha256": _sha256_file(dest / db.name),
+                "bytes": backup_path.stat().st_size,
+                "sha256": _sha256_file(backup_path),
                 "user_version": version, "tables": counts,
                 "ticket": args.ticket}
-    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
-                                        encoding="utf-8")
     (dest / "summary.json").write_text(json.dumps(
         {"user_version": version, "tables": counts, "ticket": args.ticket},
         indent=2) + "\n", encoding="utf-8")
@@ -262,6 +277,9 @@ def cmd_archive(args):
         "  python kranial.py migrate  (only if a newer schema is needed)\n"
         "schema.sql is a full SQL dump; summary.json/manifest.json hold counts.\n",
         encoding="utf-8")
+    # Manifest last: a manifest marks the archive complete.
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                        encoding="utf-8")
     print(f"archived {db} -> {dest} user_version={version} sha256={manifest['sha256']}")
 
 

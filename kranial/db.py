@@ -146,14 +146,35 @@ def _pending_migrations(conn) -> list[int]:
 
 
 def _backup_db(db: Path, backup_dir: Path) -> Path:
+    if not db.exists():
+        raise SystemExit(f"error: db missing: {db} — nothing to back up")
     dest = backup_dir / _stamp()
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(db, dest / db.name)
-    with db_conn(db) as conn:
-        before = user_version(conn)
+    backup_path = dest / db.name
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(backup_path) + suffix).unlink(missing_ok=True)
+    # Connection.backup() while the source stays open: a consistent
+    # snapshot including uncheckpointed WAL frames. Plain sqlite3
+    # destination (no db_conn/WAL) so the backup is a standalone file.
+    with db_conn(db) as source:
+        dest_conn = sqlite3.connect(str(backup_path))
+        try:
+            source.backup(dest_conn)
+        finally:
+            dest_conn.close()
+    # Integrity-check the backup itself before manifesting; take every
+    # manifest fact from the backup file only. No manifest on failure,
+    # so _latest_backup never selects a bad backup.
+    ok, version = _integrity(backup_path)
+    if not ok:
+        raise SystemExit(
+            f"error: backup integrity_check failed: {backup_path} "
+            "(no manifest written)")
     manifest = {"created_at": now_sgt(), "source": str(db), "file": db.name,
-                "bytes": db.stat().st_size, "sha256": _sha256_file(dest / db.name),
-                "user_version_before": before}
+                "bytes": backup_path.stat().st_size,
+                "sha256": _sha256_file(backup_path),
+                "user_version": version,
+                "user_version_before": version}
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
                                         encoding="utf-8")
     return dest
@@ -171,10 +192,42 @@ def _latest_backup(backup_dir: Path):
 
 
 def _restore_backup(backup: Path, db: Path) -> None:
+    source_path = backup / db.name
+    if not source_path.exists():
+        raise SystemExit(f"error: backup file missing: {source_path}")
+    # Pre-verify against the manifest before touching the target.
+    manifest_path = backup / "manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"error: backup manifest unreadable: {manifest_path} ({exc})")
+        if manifest.get("bytes") != source_path.stat().st_size or \
+                manifest.get("sha256") != _sha256_file(source_path):
+            raise SystemExit(
+                f"error: backup manifest mismatch for {source_path} "
+                "(bytes/sha256 differ from backup file)")
     db.parent.mkdir(parents=True, exist_ok=True)
+    # Deletion first: a stale -wal/-shm from the previous DB must not be
+    # replayed onto the restored main file. Precondition: no live
+    # connection holds the target open.
     for suffix in ("-wal", "-shm"):
         Path(str(db) + suffix).unlink(missing_ok=True)
-    shutil.copyfile(backup / db.name, db)
+    wal_path = Path(str(source_path) + "-wal")
+    if wal_path.exists() and wal_path.stat().st_size > 0:
+        # Backup is not standalone (e.g. old code): use backup() so its
+        # own WAL frames are included, not a main-file-only copy.
+        with db_conn(source_path) as source:
+            dest_conn = sqlite3.connect(str(db))
+            try:
+                source.backup(dest_conn)
+            finally:
+                dest_conn.close()
+    else:
+        shutil.copyfile(source_path, db)
+    ok, _version = _integrity(db)
+    if not ok:
+        raise SystemExit(f"error: restored db integrity_check failed: {db}")
 
 
 

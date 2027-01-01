@@ -12,7 +12,17 @@ open, IDLE_POLL_SECONDS when none are. Standing tickets are a
 long-cadence class: excluded from the active count so the poll can idle.
 Quiet hours QUIET_START_HOUR_SGT..QUIET_END_HOUR_SGT (Asia/Singapore,
 computed from UTC): active (OPEN, non-standing) tickets keep
-polling+recovery; standing tickets are log-only.
+polling+recovery; standing tickets are log-only unless
+overnight_approved (which exempts a standing ticket from that
+log-only treatment in quiet hours only; it changes nothing else).
+
+History is a JSON file next to the DB (poll-history.json), written
+atomically (tmp + fsync + os.replace) on non-dry-run passes only;
+corrupt history is renamed aside and the poll starts fresh. One poll
+process at a time (single-writer). Emissions carry an executor
+baseline (checkpoint/heartbeat/expiry/fence/seq); the next poll
+verifies progress against it. Poll emits kind/action only -- an
+orchestrator/harness executes; poll calls no harness APIs.
 
 Detectors: stalled mid-turn, parked-idle, never-claimed, stale waits.
 Safeguards: fresh heartbeat left alone however long; per-ticket TTL
@@ -44,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import urllib.error
@@ -64,6 +75,10 @@ DEFAULT_TICKET_TTL_SECONDS = 900
 PARKED_IDLE_SECONDS = 900
 NEVER_CLAIMED_BUDGET_SECONDS = 1200
 MAX_RESTARTS = 2
+COOLDOWN_SECONDS = 900
+HISTORY_VERSION = 1
+HISTORY_FILENAME = "poll-history.json"
+HISTORY_INTERVENTIONS_PER_TICKET = 20
 
 try:
     SGT = ZoneInfo("Asia/Singapore")
@@ -101,6 +116,10 @@ def _age(now, ts):
     return (now - ts).total_seconds()
 
 
+def _iso(value):
+    return value.isoformat() if isinstance(value, datetime) else None
+
+
 # ---------------------------------------------------------------- snapshots
 
 @dataclass
@@ -121,6 +140,8 @@ class TicketSnapshot:
     instructions: str = ""
     lease: LeaseInfo | None = None
     latest_checkpoint_at: datetime | None = None
+    checkpoint_seq: int | None = None
+    checkpoint_state_sha256: str | None = None
     checkpoint_state: dict = field(default_factory=dict)
     latest_gate: dict | None = None  # {"gate": str, "outcome": str, "at": datetime|None}
 
@@ -164,6 +185,21 @@ class AgentSnapshot:
     needs_person: bool = False
 
 
+def _baseline_for(snap):
+    """Executor/verification anchor captured at emission from the
+    snapshot that produced the action. Executor must re-verify the
+    signature against current DB state before acting."""
+    lease = snap.lease
+    return {
+        "latest_checkpoint_at": _iso(snap.latest_checkpoint_at),
+        "heartbeat_at": _iso(lease.heartbeat_at) if lease else None,
+        "expires_at": _iso(lease.expires_at) if lease else None,
+        "fence": lease.fence if lease else 0,
+        "checkpoint_seq": snap.checkpoint_seq,
+        "state_sha256": snap.checkpoint_state_sha256,
+    }
+
+
 @dataclass
 class Action:
     ticket_id: str
@@ -172,6 +208,20 @@ class Action:
     reason: str
     signature: str = ""
     restart_count: int = 0
+    assignee: str = ""
+    holder: str = ""
+    fence: int = 0
+    baseline: dict | None = None
+
+    @classmethod
+    def for_snapshot(cls, snap, kind, action, reason, signature="", restart_count=0):
+        return cls(
+            ticket_id=snap.ticket_id, kind=kind, action=action, reason=reason,
+            signature=signature, restart_count=restart_count,
+            assignee=snap.assignee or "",
+            holder=snap.lease.holder if snap.lease else "",
+            fence=snap.lease.fence if snap.lease else 0,
+            baseline=_baseline_for(snap))
 
     def to_dict(self):
         return {
@@ -181,6 +231,10 @@ class Action:
             "reason": self.reason,
             "signature": self.signature,
             "restart_count": self.restart_count,
+            "assignee": self.assignee,
+            "holder": self.holder,
+            "fence": self.fence,
+            "baseline": self.baseline,
         }
 
 
@@ -216,17 +270,24 @@ def read_tickets(db_path):
                     fence=row[5] or 0,
                     released=row[4] is not None,
                 )
-        for row in conn.execute(
-            "SELECT ticket_id, state_json, created_at FROM checkpoint ORDER BY ticket_id, seq"
-        ):
+        ckpt_cols = {r[1] for r in conn.execute("PRAGMA table_info(checkpoint)")}
+        if "state_sha256" in ckpt_cols:
+            ckpt_sql = ("SELECT ticket_id, seq, state_json, state_sha256, created_at "
+                        "FROM checkpoint ORDER BY ticket_id, seq")
+        else:
+            ckpt_sql = ("SELECT ticket_id, seq, state_json, NULL, created_at "
+                        "FROM checkpoint ORDER BY ticket_id, seq")
+        for row in conn.execute(ckpt_sql):
             snap = tickets.get(row[0])
             if snap is not None:
                 try:
-                    state = json.loads(row[1]) if row[1] else {}
+                    state = json.loads(row[2]) if row[2] else {}
                 except (ValueError, TypeError):
                     state = {}
+                snap.checkpoint_seq = row[1]
+                snap.checkpoint_state_sha256 = row[3]
                 snap.checkpoint_state = state if isinstance(state, dict) else {}
-                snap.latest_checkpoint_at = parse_ts(row[2])
+                snap.latest_checkpoint_at = parse_ts(row[4])
         for row in conn.execute(
             "SELECT ticket_id, gate, outcome, at FROM ticket_gate ORDER BY id"
         ):
@@ -344,6 +405,105 @@ def describe_config(config):
     }
 
 
+# ----------------------------------------------------------------- history
+
+def history_path_for(db_path):
+    return Path(str(db_path)).parent / HISTORY_FILENAME
+
+
+def _default_history_entry():
+    return {
+        "restarts": 0, "last_signature": None, "last_action": None,
+        "last_action_at": None, "last_action_kind": None,
+        "cooldown_until": None, "failed_wakeups": 0,
+        "consecutive_failed_wakeups": 0, "last_outcome": None,
+        "baseline": None, "interventions": [],
+    }
+
+
+def _normalize_history_entry(entry):
+    out = _default_history_entry()
+    if isinstance(entry, dict):
+        out.update({k: v for k, v in entry.items() if k in out})
+    if not isinstance(out.get("interventions"), list):
+        out["interventions"] = []
+    return out
+
+
+def _rename_corrupt(path):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = path.with_name(f"{path.name}.corrupt-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.corrupt-{stamp}-{counter}")
+        counter += 1
+    os.replace(path, candidate)
+    return candidate
+
+
+def load_history(path):
+    """(tickets history dict, corrupt). Missing file -> ({}, False).
+    Unparseable / non-dict root / non-dict tickets -> rename aside,
+    ({}, True)."""
+    p = Path(path)
+    if not p.is_file():
+        return {}, False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _rename_corrupt(p)
+        return {}, True
+    if not isinstance(data, dict):
+        _rename_corrupt(p)
+        return {}, True
+    tickets = data.get("tickets", {})
+    if not isinstance(tickets, dict):
+        _rename_corrupt(p)
+        return {}, True
+    return {tid: _normalize_history_entry(e) for tid, e in tickets.items() if isinstance(tid, str)}, False
+
+
+def save_history(path, history, now):
+    """Atomic: sorted keys, tmp.<pid> in same dir, flush+fsync, os.replace."""
+    p = Path(path)
+    payload = {
+        "version": HISTORY_VERSION,
+        "updated_at": now.astimezone(timezone.utc).isoformat() if isinstance(now, datetime) else None,
+        "tickets": {tid: history[tid] for tid in sorted(history)},
+    }
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+
+
+def _verify_progress(snap, baseline):
+    """True if the snapshot proves progress over the emission baseline:
+    checkpoint seq advanced, checkpoint time advanced, fence advanced,
+    or heartbeat+expiry both advanced (lease renewed)."""
+    if not isinstance(baseline, dict):
+        return False
+    b_seq = baseline.get("checkpoint_seq")
+    if b_seq is not None and snap.checkpoint_seq is not None and snap.checkpoint_seq > b_seq:
+        return True
+    b_ckpt = parse_ts(baseline.get("latest_checkpoint_at"))
+    if b_ckpt is not None and snap.latest_checkpoint_at is not None \
+            and snap.latest_checkpoint_at > b_ckpt:
+        return True
+    if snap.lease and snap.lease.fence > int(baseline.get("fence") or 0):
+        return True
+    b_hb = parse_ts(baseline.get("heartbeat_at"))
+    b_exp = parse_ts(baseline.get("expires_at"))
+    if snap.lease and b_hb is not None and b_exp is not None \
+            and snap.lease.heartbeat_at is not None and snap.lease.expires_at is not None \
+            and snap.lease.heartbeat_at > b_hb and snap.lease.expires_at > b_exp:
+        return True
+    return False
+
+
 # --------------------------------------------------------------- detection
 
 def is_quiet_hours(now_utc):
@@ -394,17 +554,20 @@ def _checkpoint_fresh(snap, now):
 
 def _restart_bounded(snap, history, signature, now, kind, action, reason):
     """MAX_RESTARTS then escalate; identical signature stops re-action."""
-    entry = history.get(snap.ticket_id, {})
+    entry = history.get(snap.ticket_id, {}) or {}
     if entry.get("last_signature") == signature:
-        return Action(snap.ticket_id, kind, "leave_alone",
-                      "identical-stall signature already acted on", signature,
-                      int(entry.get("restarts", 0)))
-    if int(entry.get("restarts", 0)) >= MAX_RESTARTS:
-        return Action(snap.ticket_id, kind, "escalate",
-                      f"max restarts ({MAX_RESTARTS}) reached; escalate with history",
-                      signature, int(entry.get("restarts", 0)))
-    return Action(snap.ticket_id, kind, action, reason, signature,
-                  int(entry.get("restarts", 0)) + 1)
+        return Action.for_snapshot(snap, kind, "leave_alone",
+                                   "identical-stall signature already acted on",
+                                   signature, int(entry.get("restarts", 0) or 0))
+    if int(entry.get("restarts", 0) or 0) >= MAX_RESTARTS:
+        extra = f"; failed_wakeups={entry.get('failed_wakeups', 0)}" \
+            if entry.get("failed_wakeups") else ""
+        return Action.for_snapshot(snap, kind, "escalate",
+                                   f"max restarts ({MAX_RESTARTS}) reached; "
+                                   f"escalate with history{extra}",
+                                   signature, int(entry.get("restarts", 0) or 0))
+    return Action.for_snapshot(snap, kind, action, reason, signature,
+                               int(entry.get("restarts", 0) or 0) + 1)
 
 
 def detect(tickets, agents, now, history):
@@ -419,28 +582,34 @@ def detect(tickets, agents, now, history):
         agent = by_assignee.get(snap.assignee)
         # needs-person escalates immediately, never auto-answered.
         if agent is not None and agent.needs_person:
-            actions.append(Action(snap.ticket_id, "needs-person", "escalate",
-                                  "agent needs-person (pending); never auto-answer"))
+            actions.append(Action.for_snapshot(
+                snap, "needs-person", "escalate",
+                "agent needs-person (pending); never auto-answer"))
             continue
         ttl = snap.ticket_ttl_seconds()
         # Safeguard: fresh heartbeat left alone however long.
         if _fresh_heartbeat(snap, now):
-            actions.append(Action(snap.ticket_id, "fresh-heartbeat", "leave_alone",
-                                  "fresh heartbeat within ticket TTL; lease unexpired"))
+            actions.append(Action.for_snapshot(
+                snap, "fresh-heartbeat", "leave_alone",
+                "fresh heartbeat within ticket TTL; lease unexpired"))
             continue
         # Stale waits: counterpart done verified from DB/packet data only.
+        # A wait suppresses other detectors only while live: checkpoint
+        # fresh and counterpart still pending. Otherwise fall through.
         target, wait_open = snap.wait_counterpart()
-        if wait_open:
-            if counterpart_done(by_id.get(target)):
-                sig = f"stale-wait:{snap.ticket_id}:{target}"
-                if _checkpoint_fresh(snap, now):
-                    actions.append(Action(snap.ticket_id, "stale-wait", "leave_alone",
-                                          "checkpoint fresh; wait re-check next poll"))
-                else:
-                    actions.append(_restart_bounded(
-                        snap, history, sig, now, "stale-wait", "cancel_resume",
-                        f"counterpart {target} done (DB/packet); cancel wait, resume"))
+        if wait_open and counterpart_done(by_id.get(target)):
+            sig = f"stale-wait:{snap.ticket_id}:{target}"
+            if _checkpoint_fresh(snap, now):
+                actions.append(Action.for_snapshot(
+                    snap, "stale-wait", "leave_alone",
+                    "checkpoint fresh; wait re-check next poll"))
+            else:
+                actions.append(_restart_bounded(
+                    snap, history, sig, now, "stale-wait", "cancel_resume",
+                    f"counterpart {target} done (DB/packet); cancel wait, resume"))
             continue
+        if wait_open and _checkpoint_fresh(snap, now):
+            continue  # live wait: suppress stalled/never-claimed/parked-idle
         # Stalled mid-turn: working + lease expired + heartbeat frozen.
         if agent is not None and agent.status == "working" and snap.lease and not snap.lease.released:
             hb_age = _age(now, snap.lease.heartbeat_at)
@@ -471,42 +640,123 @@ def detect(tickets, agents, now, history):
             if idle is not None and idle >= threshold:
                 sig = (f"parked-idle:{snap.ticket_id}:baseline="
                        f"{baseline.isoformat() if baseline else None}")
-                entry = history.get(snap.ticket_id, {})
+                entry = history.get(snap.ticket_id, {}) or {}
                 if entry.get("last_signature") == sig:
-                    actions.append(Action(snap.ticket_id, "parked-idle", "leave_alone",
-                                          "identical parked-idle signature already nudged", sig))
+                    actions.append(Action.for_snapshot(
+                        snap, "parked-idle", "leave_alone",
+                        "identical parked-idle signature already nudged", sig))
                 else:
-                    actions.append(Action(snap.ticket_id, "parked-idle", "resume_nudge",
-                                          f"ready + open ticket; no checkpoint advance {int(idle)}s >= {threshold}s",
-                                          sig))
+                    actions.append(Action.for_snapshot(
+                        snap, "parked-idle", "resume_nudge",
+                        f"ready + open ticket; no checkpoint advance {int(idle)}s >= {threshold}s",
+                        sig))
         # Otherwise: no detector fires this poll.
     return actions
 
 
-def run_poll_once(db_path, agents, now, history, dry_run=False):
+_WAKE_ACTIONS = ("reclaim_resume", "interrupt_redispatch", "cancel_resume", "resume_nudge")
+
+
+def run_poll_once(db_path, agents, now, history=None, dry_run=False,
+                  history_path=None, corrupt=None):
     """One deterministic pass. Returns (actions, structured log record).
-    Quiet hours: non-overnight-approved actions become log_only.
-    History is updated in place for restart-type actions emitted."""
+    Poll emits only; an orchestrator/harness executes. History (in
+    place when passed) is loaded/saved next to the DB on non-dry-run
+    passes; dry-run writes nothing. Quiet hours: standing actions are
+    log_only unless overnight_approved. Cooldown (COOLDOWN_SECONDS)
+    gates re-emission of the same kind; failed wakeups escalate."""
+    hpath = Path(history_path) if history_path else history_path_for(db_path)
+    if history is None:
+        history, corrupt = load_history(str(hpath))
+    if corrupt is None:
+        corrupt = False
+    for tid in list(history):
+        history[tid] = _normalize_history_entry(history[tid])
     tickets = read_tickets(db_path)
+    by_id = {t.ticket_id: t for t in tickets}
+    # Verify pending interventions (emitted by an earlier poll) before
+    # detecting: progress resets consecutive failures; no progress
+    # counts one failed wakeup and clears the dedup signature so the
+    # same stall can be re-emitted (or escalated) this poll.
+    for tid, entry in history.items():
+        pending = None
+        for iv in reversed(entry.get("interventions") or []):
+            if isinstance(iv, dict) and iv.get("outcome") == "emitted":
+                pending = iv
+                break
+        if pending is None:
+            continue
+        snap = by_id.get(tid)
+        if snap is None:
+            continue
+        if _verify_progress(snap, entry.get("baseline")):
+            pending["outcome"] = "progress"
+            entry["last_outcome"] = "progress"
+            entry["consecutive_failed_wakeups"] = 0
+        else:
+            pending["outcome"] = "failed"
+            entry["failed_wakeups"] = int(entry.get("failed_wakeups") or 0) + 1
+            entry["consecutive_failed_wakeups"] = int(entry.get("consecutive_failed_wakeups") or 0) + 1
+            entry["last_outcome"] = "failed"
+            entry["last_signature"] = None  # allow re-emission this poll
     actions = detect(tickets, agents, now, history)
     quiet = is_quiet_hours(now)
-    by_id = {t.ticket_id: t for t in tickets}
     if quiet:
-        # Active (OPEN, non-standing) tickets keep polling+recovery in
-        # quiet hours; standing tickets are log-only. Overnight-approved
-        # tickets are active by definition of the marker, kept as-is.
         for action in actions:
             snap = by_id.get(action.ticket_id)
-            if action.action != "leave_alone" and snap is not None and snap.is_standing():
+            if action.action != "leave_alone" and snap is not None \
+                    and snap.is_standing() and not snap.is_overnight_approved():
                 action.action = "log_only"
-                action.reason = f"quiet-hours (SGT {QUIET_START_HOUR_SGT:02d}:00-{QUIET_END_HOUR_SGT:02d}:00), standing log-only: {action.reason}"
+                action.reason = (f"quiet-hours (SGT {QUIET_START_HOUR_SGT:02d}:00-"
+                                 f"{QUIET_END_HOUR_SGT:02d}:00), standing log-only: {action.reason}")
+    # Cooldown + failed-wakeup escalation + history recording.
     for action in actions:
-        if action.action in ("reclaim_resume", "interrupt_redispatch", "cancel_resume"):
-            history[action.ticket_id] = {"restarts": action.restart_count,
-                                         "last_signature": action.signature}
-        elif action.action == "resume_nudge" and action.signature:
-            entry = history.setdefault(action.ticket_id, {"restarts": 0})
-            entry["last_signature"] = action.signature
+        if action.action in _WAKE_ACTIONS or action.action == "escalate":
+            entry = history.get(action.ticket_id) or _default_history_entry()
+            # Two verified wakeups without progress -> escalate, not a
+            # third wake. Baseline proof is carried in the reason.
+            failed_escalate = action.action in _WAKE_ACTIONS \
+                and int(entry.get("consecutive_failed_wakeups") or 0) >= MAX_RESTARTS \
+                and entry.get("failed_wakeups")
+            if failed_escalate:
+                action.action = "escalate"
+                action.reason = (f"failed_wakeups={entry['failed_wakeups']} "
+                                 f"without progress; baseline={json.dumps(action.baseline or {}, sort_keys=True)}: "
+                                 f"{action.reason}")
+            until = parse_ts(entry.get("cooldown_until"))
+            # needs-person first sight (different kind than the cooldown
+            # kind) is never gated; failed-wakeup escalates are not either.
+            ivs_prev = entry.get("interventions") or []
+            cooldown_sig = entry.get("last_signature") or (
+                ivs_prev[-1].get("signature") if ivs_prev and isinstance(ivs_prev[-1], dict) else None)
+            if until is not None and now < until and not failed_escalate \
+                    and action.kind == entry.get("last_action_kind") \
+                    and action.signature and action.signature == cooldown_sig:
+                action.action = "leave_alone"
+                action.reason = f"cooldown until {entry['cooldown_until']}: {action.reason}"
+                continue
+            entry = history.setdefault(action.ticket_id, _default_history_entry())
+            entry = history[action.ticket_id] = _normalize_history_entry(entry)
+            if action.action in _WAKE_ACTIONS:
+                if action.action != "resume_nudge":
+                    entry["restarts"] = action.restart_count
+                if action.signature:
+                    entry["last_signature"] = action.signature
+            elif action.signature:
+                entry["last_signature"] = action.signature
+            entry["last_action"] = action.action
+            entry["last_action_kind"] = action.kind
+            entry["last_action_at"] = _iso(now)
+            entry["cooldown_until"] = _iso(now + timedelta(seconds=COOLDOWN_SECONDS))
+            entry["baseline"] = action.baseline
+            entry["last_outcome"] = "pending"
+            ivs = entry.setdefault("interventions", [])
+            ivs.append({"at": _iso(now), "kind": action.kind, "action": action.action,
+                        "signature": action.signature,
+                        "restart_count": action.restart_count,
+                        "outcome": "emitted", "executor": None})
+            del ivs[:-HISTORY_INTERVENTIONS_PER_TICKET]
+            history[action.ticket_id] = entry
     record = {
         "ts": now.astimezone(timezone.utc).isoformat(),
         "cadence": cadence_class(tickets, now),
@@ -514,10 +764,14 @@ def run_poll_once(db_path, agents, now, history, dry_run=False):
         "quiet_hours": quiet,
         "dry_run": dry_run,
         "db_path": str(db_path),
+        "history_path": str(hpath),
+        "corrupt": bool(corrupt),
         "agents_seen": len(agents),
         "actions": [a.to_dict() for a in actions],
         "oldest_open": oldest_open_report(tickets, now),
     }
+    if not dry_run:
+        save_history(str(hpath), history, now)
     return actions, record
 
 
@@ -567,7 +821,9 @@ def main(argv=None):
             ) for item in (raw.get("agents", raw) if isinstance(raw, dict) else raw) if isinstance(item, dict)]
         else:
             agents = []
-        _, record = run_poll_once(db_path, agents, now, {}, dry_run=True)
+        history, corrupt = load_history(str(history_path_for(db_path)))
+        _, record = run_poll_once(db_path, agents, now, history, dry_run=True,
+                                  history_path=str(history_path_for(db_path)), corrupt=corrupt)
         record["auth"] = describe_credentials(base_url, token)
         if args.enablement:
             record["enablement"] = _enablement_summary(args.enablement)
@@ -578,7 +834,9 @@ def main(argv=None):
               file=sys.stderr)
         return 2
     agents = fetch_agents(base_url, token)
-    _, record = run_poll_once(db_path, agents, now, {}, dry_run=False)
+    history, corrupt = load_history(str(history_path_for(db_path)))
+    _, record = run_poll_once(db_path, agents, now, history, dry_run=False,
+                              history_path=str(history_path_for(db_path)), corrupt=corrupt)
     print(json.dumps(record))
     return 0
 

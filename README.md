@@ -4,927 +4,582 @@
 
 CI runs the test suite on Python 3.10, 3.11, 3.12, and 3.13.
 
-Kranial keeps your AI workers on-task through compaction, crashes, and stack swaps.
+> **Status: alpha, version `0.1.0a21`. Community-supported. No support
+> commitment and no SLA.** Expect rough edges and breaking changes between
+> alpha releases. Issues and pull requests are welcome; response times are
+> best-effort.
 
-> **Status: alpha. Community-supported. No support commitment and no SLA.**
-> Expect rough edges, breaking changes between alpha releases, and
-> features that are planned but not yet shipped. Issues and pull requests
-> are welcome; response times are best-effort.
+Kranial is **persistent work infrastructure for autonomous agents —
+continuity, coordination, liveness, and governance**. It is not durable
+memory alone, and it is not a harness: it sits underneath any agent
+harness and records, in one local SQLite database, the tickets, leases,
+checkpoints, evidence, and gates that let work survive compaction,
+crashes, restarts, and stack swaps — and let a second seat take over
+without chat history.
 
-Kranial is a **harness-agnostic layer** that any agent harness can plug
-into. It is not a harness, and it does not compete with harnesses — it
-sits underneath them and gives them shared, durable memory for work
-in progress:
+Adoption is additive. Keep your harness, runtime, endpoint, engine, and
+model; Kranial records them as separate stack layers and adds the ledger
+beside them. No existing tool needs to be replaced for Kranial to be
+useful.
 
-- **Ledger / state** — a single SQLite database recording tickets,
-  leases, checkpoints, evidence, gates, and precedent decisions.
-- **Precedents** — full-text search (FTS5) over recorded episodes and
-  decisions, so past rulings can be found instead of re-argued. Schema
-  reserved, capture not shipped: search only, no write command yet.
-- **Gates** — named approval points recorded with inspector and
-  outcome, so "who approved this, and on what evidence?" is answerable
-  from the database, not from chat history.
-- **Deterministic pipelines** — leases with TTL/heartbeat, hash-verified
-  checkpoints, and resume from the last verified checkpoint in a new
-  process, with no paid services or embeddings required.
+## Problem
 
-Adoption is **additive**: enter anywhere on an existing stack. Keep your
-harness, runtime, endpoint, engine, and model; Kranial records them as
-separate layers (see "Agents & stack") and adds the ledger beside them.
-No existing tool needs to be replaced for Kranial to be useful.
+Agent work fails at boundaries chat cannot see:
 
-## Demo & benchmark
+- **Compaction** discards the facts a task was built on. The next turn
+  re-derives, contradicts, or silently drops earlier decisions.
+- **A crash or restart** loses the lease, the next step, and the proof
+  that a step finished. A new process starts from zero — or worse, from
+  a guess about what was done.
+- **Several seats, one job.** Without recorded order, ownership, and
+  approval, seats duplicate work, overwrite each other, or finish work
+  nobody checked.
+- **Liveness is invisible.** A worker that stopped, is waiting on a
+  counterpart, or never started looks identical from chat: nothing new.
+  "Still working?" has no evidence-based answer.
+- **Approval lives in chat.** Who approved what, on which evidence, and
+  under which fence cannot be reconstructed after the session ends.
 
-### Memory-retention benchmark: 257/260 vs 25/260
+Kranial makes each of these a recorded, hash-checked fact in the
+database instead of a claim in chat.
 
-Over 52 chapters with the same model and a 262k context window,
-Kranial checkpoints preserved what chat-only state lost to
-compaction:
+## How it works
 
-| Run | Verbatim chapter facts | Time |
+One SQLite ledger, one lease per active ticket, hash-verified
+checkpoints, and gates recorded by a seat other than the worker. The
+CLI and the MCP typed tools share the same core; enforcement lives in
+that core, not in any one harness.
+
+### The ledger
+
+- Tickets, leases, checkpoints, evidence, gates, stack captures, and
+  recorded decisions live in a single SQLite file
+  (`<home>/data/kranial.sqlite` by default; `--db` / `$KRANIAL_DB` /
+  `config.json` override it). Schema migrations are forward-only and
+  idempotent. `connect()` validates the SQLite header and runs
+  `PRAGMA integrity_check` before writing; a non-DB or corrupt file
+  fails with one clean error and is left byte-for-byte unchanged.
+- No third-party dependencies: the CLI uses only the Python standard
+  library, including its built-in `sqlite3`. The `sqlite3`
+  command-line tool is not required.
+- `status` reports the resolved DB path, `user_version`, and row
+  counts. `verify` re-checks the ledger read-only (see below).
+
+### Parent and child tickets
+
+Long, risky, or multi-step jobs use one parent ticket per job. The
+parent keeps the order: the original request is stored verbatim, and
+the orchestrator's reading, assumptions, and decisions are recorded
+separately, step by step, as work is broken down, handed out, checked,
+and gated.
+
+- The parent holds the **coordination lease only**; it does the
+  production work through children.
+- Each child names its parent and is one atomic deliverable, claimed
+  and checkpointed by exactly one worker.
+- The parent closes at the final human gate, only once every child has
+  been checked from disk — evidence re-hashed, not taken on trust.
+
+Depth: [`docs/parent-tickets.md`](docs/parent-tickets.md).
+
+### Leases and fencing
+
+A claim is the first action on a fresh ticket — no claim, no work.
+
+- `claim --ticket <id> --holder <seat>` takes a lease with a TTL
+  (default **900 s**) and prints the expiry and a **fencing token**.
+  The fence is per-ticket, monotonic, issued at every claim (first,
+  handover, expiry reclaim, same-holder re-claim). Heartbeat preserves
+  it; release never resets it.
+- `checkpoint`, `evidence`, `gate`, and `close` all require the
+  matching `--fence` while a lease is active. A missing or older fence
+  is rejected with **no row written** — a stale writer cannot
+  overwrite newer work after losing the lease.
+- `heartbeat` renews the lease during silent steps with no completed
+  step to checkpoint; it fails on an already-expired lease, which is
+  the signal to reclaim and resume instead of writing under a dead
+  lease. A final checkpoint with `"handover": true` releases the lease
+  in the same transaction, so the next seat claims immediately with a
+  higher fence.
+- Default lease TTL is set at setup from the longest silent wait a job
+  can have (answer + 300 s buffer, never equal); blank or unknown
+  keeps 900 s. See "Long-workflow exceptions" below for per-claim
+  overrides.
+
+### Checkpoints and packets
+
+- Checkpoint **after every completed step** — never mid-step, never
+  before compaction. The previous completed-step checkpoint is the
+  resume point; a compaction just resumes from it.
+- State is canonicalised and stored with its SHA-256 (`state_sha256`)
+  and a contiguous `seq`. A claim or checkpoint without its hash is
+  not done.
+- `packet --ticket <id> [--json]` is the bounded, deterministic
+  prebuilt view for a fresh or compacted session: id, assignee,
+  attempt, status, policy, named gate, original instructions (bounded
+  and paged, with SHA-256), the **latest checkpoint only** (seq, hash,
+  next step), lease/fence state, and evidence references (path +
+  computed hash, never contents). Never dump the whole ticket or DB
+  into context.
+- `resume --ticket <id> --reason fresh|compaction|dropped-ticket|explicit`
+  reconstructs state from the DB file alone in a new process: verify
+  every `done` output against its evidence hash, check the lease, then
+  continue at the checkpointed `next_step` only.
+
+### Evidence and verify
+
+- `evidence add --ticket <id> --path <path> --kind <report|raw|extract|preview|qa|screenshot|log>`
+  computes `bytes` and `sha256` from the file itself; a missing path
+  fails the record. Evidence rows are append-only facts — a superseded
+  file gets a new row, never an edit.
+- `verify --ticket <id> [--json] [--run-checks]` is read-only and
+  writes nothing (no lease renewal). It checks, in order: ticket
+  exists; every evidence file exists and re-hashes to its recorded
+  values; checkpoint seqs are contiguous from 1 and every stored
+  state re-hashes; lease/fence state (unexpired active lease, latest
+  checkpoint fence matches the active fence); gate state; and
+  acceptance checks. By default nothing is executed — acceptance is a
+  presence check. With `--run-checks`, only commands recorded as
+  acceptance checks run, via the shell in the caller's working
+  directory: record only commands from sources already trusted to
+  write the ticket row or the latest checkpoint.
+- Worker self-QA is evidence, not a gate. A model handles verify
+  exceptions only — re-run `verify` after fixing; never approve from
+  chat.
+
+### Gates
+
+Gates are named approval points recorded in the database, in order,
+one row per gate passed:
+
+1. **REVIEWER** first — inspection against evidence from disk.
+   REJECTED names the exact failed check and returns the ticket to
+   the worker for a re-claim and re-checkpoint.
+2. **LEAD** only for method sign-off / before a v4 attempt.
+3. **HUMAN** last, where reserved (canon, method, visual approval,
+   batches, promotion, spending, merge). `--verbatim` is mandatory
+   for HUMAN outcomes.
+
+With an active lease, an APPROVED gate requires an explicit
+`--inspector` distinct from the claim holder; the gate validates the
+fence and an unexpired lease, not the holder. `close` is atomic — final
+`stage: "done"` checkpoint, ticket status/gate/closed date, and lease
+release in one transaction — and requires an unexpired holder lease,
+at least one prior checkpoint, and at least one gate row. A worker
+never records its own acceptance gate and stops at the named gate.
+
+### MCP: seven typed tools
+
+The canonical write path alongside the CLI is the local, stdio
+newline-delimited JSON-RPC MCP server (`kranial mcp`, protocol
+`2024-11-05`), with exactly seven typed tools:
+
+| Tool | Purpose |
+|---|---|
+| `kranial_claim` | Claim a lease; returns expiry and fencing token |
+| `kranial_heartbeat` | Renew a lease, fence preserved |
+| `kranial_checkpoint` | Checkpoint a completed step, `--require-lease` semantics |
+| `kranial_evidence` | Record hash-verified evidence |
+| `kranial_gate` | Record a gate verdict |
+| `kranial_verify` | Read-only verify |
+| `kranial_packet` | Bounded packet for resume / pre-tool checks |
+
+Enforcement (lease, fence, hash, gate rules) is in the shared core
+behind both the CLI and these tools; the OpenCode adapter adds no
+lifecycle logic of its own. Depth: [`docs/MCP.md`](docs/MCP.md) and
+[`docs/OPENCODE.md`](docs/OPENCODE.md).
+
+### Poll loop and the action contract
+
+Detection is code only — no model in the loop. `kranial poll --once`
+(or `python -m kranial.poll`) makes one deterministic pass:
+
+- **Sources:** agent status / `turnStartedAt` / queued messages, open
+  project tickets with lease `heartbeat_at` / `expires_at` and
+  checkpoint age, and pending state for non-ready agents. The DB is
+  opened read-only (`mode=ro`) and never held across the interval.
+  Agent status gates which detectors can fire and adds escalation
+  only; queued messages and turn timestamps never count as progress.
+- **Poll emits `kind` / `action` only.** It calls no `send_message`,
+  `claim`, `heartbeat`, or checkpoint API. An orchestrator or harness
+  consumes the JSON log line's `actions[]` and executes.
+- **Action contract.** Each action carries `assignee`, `holder`,
+  `fence`, and a `baseline` (`latest_checkpoint_at`, `heartbeat_at`,
+  `expires_at`, `fence`, `checkpoint_seq`). The executor re-verifies
+  the signature against current DB state before acting and drops a
+  stale emission. History is a versioned JSON file next to the DB,
+  written atomically, one poll process at a time.
+
+Cadence: 60 s when any active (non-standing) ticket is open, 3600 s
+when none are. Standing tickets (`"standing": true` in the latest
+checkpoint state or in the original instructions) are a long-cadence
+class, excluded from the active count; `overnight_approved` exempts a
+standing ticket from quiet-hours (02:00–05:00, configurable;
+default timezone — current build defaults to Asia/Singapore/SGT in
+code) `log_only` treatment only, and changes nothing else.
+
+Depth: [`docs/POLL.md`](docs/POLL.md).
+
+### OpenCode enforcement
+
+OpenCode v2.7.0 is the pinned harness target. Two layers, both thin
+over the shared core:
+
+1. **Pre-tool check** (`kranial adapter check`): before a mutating
+   tool call, read `kranial packet --ticket <id> --json` and assert an
+   active unexpired lease held by this holder, a matching fence, and a
+   latest checkpoint that is not terminal/gated-past. **Fail-closed**
+   for mutations (no lease, unknown ticket, missing/stale fence,
+   expired lease, or packet error → block; claim/reclaim first) and
+   **fail-open** for pure reads (`read` / `grep` / `glob`, `packet`,
+   `verify`, `status`, `ticket list`, diagnostics), so a dead lease
+   cannot deadlock diagnosis.
+2. **Shell wrapper** (`scripts/kranial-opencode.ps1`,
+   `kranial adapter wrap`): route shell Kranial calls through
+
+   ```sh
+   kranial project run --home <project-home> -- kranial <command>
+   ```
+
+   so the child resolves `KRANIAL_HOME` / `KRANIAL_DB` and never the
+   default DB. The wrapper rejects `checkpoint` without
+   `--require-lease` / `--fence` and `gate` / `close` / `evidence add`
+   without `--fence` before the core runs, then runs the pre-tool
+   check, then the command.
+
+Honest limits: no `hook` subcommand exists in OpenCode v2.7.0 and
+`plugin add` accepts only npm/Git specifiers, so no hook firing is
+demonstrated in this install — any design depending on a hook is a
+hypothesis until a published plugin's events are recorded. The
+standalone native MCP server (`opencode mcp add --global kranial --
+python -m kranial mcp --db <db>`) gives a standalone session the
+lifecycle only, not harness dispatch or UI gates.
+
+Depth: [`docs/OPENCODE.md`](docs/OPENCODE.md).
+
+### Stalled-worker detection
+
+Detection is Kranial-native: **heartbeat age, lease expiry, and
+checkpoint age**, judged against the ticket's own TTL. Agent status
+from the harness is a bonus only and never overrides a native fact.
+
+| Kind | Condition | Action |
 |---|---|---|
-| Chad1 (no Kranial) | 25/260 | 22m 01s |
-| Chad2 (Kranial) | 257/260 | 37m 29s |
+| `fresh-heartbeat` | Lease unexpired and heartbeat age < ticket TTL | `leave_alone` — however long the work takes |
+| `stalled` | Agent `working` + lease expired + heartbeat age ≥ TTL + checkpoint not fresh | `reclaim_resume` — reclaim, resume from the latest checkpoint hash |
+| `never-claimed` | `working` + unclaimed + dispatch age ≥ 1200 s (from `created_date`, date granularity, ±1 day) | `interrupt_redispatch` — interrupt (ownership-scoped) and redispatch; reclaim + fence-bounce is fallback only |
+| `parked-idle` | Agent `ready` + no checkpoint advance for ≥ `max(900, TTL)` | `resume_nudge` |
+| `stale-wait` | Wait recorded but stale (see below) | Falls through to stalled / never-claimed / parked-idle; a live wait suppresses the others |
+| `needs-person` | Work needs a human | `escalate` immediately, never auto-answered |
 
-Chad2's checkpoints were identical to its final summary, and its
-Kranial database was 282,624 bytes. This measures verbatim
-retention across compaction, not judgement or selection accuracy:
-the prompt's selection criteria were undefined (it did not define a
-main or authoritative selection, and did not warn about decoys).
-Warning: manually stop non-Kranial models after the second
-compaction or they may loop indefinitely.
+Guards, all enforced before any restart or wake:
 
-Full method and results: [`docs/benchmark-compaction.md`](docs/benchmark-compaction.md)
-(live: [kranial.dev/benchmark-compaction.md](https://kranial.dev/benchmark-compaction.md)),
-reproduction kit: [`examples/benchmark`](examples/benchmark).
+- A fresh heartbeat is left alone however long the ticket runs; a
+  stale heartbeat with the lease still alive is only possibly
+  stalled, an expired lease is dead and takeover-eligible.
+- Per-ticket TTL is judged from the latest checkpoint, not the 900 s
+  default (see below).
+- Checkpoint-progress check before any restart: advance in checkpoint
+  seq/time, fence, or heartbeat + expiry counts as progress; a live
+  wait suppresses other detectors.
+- Identical-signature dedup and a 900 s cooldown per signature; a
+  different signature is not suppressed. Restarts are bounded by
+  `MAX_RESTARTS=2` per ticket (durable in history, not reset by
+  progress) — after two verified wakeups without progress, the next
+  poll escalates with history instead of waking a third time.
+- Counterpart-done is verified from DB/packet data only (PASS status,
+  APPROVED latest gate, or checkpoint `stage` / `next_step` `done`) —
+  never from status text.
 
----
+Stale means wake, not answer: the executor wakes or interrupts the
+worker, the worker reclaims and resumes from the last verified
+checkpoint, and the next poll verifies progress against the emission
+baseline before acting again.
 
-*Older synthetic demo below.*
+### Long-workflow exceptions
 
-[![Kranial showcase (45 s) — watch on kranial.dev](docs/assets/showcase-thumbnail.jpg)](https://kranial.dev/#demo)
+Long work is not stalled work. Three explicit mechanisms keep a
+correctly waiting or silently working ticket out of the detectors:
 
-Showcase (45 s): one local model on a single machine
-with a team of specialist bots — prompts of nearly 40,000 tokens, most
-served from a local prefix cache. When the Windows Basalt model
-unloads, the KV cache is destroyed and there is no warm-cache sleep
-equivalent: the next request pays again. Kranial checkpoints the
-critical info first, so the model returns from the checkpoint, not
-from zero. Watch the video on
-[kranial.dev](https://kranial.dev/#demo) — this README links the
-thumbnail only; no video file is embedded here.
+1. **Custom wait.** Record in checkpoint state:
 
-![Side-by-side demo: without Kranial (A) vs with Kranial (B)](docs/assets/demo-side-by-side.gif)
+   ```json
+   {"waiting_for": "<counterpart ticket id>", "wait_status": "open"}
+   ```
 
-Older synthetic demo: the demo GIF and benchmark comparison below are
-synthetic, rendered from recorded runs. Run A (in-memory only) redid 4 of 8 steps after
-a simulated wipe — 12 executions, 443.1 s. Run B resumed from
-hash-verified checkpoints — 8 executions, 0 redone, 292.9 s, identical
-final SHA-256. See [`docs/benchmark.md`](docs/benchmark.md) for the
-full report, reproducible script, and sanitized results.
+   A live wait — checkpoint fresh and the counterpart still pending —
+   suppresses stalled / never-claimed / parked-idle. When the
+   checkpoint goes stale, the wait falls through to the normal
+   detectors; a `cancel_resume` action cancels the wait and resumes.
+   Clear or supersede the wait with a new checkpoint when the
+   counterpart lands.
 
-![Benchmark comparison — synthetic](docs/assets/benchmark-comparison.png)
+2. **Per-claim TTL override.** A ticket with known silent work
+   (generation, bake, batch) states its own TTL and passes
+   `--ttl-seconds` on **claim**, on every **heartbeat**, and on
+   checkpoint renewal — and records `"ttl_seconds": <int > 0>` in
+   checkpoint state, which poll then judges against instead of the
+   900 s default. Set the project `lease_ttl_seconds` at setup above
+   the longest silent wait (answer + 300 s buffer, never equal).
+
+3. **Heartbeat / checkpoint lease renewal.** A checkpoint renews the
+   lease in the **same transaction** as the checkpoint write — proof
+   of life, fence unchanged. A heartbeat renews it during awake
+   silent steps with no completed step to checkpoint, and must run
+   **at least every TTL/2** (≤450 s at the default TTL) so the lease
+   is still yours when you resume. Heartbeat is holder-only and
+   preserves the fence; an expired lease cannot be heartbeated —
+   reclaim first, then resume, then re-checkpoint with
+   `--require-lease` and the new fence.
+
+The Production lifecycle rule that ties these together: silent work
+must either heartbeat at least every TTL/2 or finish in a checkpoint
+before expiry. If neither happens, poll is right to treat the worker
+as stalled — the exception is recorded in advance, not argued after
+the fact.
 
 ## Quickstart
 
-> **Model floor — read this first.** Orchestration needs a capable
-> model: a capable local model in the Qwen4 / Glimmer-1.5-30B class,
-> or a capable API route. Weak small models may fake-complete work,
-> roleplay dispatch instead of dispatching, or overwrite files and
-> the database. Free API routes work, but they have rate limits —
-> plan dispatch around them.
-> Trial note: on the laptop, a weak 8B-class orchestrator
-> faked dispatch and completion, while capable routes passed
-> end-to-end with gate, close, and lease auto-release. The orchestrator is optional; the
-> inspector is optional but recommended for high-reliability or
-> heavier tasks. Every claim issues a fencing token; checkpoint,
-> evidence, gate, and close must use the matching fence, and close
-> releases the lease in the same transaction.
-
-Prerequisites: **Python 3.10+** (CI-tested on 3.10, 3.11, 3.12, and 3.13). No third-party
-dependencies — the CLI uses only the Python standard library, including
-its built-in `sqlite3` module. **The `sqlite3` command-line tool is not
-required**; every database operation goes through Python.
-Use a venv (recommended):
+Prerequisites: **Python 3.10+** (CI-tested on 3.10, 3.11, 3.12, and
+3.13). No third-party dependencies. Use a venv (recommended):
 
 ```sh
-# bash / zsh / PowerShell
 python -m venv .venv && source .venv/bin/activate   # PowerShell: .venv\Scripts\Activate.ps1
-# fish
-python -m venv .venv && source .venv/bin/activate.fish
-# Pre-release (alpha) build:
-pip install --pre kranial
-# Pin a known alpha revision instead of tracking the latest pre-release:
-pip install "kranial==0.1.0a20"
-kranial --version   # prints 0.1.0a20, exit 0
+# fish: python -m venv .venv && source .venv/bin/activate.fish
+pip install --pre kranial          # or pin: pip install "kranial==0.1.0a21"
+kranial --version                  # prints 0.1.0a21, exit 0
 kranial --help
 ```
 
-or run from a clone without installing:
-
-```sh
-python -m kranial --help
-```
-
+From a clone without installing, use `python -m kranial --help`
+(or `python kranial.py --help`) instead — every `kranial …` command
+below then runs as `python -m kranial …` / `python kranial.py …`.
 On some systems the interpreter is `python3` instead of `python`.
+
+### Model floor — read this first
+
+Orchestration needs a capable model: a capable local model in the
+Qwen4 / Glimmer-1.5-30B class — Qwen4 and Glimmer-1.5-30B named
+explicitly as tested models / minimum known working — or a capable
+API route. Future tested models will be added to this list as they
+are proven. Weak small
+models may fake-complete work, roleplay dispatch instead of
+dispatching, or overwrite files and the database. Free API routes
+work, but they have rate limits — plan dispatch around them. Trial
+note: a weak 8B-class orchestrator faked dispatch and completion,
+while capable routes passed end-to-end with gate, close, and lease
+auto-release. The orchestrator is optional; the inspector is
+optional but recommended for high-reliability or heavier tasks.
 
 ### Quickstart — five steps, in order
 
 Do these in order. Stop conditions are part of each step: if a step
 fails, fix that step before continuing — do not skip ahead.
 
-1. **Install.** Explicitly install the CLI from PyPI (alpha):
+1. **Install.** Install the CLI from PyPI (alpha):
 
    ```sh
-   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a20"
+   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a21"
    kranial --version
    kranial --help
    ```
 
-   From a clone without installing, use `python -m kranial --help`
-   (or `python kranial.py --help`) instead — every `kranial …`
-   command below then runs as `python -m kranial …` /
-   `python kranial.py …`.
-
 2. **Setup — creates `~/.kranial` and migrates the DB.** With no
    `--home`, `setup` resolves the home to `~/.kranial` (Windows:
    `%USERPROFILE%\.kranial`) and creates, under it, `data/`,
-   `shared/jobs/`, `backups/`, and `archives/`, writes
-   `config.json` (db=`<home>/data/kranial.sqlite`), and migrates
-   that DB. Preview first — `--dry-run` writes nothing:
+   `shared/jobs/`, `backups/`, and `archives/`, writes `config.json`
+   (db=`<home>/data/kranial.sqlite`), and migrates that DB. Preview
+   first — `--dry-run` writes nothing:
 
    ```sh
    kranial setup --dry-run
    kranial setup
    ```
 
-   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]`.
-   `--plan` (hardware/stack detection and the gated install plan)
-   touches nothing and is not a substitute for `setup`. `setup` is
-   idempotent: re-running fills only unset config defaults and never
-   moves or renames an existing (adopted) DB.
+   Expect `setup ok: db=<home>/data/kranial.sqlite migrated=[...]`.
+   `setup` is idempotent: re-running fills only unset config
+   defaults and never moves or renames an existing (adopted) DB.
 
 3. **Install the guide.** Copy the bundled `KRANIAL_SEAT_GUIDE.md`
-   into the home (`<home>/KRANIAL_SEAT_GUIDE.md`, i.e.
-   `~/.kranial/KRANIAL_SEAT_GUIDE.md` by default):
+   into the home (`<home>/KRANIAL_SEAT_GUIDE.md`):
 
    ```sh
    kranial guide install
    kranial guide path
    ```
 
-   `guide install` prints the destination with byte count and
-   sha256; if the guide is already installed it reports that and
-   writes nothing unless `--force` is given. If the guide is
-   missing, STOP and report — do not improvise the lifecycle.
+   `guide install` prints the destination with byte count and sha256;
+   if the guide is already installed it reports that and writes
+   nothing unless `--force` is given. If the guide is missing, STOP
+   and report — do not improvise the lifecycle.
 
-4. **Paste the Soul pointer.** Paste the exact two Soul lines into
-   each seat's Soul, above any role blocks, before assigning it a
-   ticket — see "Inject the Soul pointer" below.
+4. **Paste the Soul pointer.** Paste the exact three lines into each
+   worker seat's standing instructions / `SOUL.md` / agent-profile
+   instructions, above any role blocks, before assigning it a ticket.
+   They are pinned in `KRANIAL_SEAT_GUIDE.md` §Soul pointer:
+
+   ```text
+   Kranial: on every ticket, claim your lease first, then check the ticket packet and original instructions. Preflight feasibility against context and tools; if the ticket cannot fit or tools are missing, stop before work and ask to re-scope or issue better tools. If explicitly resuming, continue from the last checkpoint hash and next step. If fresh, checkpoint after every completed step, record evidence with hash, continue immediately, and stop only at the named gate or deliverable. Retrieve checkpoints in bounded pages; never dump the whole ticket or DB into context.
+   Fresh chat: if the user's whole message is only a short resume intent with no other task content, treat it as dropped-ticket resume only if exactly one open, not live-leased ticket exists for this seat; if multiple, list and ask; if none, ask what to continue; if lease is live elsewhere, warn before reclaiming.
+   Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.
+   ```
 
 5. **First ticket smoke — claim, checkpoint, resume.** Create the
    ticket first, then claim, checkpoint, and resume in a new
    process. A claim or checkpoint without its hash is not done:
 
    ```sh
-   kranial add-ticket --ticket T-EXAMPLE-1 --assignee alice
-   kranial claim --ticket T-EXAMPLE-1 --holder alice
-   kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
+   kranial add-ticket --ticket T-EXAMPLE-1 --assignee worker-1
+   kranial claim --ticket T-EXAMPLE-1 --holder worker-1
+   kranial checkpoint --ticket T-EXAMPLE-1 --holder worker-1 \
      --state-json '{"step":"claimed","status":"in-progress"}' --require-lease
    kranial resume --ticket T-EXAMPLE-1
    ```
 
-   `claim` prints the lease expiry; `checkpoint` prints its seq
-   and full 64-char sha256; `resume` must show the active lease
-   and the latest checkpoint with `sha256_ok: true`. If `resume`
-   does not, STOP and re-checkpoint with `--require-lease` before
-   doing any work. Then continue with evidence, gate, and close
-   as in the worked example below.
+   `claim` prints the lease expiry and fencing token; `checkpoint`
+   prints its seq and full 64-char sha256; `resume` must show the
+   active lease and the latest checkpoint with `sha256_ok: true`.
+   If `resume` does not, STOP and re-checkpoint with `--require-lease`
+   before doing any work. Then continue with evidence, gate, and
+   close as in the lifecycle above.
 
-### Inject the Soul pointer (do this first)
-
-Kranial only works if every worker seat knows the lifecycle before it
-starts. Paste these exact three lines into each seat's **Soul** — its
-standing instructions / `SOUL.md` / agent-profile instructions, above
-any role blocks — before assigning it a ticket. They are the Soul
-pointer pinned in `KRANIAL_SEAT_GUIDE.md` §Soul pointer:
-
-```text
-Kranial: on every ticket, claim your lease first, then check the ticket packet and original instructions. Preflight feasibility against context and tools; if the ticket cannot fit or tools are missing, stop before work and ask to re-scope or issue better tools. If explicitly resuming, continue from the last checkpoint hash and next step. If fresh, checkpoint after every completed step, record evidence with hash, continue immediately, and stop only at the named gate or deliverable. Retrieve checkpoints in bounded pages; never dump the whole ticket or DB into context.
-Fresh chat: if the user's whole message is only a short resume intent with no other task content, treat it as dropped-ticket resume only if exactly one open, not live-leased ticket exists for this seat; if multiple, list and ask; if none, ask what to continue; if lease is live elsewhere, warn before reclaiming.
-Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo (kranial-dev/kranial, main) before your first claim — lifecycle commands, checkpoint minimum, evidence/gate/close, contention, resume drill. If the guide is missing, STOP and report; do not improvise the lifecycle.
-```
-
-Store the ticket's original instructions at creation (`add-ticket
---instructions …` / `--instructions-file …`); they are surfaced, bounded
-and paged, only on explicit resume — `resume --reason
-fresh|compaction|dropped-ticket|explicit` — and checkpoints are read back
-in bounded pages with `ticket checkpoints --ticket … [--limit N]
-[--offset N]`. See `KRANIAL_SEAT_GUIDE.md` §5.1–5.2.
-
-Then add role-specific Soul blocks for the roles a seat holds, from
-the CLI (paste-ready; full contracts in `kranial/ROLES.md`):
+For project-isolated runs (smoke tests, benchmarks, a second project
+on the same machine), use a project home instead of the default:
 
 ```sh
-python -m kranial roles show --role orchestrator  # dispatch / return-check (optional)
-python -m kranial roles show --role worker        # worker seat
-python -m kranial roles show --role decomposer    # ticket writer
-python -m kranial roles show --role inspector     # evidence inspector
-python -m kranial roles show --role router        # verbatim pass-through (optional)
-python -m kranial roles show --role gatekeeper    # human final gate
+kranial project setup --home <project-home> --name <project-name>
+kranial project run --home <project-home> -- kranial <command>
 ```
 
-Novices wearing all roles as passes on one seat paste all four blocks
-into that one seat's Soul, with the two pointer lines above them.
+`project run` sets `KRANIAL_HOME` / `KRANIAL_DB` for the child only,
+so a bare `kranial` inside it resolves the project DB, never the
+default one. Run verification through `project run`.
 
-### Deterministic marker patcher (registered seats)
+## Security boundary
 
-Instead of hand-pasting, a registered seat carries one managed block in
-its `Souls.md` or `AGENTS.md`:
+**The holder is not authentication.** `holder` and `inspector` are
+self-declared strings — recorded claims, not identity proof. Anyone
+able to spawn a `kranial` process or write to the DB file can claim,
+checkpoint, gate, and close under any holder name; no signature, key,
+or proof is checked anywhere in the lifecycle.
 
-```text
-<!-- #kranial:start version=1 [role=<standard> template=2 template_hash=<sha256>] hash=<sha256> -->
-<injection + fresh-chat trigger + procedure [+ standard role template] + pinned local variables>
-<!-- #kranial:end -->
-```
+The trust boundary is therefore the local filesystem and process
+spawn: who can read and write `<home>` / the DB file, and who can run
+commands on this machine. The MCP server is stdio, local only, with
+no network transport; `verify --run-checks` executes recorded
+acceptance commands via the shell in the caller's working directory,
+so record only commands from sources already trusted to write the
+ticket row or the latest checkpoint. The dashboard is loopback-only
+by default (see below), and there is no hosted or multi-user service
+in this alpha: one machine, one DB file, one trusted set of seats.
 
-Standardized rollout updates only the standard role templates for
-this Kranial version (`decomposer`, `worker`, `inspector`,
-`gatekeeper`, `router`, `orchestrator`; `template=2`, start line carries
-`role=`/`template=`/`template_hash=`). A seat with an undefined or
-custom role is skipped untouched (`skipped-undefined` /
-`skipped-custom`): custom role/injection is a veteran extension,
-preserved byte-for-byte. The hash (version 1) is deterministic:
-SHA-256 of the canonical body only — the pinned lines, the standard
-role template when pinned, plus the local variables `db_path`,
-`cli_invocation`, `holder`, `seat_id`, `target_path` in fixed order.
-Register and auto-inject with `marker setup --seat-id … --role
-<standard> --confirm`. `marker setup` reuses the seat's registered
-variables automatically when they are already pinned by `agent add`
-(`--kranial-db`, `--cli-invocation`, `--holder`,
-`--marker-target-path`, and the stored `--role`); explicit flags
-override the registry. Only a variable missing from both is refused,
-naming the exact missing list, with no guess. Before patching, find
-the file the harness actually loads: check the harness's own
-workspace setting, list that workspace, and confirm its `AGENTS.md`
-exists — do not guess a trial folder. Then verify by read-back:
-`marker show --seat-id … --json`, and grep the file for
-`#kranial:start` after patching (the hash on the start line must
-match `marker show`).
-Updates use
-`marker patch --seat-id …` (registered seats only; an explicit
-`--path` needs `--confirm` or `--dry-run`) and replace only the
-managed block, preserving all outside bytes. Duplicate, missing-end
-or malformed blocks refuse with no write; a current block is a no-op.
-`--dry-run` shows a diff and writes nothing; real writes are
-backup-first and verified. `marker migrate` converts an exact
-standard legacy a10 boilerplate segment (marker-delimited or plain
-two-line paste, or the release-prep three-line form) into the
-current block, replacing only that segment; a modified, absent, or
-custom/undefined boilerplate is skipped with a diff and no write
-(`skipped-modified` / `skipped-no-boilerplate` / `skipped-custom` /
-`skipped-undefined`). The gatekeeper template's consult mode is
-standard, read-only text in the template itself (no custom overlay):
-`template_hash` covers the template definition only, the body hash
-covers the full canonical body including pinned variables.
-`marker uninstall` removes exactly the
-block (backup + JSON manifest), leaving user content, the registry
-row, and the database. See `KRANIAL_SEAT_GUIDE.md` §7.
+## Dashboard
 
-Install, then scaffold with `setup` (below). A real
-`setup --dry-run` on a fresh home prints the scaffold plan, then the
-gated recipe plan — nothing is written:
+`kranial dashboard` renders a self-contained static HTML page (no
+external assets, no JS data fetches) with health, stalled work,
+agents, stack, tickets, leases, and gates. It is read-only: the DB
+is opened `mode=ro` and never created or modified.
 
-```text
-$ python -m kranial setup --home <home> --dry-run
-would create dir: <home> [home]
-would create dir: <home>/data [data]
-would create dir: <home>/shared [shared]
-would create dir: <home>/shared/jobs [jobs]
-would create dir: <home>/shared/jobs/<today> [jobs_today]
-would create dir: <home>/backups [backups]
-would create dir: <home>/archives [archives]
-would write config: <home>/config.json (db=<home>/data/kranial.sqlite) — fill: version, home, db, data_dir, shared_dir, jobs_dir, backup_dir, archive_dir, default_holder, lease_ttl_seconds, heartbeat_threshold_minutes, age_threshold_hours, dashboard_out, gate, gatekeeper_name, python_min
-would ask gatekeeper name [HUMAN] (or --gatekeeper NAME)
-would migrate db: <home>/data/kranial.sqlite (new)
+`kranial dashboard serve` is the canonical serve command: it serves
+the same dashboard over HTTP, regenerating it read-only on every
+request (`/` for HTML, `/dashboard.json` for data); `dashboard
+--serve` is an identical alias. The startup banner prints the actual
+bound URL. Host and port are loopback-first, resolved as:
 
-setup --plan (recipe v1) — plan (touches nothing)
+- Host: `--host` > `$KRANIAL_DASHBOARD_HOST` > config
+  `dashboard_host` > **`127.0.0.1`** — bind explicitly if a wider
+  interface is intended; nothing is exposed beyond loopback by
+  default.
+- Port: `--port` > `$KRANIAL_DASHBOARD_PORT` > config
+  `dashboard_port` > `8765`.
 
-hardware: <probed OS/GPU, e.g. Windows 11 (AMD64), NVIDIA RTX 50-series, 31.8 GiB VRAM>
-decision: engine=basalt — NVIDIA Blackwell (RTX 50-series / SM 12.0) on Windows
-prerequisite checks (nothing run yet):
-  [pass] nvidia-driver: nvidia-smi --query-gpu=driver_version (min: R580+) observed=621.47
-  [unknown] cuda-13: nvidia-smi / nvcc --version (min: CUDA 13)
-  ...
-gated install plan (each step gated; rollback recorded):
-  download-basalt: download prebuilt Basalt release archive v0.11.0 [source: https://github.com/basalt/basalt/releases/tag/v0.11.0] ...
-Plan only: no files created, nothing downloaded/installed.
-```
+The cleanup button works only on a served page (`POST /cleanup`
+releases expired leases only, nothing until clicked); on a static
+page it falls back to the equivalent
+`kranial sweep --release-expired --json` command. `dashboard serve
+--check` probes the resolved port (with `--fallback` walking upward
+to the first free port) and exits 0/1 without serving.
 
-Drop the `<home>` placeholder for your real home path; the rest is
-verbatim from the CLI (hardware lines vary by machine — re-run
-`setup --plan` on yours, never trust another machine's probe).
+## Benchmark — retention only
 
-```sh
-# 1. Plan first — hardware/stack detection, engine recommendation, and a
-#    gated install plan. Touches nothing: no directories, downloads, or installs.
-python kranial.py setup --plan
+Memory-retention benchmark: **257/260 vs 25/260** verbatim
+chapter-local recall. Over 52 chapters, with the same model and a
+262k context window, chat-only state (Arm A, 22m 01s) lost specific
+facts to repeated compaction while Kranial checkpointing (Arm B,
+37m 29s, one checkpoint per chapter, DB 282,624 bytes) preserved
+them: 257 of 260 planted fields verbatim in the final file, 260 of
+260 fields identical checkpoint-to-final.
 
-# 2. Scaffold the home directory, write config defaults, and migrate.
-#    Idempotent; --dry-run prints the plan without writing anything.
-python kranial.py setup --dry-run
-python kranial.py setup
+This measures **retention only**. It makes no claim about judgement
+or selection accuracy: the prompt's selection criteria were
+undefined (it did not define a main or authoritative selection, and
+did not warn about decoys). Reading coverage did not predict
+retention, and Arm B's checkpoints were re-sent in every request.
 
-# 3. Inspect the resolved database
-python kranial.py status
+Full method, scoring, caveats, and reproduction kit:
+[`docs/benchmark-compaction.md`](docs/benchmark-compaction.md) and
+[`examples/benchmark`](examples/benchmark). An older synthetic
+demo report is kept at [`docs/benchmark.md`](docs/benchmark.md);
+its numbers are synthetic and labelled as such there.
 
-# 4. Create a ticket before claiming, checkpointing, gating, or adding evidence
-python kranial.py add-ticket --ticket T-EXAMPLE-1 --assignee alice
+## Roles and production lifecycle
 
-# 5. Claim a lease (default TTL 900 s; override with --ttl-seconds)
-python kranial.py claim --ticket T-EXAMPLE-1 --holder alice
-python kranial.py heartbeat --ticket T-EXAMPLE-1 --holder alice
+Roles are contracts, not required seats: seven contracts —
+`decomposer`, `worker`, `inspector`, and the human final gate, plus
+the optional `router`, `orchestrator`, and `orchestrator-starter`
+(recommended multi-seat default) — stored in `agent_profile.role`. The novice
+default is one seat, one model, roles worn as passes, with
+structural gate separation and a human final gate. The Production
+lifecycle for every ticket is the same: read the seat guide, claim
+first, checkpoint after each completed step with `--require-lease`
+and the claim fence, record evidence with hash, stop at the named
+gate, and let a different seat record the gate and run `verify`.
 
-# 6. Checkpoint state — prints the sequence number and the full 64-char
-#    SHA-256 of the canonical (sorted-key, compact) state JSON
-python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
-  --state-json '{"step":"claimed","status":"in-progress"}'
-# One-call form: add --evidence-file <path> (repeatable) to also record
-# evidence (bytes/sha256 computed from the file) and renew the lease in
-# the same transaction; add --json for terse single-line JSON output.
-# A stale fence or missing evidence file writes nothing.
-python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
-  --state-json '{"step":"claimed","status":"in-progress"}' \
-  --require-lease --fence 1 --evidence-file report.md --json
-
-# 7. Resume in a new process: active lease + latest checkpoint, hash-verified
-python kranial.py resume --ticket T-EXAMPLE-1
-
-# 8. Record evidence and a gate decision (gate and inspector names are yours)
-#    evidence add computes bytes/sha256 from the file itself and fails on a
-#    missing path; caller-supplied --bytes/--sha256 are validated, not trusted.
-python kranial.py evidence add --ticket T-EXAMPLE-1 --path report.md --kind report
-python kranial.py gate --ticket T-EXAMPLE-1 --gate REVIEW --inspector alice --outcome APPROVED
-
-# 9. Release the lease early, or close atomically once gated:
-#    close writes a final stage:"done" checkpoint, sets ticket
-#    status/gate/closed_date from the latest gate row, and releases the
-#    lease — guarded on holding an unexpired lease, a prior checkpoint,
-#    and at least one gate row. checkpoint --require-lease rejects
-#    non-holder / expired-lease checkpoints.
-python kranial.py release --ticket T-EXAMPLE-1 --holder alice
-python kranial.py close --ticket T-EXAMPLE-1 --holder alice --outcome PASS
-
-# 10. Search recorded precedents (schema reserved, capture not shipped)
-python kranial.py precedents "lease"
-```
-
-#### Checkpoint after every completed step, resume after compaction
-
-The snippet above is one pass through the agent loop. Wrap every pass
-in it with a checkpoint discipline keyed to completed steps, not to
-wall-clock or context percentage (models cannot see context %):
-
-- **Checkpoint after every completed step.** After generation,
-  extraction, a bake, a test suite, or any other completed step —
-  never mid-step and never before compaction — re-run step 6 with
-  `--require-lease`, recording the next gated step, inputs, outputs
-  so far, lease expiry, acceptance check, and what must remain
-  unchanged. The checkpoint prints its seq and full 64-char sha256; a
-  checkpoint without its hash is not done. Heartbeat (step 5) at
-  least every TTL/2 so the lease is still yours when you resume.
-- **Worker-chosen checkpoint policy (no schema change).** The worker
-  decides the policy at preflight, after inspecting the work, and
-  records the choice and reason (`policy`, `policy_reason`) in the
-  first checkpoint. Set `policy` in the checkpoint state or pass
-  `--policy`: `light` (trivial/short) checkpoints only at end/
-  milestones (`"milestone": true` or `stage: "done"`), evidence
-  optional; `batch` (large but non-critical, many micro-steps)
-  records several completed micro-steps per checkpoint, evidence
-  only when worth proving; `standard` (important/precise/risky/
-  irreversible/handoff-likely; default when absent or uncertain)
-  checkpoints each completed step, with `--evidence-file` only when
-  a completed step produced an artifact worth proving. An invalid
-  policy fails cleanly with no row written.
-- **Batched micro-steps.** Record several *completed* steps atomically
-  in one checkpoint with `--batch-steps-json` (or
-  `--batch-steps-file`): a JSON array of `{"id": ..., "status":
-  "done"}` records, merged into the hashed state under `steps`.
-  Mid-step records (`status` other than `done`), duplicate ids, and
-  a missing `stage` (the resume next step) fail with no row written.
-  Example:
-
-  ```bash
-  python kranial.py checkpoint --ticket T-EXAMPLE-1 --holder alice \
-    --state-json '{"stage":"next gated step","policy":"batch","policy_reason":"many non-critical micro-steps"}' \
-    --require-lease --fence 1 \
-    --batch-steps-json '[{"id":"s1","status":"done"},{"id":"s2","status":"done"}]'
-  ```
-- **Prebuilt ticket packets.** `packet --ticket T-X [--json]
-  [--max-chars N]` (default 8000) renders one deterministic, bounded
-  packet a model can consume without assembling context: ticket
-  id/assignee/attempt/status/policy, original instructions bounded
-  with SHA-256/char count (page with `--instructions-limit` /
-  `--instructions-offset`), latest checkpoint seq/hash/next step,
-  lease/fence state, evidence refs (path + tool-computed hash, never
-  contents), named gate, and exact next claim/checkpoint/evidence/
-  packet commands pinned to the resolved `--db`. Same DB state =
-  same bytes (`--json`: sorted keys, fixed order). Cuts are flagged
-  (`truncated: true`); history beyond the latest checkpoint is never
-  dumped. Unknown ticket is a clean error.
-- **Auto-verify.** `verify --ticket T-X [--json] [--run-checks]
-  [--timeout N] [--max-output N]` re-hashes evidence against recorded
-  hashes, re-checks the checkpoint seq chain and stored state hashes,
-  sanity-checks lease/fence state, requires an APPROVED gate row
-  (a no-gate ticket reports the gate check as pending, which does not
-  count toward ok), and reports
-  acceptance checks recorded on the ticket row or latest checkpoint
-  (only those explicitly recorded fields are ever run, via the shell
-  in the caller's directory, with a timeout and bounded output tail;
-  default is verify-only, nothing executes without `--run-checks`).
-  Read-only and terse: `PASS`/`FAIL` per check, exit 0 on pass and
-  nonzero on fail; `--json` gives per-check name/status with `detail`
-  only on fail.
-- **Resume after compaction.** Start the new session with step 7
-  (`resume`) before anything else: verify the lease is still held by
-  you and unexpired, and that `sha256_ok: true` on the latest
-  checkpoint. Verify every output marked `done` exists with the hash
-  from its evidence row, then continue at the checkpointed next
-  gated step only — never re-run verified work, and never trust chat
-  memory over the checkpoint. If the lease expired or another holder
-  claimed it, re-claim and re-checkpoint with `--require-lease`
-  before acting (see `KRANIAL_SEAT_GUIDE.md` §4–§5).
-
-#### Disposable one-shots: light mode, no ceremony
-
-Most tickets need the full discipline above. A disposable one-shot does
-not: one deliverable, no compaction expected, no handover. Use the
-light path, or skip Kranial entirely.
-
-- **Skip Kranial entirely** when the work is a single command with
-  nothing to resume, no shared state, and no gate: a one-off query, a
-  scratch calculation, a throwaway render. If there is no second
-  session that could need the result, a checkpoint records nothing
-  anyone will read. Revisit if the work grows a second step, a second
-  holder, or a gate.
-- **Light policy** (`--policy light`) when the ticket exists but the
-  work is still one pass: claim once, do the work, then checkpoint
-  once at the end or at a milestone (`"milestone": true` or
-  `stage: "done"`). Evidence is optional; attach it with
-  `--evidence-file` in that same call if there is a file worth
-  hashing. No per-step checkpoints, no separate evidence calls.
-- **Minimal loop.** The whole light path is three calls after
-  `add-ticket` and `claim`: one checkpoint (with evidence, if any),
-  one `packet` to confirm what was recorded, one `verify` to
-  re-hash it. `verify` needs a gate row to pass, so a light ticket
-  still records its gate before closing; use `--run-checks` only
-  when acceptance commands were explicitly recorded on the ticket
-  row or latest checkpoint.
-
-  ```bash
-  kranial claim --ticket T-EXAMPLE-1 --holder alice
-  # ... do the one-shot work ...
-  kranial checkpoint --ticket T-EXAMPLE-1 --holder alice \
-    --require-lease --fence 1 --policy light \
-    --state-json '{"stage":"done","policy":"light", ...minimum fields...}' \
-    --evidence-file report.md --json
-  kranial packet --ticket T-EXAMPLE-1 --json
-  kranial gate --ticket T-EXAMPLE-1 --gate REVIEWER --inspector reviewer --outcome APPROVED --fence 1
-  kranial verify --ticket T-EXAMPLE-1
-  ```
-
-  Fence, expiry, and state-minimum rules are unchanged: a light
-  checkpoint is still fence-checked and still writes nothing on a
-  stale fence or a non-milestone `light` state. `light` only drops
-  frequency, never correctness.
-- **Overhead, honestly.** The fixed cost of Kranial on a one-shot is
-  two calls before work (`add-ticket`, `claim`) and one checkpoint
-  after it, plus a packet/verify pass if one is wanted. No percentage
-  is claimed here: the saving from `light` over `standard` is the
-  per-step checkpoints and separate evidence/heartbeat calls that do
-  not happen, and its worth depends on how many steps the ticket
-  would otherwise have had. Measure it on the ticket at hand (the
-  sequence evidence for the one-call/packet/verify forms reports
-  synthetic call counts, output sizes, and wall times on scratch
-  databases); do not extrapolate a ratio from one run to a
-  production ticket.
-- **When light is the wrong choice.** Multi-step work, work that may
-  compact or hand over, work with several evidence files produced
-  across steps, or any gated decision that needs an intermediate
-  checkpoint to resume from: use `batch` for many non-critical
-  micro-steps, or `standard` for important, precise, risky, or
-  handoff-likely work. Dropping to `light` mid ticket is safe only
-  at a completed step; re-checkpoint with the new policy and record
-  the change in the state.
-
-All subcommands: `python kranial.py --help` (and `--help` after any
-subcommand, e.g. `python kranial.py claim --help`).
-
-> Kranial is published on PyPI as `kranial` (alpha). Install with
-> `pip install kranial`, or run from a clone without installing with
-> `python -m kranial`. The package includes the SQL migrations and seat
-> documentation as package data.
+Depth: [`kranial/KRANIAL_SEAT_GUIDE.md`](kranial/KRANIAL_SEAT_GUIDE.md)
+and [`kranial/ROLES.md`](kranial/ROLES.md).
 
 ## What works in this alpha
 
-Verified against the current `main` branch (see "Evidence levels" below):
+- SQLite ledger with forward-only, idempotent migrations; protected
+  DB path with header + `PRAGMA integrity_check` validation.
+- Leases, heartbeats, fencing, hash-verified checkpoints, bounded
+  packets, resume from the DB file alone in a new process.
+- Evidence (self-hashing, append-only) and read-only `verify`
+  (presence by default, `--run-checks` for recorded commands only).
+- Gates in order (REVIEWER, then LEAD / HUMAN), atomic `close`,
+  parent/child tickets, `add-ticket` with verbatim original
+  instructions, `sweep` for expired leases.
+- Seven MCP typed tools over stdio; OpenCode adapter with pre-tool
+  check (fail-closed mutations, fail-open reads) and shell wrapper.
+- `kranial poll` — code-only detection with the kind/action executor
+  contract, per-ticket TTL and custom-wait exceptions.
+- Dashboard (static + loopback serve), `detect` / `stack capture`
+  (harness, runtime, endpoint, engine, model as separate layers),
+  gated `setup` / `update` / `archive`, `cleanup` (preview →
+  approved execute), and guided `setup --plan` recipes.
+- Project isolation: `kranial project setup` / `run` / `env`.
 
-- **SQLite ledger** — schema migrations, applied forward-only and
-  idempotently by `migrate`. `status` reports the resolved DB path,
-  `user_version`, and row counts.
-- **Leases, checkpoints, resume** — `claim` / `heartbeat` / `checkpoint`
-  / `resume`, with lease TTL, stall thresholds, and full-hash checkpoint
-  verification. Resume reconstructs state from the DB file alone in a
-  new process.
-- **Detect / setup / update / archive lifecycle** — `detect` is a
-  read-only hardware/stack report; `setup` scaffolds the layout and
-  fills unset config defaults; `update` is gated and reversible
-  (backup with SHA-256 manifest before migrating, restore on failure,
-  `--rollback` to the latest backup); `archive` exports a verified
-  snapshot (manifest, byte copy of the DB, full schema dump, summary).
-- **Dashboard** — `dashboard` renders a self-contained static HTML page
-  (no external assets, no JS data fetches) with health, stalled work,
-  agents, stack, tickets, leases, and gates. Read-only: the DB is opened
-  `mode=ro` and never created or modified.
-  `dashboard serve` is the one canonical serve command and serves the
-  same dashboard over HTTP, regenerating it read-only on every request
-  (`/` for HTML, `/dashboard.json` for data); `dashboard --serve` is a
-  documented alias that behaves identically. The startup banner prints
-  the actual bound URL. Port resolution is dynamic: `--port` >
-  `$KRANIAL_DASHBOARD_PORT` > config `dashboard_port` > 8765 (host
-  likewise via `--host` > `$KRANIAL_DASHBOARD_HOST` > config
-  `dashboard_host` > `127.0.0.1`). The cleanup button works only on a
-  served page: `POST /cleanup` releases expired leases only, nothing
-  until clicked. `dashboard serve --check` probes the resolved port
-  (bind check, with `--fallback` walking upward to the first free
-  port) and exits 0/1 without serving; `--json` prints the check
-  report. A static `dashboard` page is unchanged: it writes a file
-  whose cleanup button falls back to the equivalent
-  `kranial sweep --release-expired --json` command.
-- **Stack detection** — `detect` and `stack capture` probe the local
-  environment (endpoints, PATH binaries, config files) and record
-  harness / runtime / endpoint / engine / model as separate layers,
-  each with provenance (`detected`, `probed`, `config`,
-  `user-confirmed`, `unknown`) and a confidence score. Unprobed layers
-  stay `unknown` rather than guessed.
-- **Guided setup recipes** — `setup --plan` detects hardware, picks an
-  engine from a decision table (see below), and prints a gated,
-  step-by-step install plan with prerequisite checks, source and
-  hash/digest pins, rollback actions, a VRAM-sized default model, and a
-  smoke ticket. Plan mode writes nothing.
-- **Cleanup with deletion** — preview → select → archive/delete:
-  `cleanup preview` inventories the project home's defined folders
-  and writes an editable, hashed manifest (preview first, always;
-  dry run by default); select keep/archive/delete per file in the
-  manifest; `cleanup execute` acts only from an approved preview
-  whose hashes still match disk, with archive (reversible move) or
-  delete (bytes actually freed) chosen up front. Safety bounds refuse paths outside
-  the defined roots, symlink/junction escapes, the filesystem root,
-  home, and the project database; active-use files (agent injection
-  targets, open/leased tickets) default to keep and need a second
-  confirmation. Every run is audited (counts, bytes, per-file
-  kept/archived/deleted/failed). See `docs/cleanup.md`.
-- **Role contracts & topology** — seven roles (`decomposer`, `worker`,
-  `inspector`, `gatekeeper`, optional `router`, optional `orchestrator`,
-  optional `orchestrator-starter` (recommended multi-seat default))
-  stored as contracts in
-  `agent_profile.role` (no migration). Novice default: one seat, one
-  model, roles worn as passes with structural gate separation and a
-  human final gate. Veteran: detect existing seats, propose a mapping,
-  diff, then gated apply. `ticket schema` / `ticket lint` scaffold the
-  atomic ticket format for weak orchestrators. See `ROLES.md`.
-- **Parent tickets** — for jobs too long, risky, or easy to lose
-  track of for a single note, a parent ticket keeps the order while
-  the orchestrator remembers it the same way workers remember
-  tickets: the original request is kept word for word, and the
-  orchestrator's reading, assumptions, and decisions are recorded
-  separately, step by step, as the work is broken down, handed out,
-  checked, and gated. One parent per order; the parent holds the
-  coordination lease only, each child names its parent, and the
-  parent closes at the final human gate once every child has been
-  checked from disk. See `docs/parent-tickets.md`.
+Planned, not yet available: a hosted or multi-user service; larger
+models proven on every guided-setup engine path. If a feature is not
+listed above, treat it as planned unless a dated note says otherwise.
 
-### Planned, not yet available
+## Further reading
 
-- A hosted or multi-user service of any kind.
-- Larger-model proven profiles for the Windows AMD engine beyond the
-  pinned smoke model.
-
-If a feature is not listed under "What works", treat it as planned
-unless a dated note says otherwise.
-
-## Guided setup
-
-```sh
-python kranial.py setup --plan                 # detect + print plan, touches nothing
-python kranial.py setup --plan --json          # machine-readable plan
-python kranial.py setup --dry-run              # scaffold plan + recipe plan
-python kranial.py setup                        # only this writes config + migrates
-```
-
-`setup --plan` (and `--dry-run`, which prints the scaffold plan first):
-
-1. **Detects** hardware and OS — GPU vendor/model, VRAM, driver, and
-   relevant runtimes — or accepts an override with
-   `--hardware-json FILE` for reproducible plans.
-2. **Recommends an engine** from the decision table below, based on
-   vendor, GPU series, and OS.
-3. **Prints a gated install/update plan** first: prerequisite checks
-   with minimum versions, then per-step size, source, hash-or-digest
-   pin, and rollback. Steps are gated — each waits for confirmation of
-   the previous one, and nothing runs on the user's machine without a
-   gate. Install or update starts only after the plan is approved.
-4. **Sizes the default model to VRAM** (larger tiers use larger models;
-   unknown VRAM falls back to the smallest safe default), wires the
-   chosen harness/runtime/endpoint/engine/model, seeds profiles, and
-   ends with a smoke ticket to verify the install end to end.
-
-The `kranial/guided_setup.py` module (stdlib only) sits on top of
-`detect` and `setup --plan`: it classifies the 5-layer stack gaps
-(harness / runtime / endpoint / engine / model — a runtime binary never
-implies an engine, and only `stack capture --harness` sets the harness),
-annotates each install step with a confirmation gate, a hash check
-(recorded at install time, never fabricated) and a hash-snapshot
-rollback, and injects the Soul pointer marker-delimited, idempotently
-and backup-first. It installs and writes nothing by itself. See
-[`docs/GUIDED_SETUP.md`](docs/GUIDED_SETUP.md) for the setup guide:
-
-```sh
-python -m kranial.guided_setup --self-test
-python -m kranial.guided_setup --detect detect.json --plan plan.json [--out REPORT.md]
-```
-
-`update` follows the same discipline: without `--confirm` it prints
-pending migrations and exits without changing anything; with
-`--confirm` it backs up first, migrates, verifies with
-`PRAGMA integrity_check`, and restores the pre-update file on failure.
-
-## Inference engines
-
-Kranial does not bundle an inference engine. `setup --plan` recommends
-one of three local engines based on detected hardware. Evidence levels
-are stated per row and per path — an untested path is labelled
-untested, never presented as supported.
-
-| Engine | Best for | Platform / GPU fit | Evidence level | Provenance / source |
-| --- | --- | --- | --- | --- |
-| **Basalt** | NVIDIA GPUs, including Blackwell (RTX 50-series) | Windows / Linux, NVIDIA; CUDA 13 + cuBLAS, driver R580+; prebuilt release archive v0.11.0, hash-pinned | **Probed on NVIDIA hardware** (driver check via `nvidia-smi`); install steps gated, not auto-run | Kranial recipe `_recipe_basalt` in `kranial.py`; upstream release `basalt/basalt` v0.11.0 |
-| **Radiance** | AMD GPUs on Linux (RDNA3/4, incl. Strix) | Linux, AMD RDNA3/4; ROCm 10.1, Docker (`stilldeadcode/radiance:2.13.0`, digest-pinned) or source build | **GPU validated 2026-12-26** — laptop Acer Swift 7840U/780M gfx1103 CachyOS Docker MiniCPM5-2B IQ8R loaded 2.1s 2.97GiB decode 22.75 tok/s prompt 199.7 TTFT 106ms. Earlier CPU/host-backend smoke also verified 2026-12-26 (SmolLM2-135M-Instruct, host backend, 126.7 tok/s decode, no GPU visible) | Kranial recipe `_recipe_radiance` in `kranial.py`; upstream `StillDeadcode/radiance` 2.13.0 (Codeberg); GPU validation recorded 2026-12-26 |
-| **Brilliance** | AMD GPUs on Windows (RDNA4) | Windows 11, AMD RDNA4; Adrenalin 26.11.2; win64 zip 2026.12.25, SHA256-pinned; R9700 supported, 9070 / 9060 XT preview (labelled, never the default) | **Untested on AMD hardware** — recipe only; community evidence needed. Pinned smoke profile: MiniCPM5-2B (3.04 GiB) | Kranial recipe `_recipe_brilliance` in `kranial.py`; upstream `adamczhang/Brilliance` release 2026.12.25 |
-
-Notes:
-
-- Basalt also serves non-Blackwell NVIDIA cards; Blackwell-only kernels
-  fall back where needed.
-- Radiance's GPU route is validated 2026-12-26 on an Acer Swift
-  7840U/780M gfx1103 (CachyOS, Docker, MiniCPM5-2B IQ8R: loaded 2.1s,
-  2.97GiB, decode 22.75 tok/s, prompt 199.7, TTFT 106ms). Other GPU
-  models and ROCm builds beyond that run remain unproven — re-run
-  `setup --plan` and check the recorded evidence for your machine.
-- Brilliance defaults to the pinned MiniCPM5-2B smoke profile until a
-  larger model is proven on that engine; VRAM tiers do not promote it.
-- Engine versions, pins, and sources are recorded in the plan Kranial
-  prints for your machine — re-run `setup --plan` rather than trusting
-  this table for exact pin values.
-
-## Database layout
-
-Path resolution, first match wins:
-
-1. `--db <path>` on any command (global, before the subcommand).
-2. `$KRANIAL_DB`
-3. `config.json` `"db"` (written by `setup`)
-4. `<home>/data/kranial.sqlite` — home is `--home`, else `$KRANIAL_HOME`,
-   else `~/.kranial`.
-
-Every other setting resolves the same way — explicit CLI flag, then
-environment variable, then `config.json`, then the built-in default.
-Fresh defaults are generic: no project or personal names are baked in.
-Setup writes `config.json` with defaults such as lease TTL 900 s,
-heartbeat/age stall thresholds (30 min / 24 h), and backup/archive
-directories under the DB parent.
-
-Adopting an existing database: point `--db` (or `$KRANIAL_DB`) at it.
-Setup never moves or renames the file; with `--no-migrate` it leaves
-the schema alone, otherwise only pending migrations are applied.
-
-### Database safety
-
-The DB path is **protected**: `connect()` checks the SQLite header
-and runs `PRAGMA integrity_check` before writing anything. A
-non-DB or corrupt file gives one clean, actionable error (no
-traceback) and is left byte-for-byte unchanged — never overwritten
-or truncated. Back up before `migrate` / `update` / `setup` on a
-live DB (SQLite backup API or a file copy of the main file plus
-`-wal`/`-shm` when present; `update --confirm` backs up first and
-restores on failure). Keep the live DB off setup/smoke runs: use a
-scratch DB under a job folder. Migrations are forward-only and
-idempotent (schema v11; migration 0011): fresh installs apply
-`[1..11]`; re-running applies nothing.
-
-### Isolated project homes (`kranial project`)
-
-Project isolation lives in tooling; production injection stays seamless
-(`--db` / `$KRANIAL_DB` / `$KRANIAL_HOME` resolve exactly as before
-outside `project`). A test/benchmark arm is just a named project, e.g.
-`--name test-arm-b`.
-
-```sh
-kranial project setup --home <project-home> [--name <name>]  # creates <project-home>/,
-                                                 # data/kranial.sqlite, workspace/
-                                                 # (+ config.json project_name if --name)
-kranial project run --home <project-home> -- <command...>  # KRANIAL_HOME/KRANIAL_DB
-                                                 # set for the child only;
-                                                 # no shell, exit code passed through
-kranial project env --home <project-home>              # prints KRANIAL_HOME=… / KRANIAL_DB=…
-```
-
-`setup` refuses a path that exists non-empty, is already a kranial home,
-is the default home (`~/.kranial`) or inside it, or is the filesystem
-root — with no partial writes on refusal. `run` and `env` refuse a
-missing or uninitialised project home and the default home. Prefer
-`project run` for smoke checks so a bare `kranial` inside the child always
-resolves the project DB, never the live one.
-
-Role tool restrictions (grant the least the harness allows):
-orchestrator — ticket creation, `ticket lint`, dispatch, and
-return-check only; no unrestricted write to the DB or deliverables
-(use the CLI). Worker — writes only ticket deliverables and
-evidence. Inspector — read/verify files and hashes, record the gate
-only. Gatekeeper (human) — records the final gate only.
-
-## Agents & stack
-
-The stack is modelled as five **separate layers** — harness, runtime,
-endpoint, engine, model — each recorded with a name, optional version,
-provenance, and confidence 0.0–1.0. Layers are never conflated: a
-runtime binary found on `PATH` is evidence for the runtime layer only
-and never implies an engine.
-
-```sh
-python kranial.py agent add --seat-id alice --display-name "Alice Example" \
-  --role "Example role" --harness example-harness \
-  --runtime example-runtime --endpoint http://localhost:8080 \
-  --engine Basalt --model example-model
-python kranial.py agent list [--json]
-python kranial.py agent show --seat-id alice
-
-python kranial.py detect [--json]
-python kranial.py stack capture [--json]
-python kranial.py stack list [--json] [--limit N]
-python kranial.py stack show --id 1
-```
-
-Migrations are forward-only: `migrate` applies only pending migrations
-when `user_version` is behind the latest; re-running applies nothing.
-
-## Roles & topology
-
-Roles are **contracts, not required seats**: seven contracts —
-`decomposer`, `worker`, `inspector`, `gatekeeper`, optional `router`,
-optional `orchestrator` (ticket-control-only advanced), and optional
-`orchestrator-starter` (recommended multi-seat default) — each with responsibilities, forbidden actions, inputs,
-outputs, gates, lifecycle steps, and a paste-ready Soul block.
-Stored in the existing `agent_profile.role` column (no migration). One seat may wear several roles on different passes;
-gate separation is structural — the worker pass never records the
-gate that accepts its evidence, and the final gate is a person.
-Schema v10 adds fencing: claim issues a per-ticket monotonic fence,
-and checkpoint/evidence/gate/close validate it (gate: fence +
-unexpired lease, not holder); close releases the lease in the same
-transaction. Schema v11 (migration 0011) adds cleanup. Whenever a ticket has an active lease with a fence,
-checkpoint, evidence, gate, and close all require the matching
-`--fence` — a plain fence-0 write is accepted only where no lease
-or fence exists (pre-v10 legacy fence-0 leases included).
-
-Local serving with llama.cpp: start the server with `--jinja` for
-chat templates, and set a context and parallel limit that fit the
-workload, e.g. `llama-server -m <model>.gguf --jinja -c 32768
---parallel 2` (raise `-c` for long tickets; keep `--parallel`
-small enough that concurrent requests do not thrash VRAM).
-Orchestrator + optional inspector + fencing token is the
-recommended topology for reliable runs; a worker alone is the
-minimum.
-
-```sh
-python kranial.py roles list [--json]
-python kranial.py roles show --role worker [--json]   # full contract + Soul block
-```
-
-Full design (contracts, Soul blocks, setup flows): **`ROLES.md`**.
-
-### Novice default — single-model, step by step
-
-One seat, one model, roles worn as passes
-(`decomposer → worker → inspector → human gatekeeper`, router omitted):
-
-```sh
-python kranial.py setup --plan          # 1. detect + gated plan, touches nothing
-python kranial.py setup                 # 2. scaffold, defaults, migrate
-python kranial.py agent add --seat-id <you> --display-name "<You>" \
-  --model <single-model> --role worker  # 3. the one seat
-# 4. Paste Soul blocks: roles show --role decomposer|worker|inspector|gatekeeper
-python kranial.py roles topology --mode novice   # 5. re-read the plan
-# 6. First ticket: fill `ticket schema`, lint until ok:true
-python kranial.py ticket schema
-python kranial.py ticket lint --file ticket.txt
-# 7. add-ticket -> claim -> checkpoint --require-lease -> evidence add
-#    -> gate REVIEWER -> stop at the human final gate
-```
-
-### Veteran — detect, propose, diff, gated apply
-
-```sh
-python kranial.py roles topology --mode veteran [--json]   # read-only proposal
-python kranial.py roles apply --mapping-json mapping.json            # diff only
-python kranial.py roles apply --mapping-json mapping.json --confirm  # writes roles
-```
-
-The proposal maps existing `agent_profile` seats heuristically
-(role already naming a contract stands; `decomp*`/`orchestrat*` →
-decomposer, `inspect*`/`qa` → inspector, `gate*`/`human` →
-gatekeeper, `rout*` → router, else worker); uncovered roles are
-gaps, never phantom seats. Default and `--dry-run` write nothing;
-`--confirm` writes exactly the printed diff. Multi-seat and router
-use are opt-in. Any override is acknowledged explicitly by editing
-the mapping and confirming its diff.
-
-### Ticket lint / schema
-
-```sh
-python kranial.py ticket schema [--json]            # atomic ticket template
-python kranial.py ticket lint --file <ticket> [--json]  # exit 1 on FAIL
-```
-
-`ticket lint` checks the `[T-XXX] [Assignee: …]` header and every
-labelled field of the atomic format, plus a recipe
-warning for visual-asset tickets. Scaffolding, not a gate: it proves
-shape, never scope, method, or acceptance.
-
-## Lifecycle commands
-
-```sh
-python kranial.py detect [--json] [--home DIR]          # read-only hardware/stack report
-python kranial.py setup [--home DIR] [--db PATH] [--force] [--dry-run] [--no-migrate]
-                        [--gatekeeper NAME]   # asks on a tty; default HUMAN
-python kranial.py update [--confirm] [--dry-run] [--rollback] [--backup-dir DIR]
-python kranial.py archive [--out DIR] [--ticket T-XXX] [--dry-run] [--force]
-python kranial.py dashboard [--out FILE] [--json] [--limit N]
-python kranial.py gatekeeper show
-python kranial.py gatekeeper rename --name NAME        # on the fly, history unchanged
-python kranial.py gate --ticket T-XXX --gate HUMAN --outcome APPROVED
-                        # --inspector omitted: uses the configured gatekeeper name
-```
-
-**Gatekeeper name:** the final-gate person name is stored in
-the DB (`gatekeeper_profile`, singleton, default `HUMAN`) and mirrored in
-`config.json` as `gatekeeper_name`. `setup` asks for it on a tty
-(`--gatekeeper NAME` / non-interactive default `HUMAN`). `gatekeeper
-rename` updates the profile on the fly — existing `ticket_gate` history
-and in-flight ticket rows are never rewritten. `gate --gate HUMAN`
-without `--inspector` stores the configured name (DB profile >
-`$KRANIAL_GATEKEEPER` > config > `HUMAN`); an explicit `--inspector`
-always wins. The gatekeeper migration also admits `REJECTED`/`BLOCKED` gate outcomes
-and free-form inspector names, copying history verbatim.
-
-## Development
-
-```sh
-python -m unittest discover -s tests   # from the repo root
-```
-
-## Production lifecycle
-
-- **Single row per ticket id:** `add-ticket` on an existing id advances
-  `attempt` (and `status`, if given) in place; it never inserts a second row.
-- **`checkpoint --require-lease`** rejects a checkpoint from a non-holder or
-  an expired lease (without the flag, holder discipline is by convention).
-- **`release --ticket --holder`** frees the lease for re-claim; **`close`**
-  is the atomic end of the lifecycle (final checkpoint +
-  status/gate/closed_date + lease release).
-- Note: `connect()` opens the DB read-write (WAL) — for read-only
-  inspection of a live DB use `mode=ro&immutable=1` via sqlite3 directly.
+- [`kranial/KRANIAL_SEAT_GUIDE.md`](kranial/KRANIAL_SEAT_GUIDE.md) —
+  seat lifecycle: claim, checkpoint, evidence, gate, close, contention,
+  resume drill. Read before a first claim.
+- [`docs/POLL.md`](docs/POLL.md) — poll configuration, cadence,
+  quiet hours, standing tickets, limits, and false-positive guards.
+- [`docs/OPENCODE.md`](docs/OPENCODE.md) — OpenCode adapter: pre-tool
+  check, wrapper, native MCP, hooks status, detection source of truth.
+- [`docs/MCP.md`](docs/MCP.md) — MCP tools and trust boundary.
+- [`docs/parent-tickets.md`](docs/parent-tickets.md) — parent/child
+  order, coordination lease, final gate.
+- [`docs/benchmark-compaction.md`](docs/benchmark-compaction.md) —
+  retention benchmark method and results.
+- [`docs/GUIDED_SETUP.md`](docs/GUIDED_SETUP.md) — guided setup guide.
+- [`docs/cleanup.md`](docs/cleanup.md) — cleanup preview/execute.
 
 ## License
 
-Kranial is licensed under the [Apache License, Version 2.0](LICENSE).
-See the `LICENSE` file for the full text, and `NOTICE` for attribution information. Copyright 2026 Reworked Pte Ltd.
-
-## Evidence levels
-
-How the claims in this README are backed:
-
-- **Verified by test** — covered by the automated test suite
-  (`python -m unittest discover -s tests`, 290 tests passing at time of
-  writing, 2026-12-31).
-- **Verified by run** — exercised end to end on a scratch database or
-  in a container, with output recorded (e.g. Radiance GPU validation
-  2026-12-26 — Acer Swift 7840U/780M gfx1103, CachyOS, Docker,
-  MiniCPM5-2B IQ8R, loaded 2.1s, 2.97GiB, decode 22.75 tok/s, prompt
-  199.7, TTFT 106ms; Radiance host-backend smoke, 2026-12-26;
-  lifecycle detect/setup/update/archive smoke).
-- **Recipe only** — the plan is implemented and printed by
-  `setup --plan`, but no install has been run on that hardware yet
-  (Brilliance).
-- **Planned** — intended, not implemented. Labelled as such above.
-
-*Describes the current alpha on the `main` branch; behaviour may change before a tagged release.*
+Apache-2.0. See `LICENSE`.
