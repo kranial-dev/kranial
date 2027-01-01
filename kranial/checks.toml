@@ -1,0 +1,69 @@
+# DRAFT inventory for Step 2 — values copied from code, not yet validated schema.
+
+[forbidden]
+# lifecycle.py:242-247 HYGIENE_RULES sanitization; __init__.py:48-49
+# (dashboard.html excluded from candidate clone); direction file carries wording.
+sanitized_terms = ["dogfood"]
+replacement_terms = ["Production lifecycle"]
+# Stale-text scan tokens (parent order Step 5 / dispatch acceptance)
+stale_tokens = ["a13", "a14", "Pi", "Downloads", "TICKETS"]
+# hygiene.md: never print env/secrets; token/secret values redacted
+secret_pattern_markers = ["*_TOKEN", "*_KEY", "*_SECRET", "*_PASSWORD", "KRANIAL_PYPI_TOKEN"]
+
+[evidence]
+# owner: policy.toml [gates] default_evidence_kind
+# cli.py:313 — default kind for --evidence-file / checkpoint evidence
+# lifecycle.py:1223-1229, 2602-2607 — auto_close tickets re-hash latest-per-path
+# evidence on checkpoint/gate; failure blocks the write.
+auto_close_rehash = true
+
+[acceptance]
+# owner: policy.toml [tickets] (packet sizes, ticket_new_max_chars)
+# lifecycle.py:412 — `ticket new` input cap
+
+[packet_profile]
+# lifecycle.py:1656-1667 build_packet; cli.py:372-387
+# Sections rendered by _render_packet_text (lifecycle.py:1833+) — field list
+# to be pinned in Step 2 from build_packet, not invented here.
+# owner: policy.toml [tickets] packet_default_max_chars
+# lifecycle.py:215-219 _PROFILE_SAFE_CONFIG_KEYS — profile show exposes these
+# config keys (presence only, no values) plus hygiene rules (lifecycle.py:340).
+profile_safe_config_keys = ["lease_ttl_seconds", "heartbeat_threshold_minutes", "age_threshold_hours", "dashboard_out", "dashboard_port"]
+
+[kranial_publish]
+# Source: lifecycle.py:232-290 HYGIENE_RULES (Kranial-specific items only;
+# universal items are in hygiene.md, not repeated here).
+signed_commits_as = "kranial-dev"
+signing_note = "Config pinned per clone; verify signature on the published commit page, not just locally."
+co_author_trailer = "none, ever"
+sanitize_public_copy = true
+sanitize_note = "No wife/family references (mention only 'the laptop'), no internal seat names, private paths, gate tokens or internal vocabulary; verify zero hits on the published page."
+one_public_commit_per_day = true
+alpha_revisions_until_external_users_confirm = true
+release_matrix = ["repo", "PyPI", "site/README", "fresh-install verification"]
+fresh_user_path = ["install", "setup/DB", "seat guide", "injection", "smoke ticket"]
+dashboard_html = "excluded, untouched, never committed (test-suite rewrite is not a change to ship)"
+
+[dashboard]
+# dashboard.py:206-302 _render_dashboard tables: Health, Counts, Tickets,
+# Leases, Checkpoints, Gates, Stalled, Agents, Stack, Metrics, Sweep.
+# dashboard.py:36-179 _dashboard_data shape: generated_at, db_path, db_sha256,
+# table_counts, tickets, leases, checkpoints, gates, stalled, agents,
+# stack_latest, metrics, sweep, stall_thresholds.
+required_sections = ["Health", "Counts", "Tickets", "Leases", "Checkpoints", "Gates", "Stalled", "Agents", "Stack", "Metrics", "Sweep"]
+default_limit = 20
+
+[budgets]
+# Role -> ceiling. Every composition role must map (render.ROLE_BUDGET_KEYS);
+# unknown role with no mapping = validation ERROR, never unlimited.
+orchestrator-starter = 4150
+orchestrator = 4150
+worker = 2900
+builder = 2900
+inspector = 2150
+qa = 2150
+gatekeeper = 2000
+custom = 2900
+
+[headers]
+keep_keywords = ["Hygiene", "Builder", "QA", "Gatekeeper", "Orchestrator", "Decomposer", "Router", "Inspector"]

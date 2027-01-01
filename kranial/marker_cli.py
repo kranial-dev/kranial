@@ -102,7 +102,7 @@ def _print_marker_result(result, json_mode=False):
     else:
         print(f"{result.get('status')}: {result.get('path')} "
               f"version={result.get('version')} hash={result.get('hash')}"
-              + (f" role={result['role']} template={result.get('template_version')}"
+              + (f" role={result['role']}"
                  if result.get('role') else ""))
         if result.get('template_from') is not None and result.get('template_from') != result.get('template_version'):
             print(f"  template: {result['template_from']} -> {result.get('template_version')} (migrated)")

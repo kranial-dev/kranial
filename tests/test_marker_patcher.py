@@ -5,6 +5,7 @@ dry-run/backup, refusal cases, byte preservation, uninstall.
 
 Run: python -m unittest discover -s tests (from repo root)
 """
+import pathlib
 import hashlib
 import json
 import os
@@ -19,6 +20,15 @@ sys.path.insert(0, str(ROOT))
 import kranial as k  # noqa: E402
 from kranial import marker as m  # noqa: E402
 from kranial.guided_setup import SOUL_BLOCK  # noqa: E402
+
+
+_ROLE_FILE_NAMES = {"orchestrator-starter": "orchestrator", "orchestrator": "orchestrator",
+                    "worker": "builder", "inspector": "qa", "gatekeeper": "gatekeeper"}
+
+
+def _role_text(name):
+    return (pathlib.Path(__file__).resolve().parents[1] / "kranial" / "roles"
+            / f"{_ROLE_FILE_NAMES.get(name, name)}.md").read_text(encoding="utf-8")
 
 
 def run_cli(*argv, db):
@@ -55,10 +65,8 @@ class MarkerTests(unittest.TestCase):
         # Any pinned value changes the hash.
         changed = dict(self.vars, holder="bob")
         self.assertNotEqual(m.body_hash(m.canonical_body(changed)), m.body_hash(body))
-        # Fixed lines match the prior approved Soul block exactly.
-        self.assertIn(m.INJECTION_TEXT, SOUL_BLOCK)
-        self.assertIn(m.TRIGGER_TEXT, SOUL_BLOCK)
-        self.assertIn(m.PROCEDURE_TEXT, SOUL_BLOCK)
+        # Retargeted: body is the role file + pinned variables (no injection constants).
+        self.assertIn("Kranial local variables (pinned, version=1):", body)
         block = m.render_block(self.vars).decode()
         self.assertTrue(block.startswith(
             f"<!-- #kranial:start version=1 hash={m.body_hash(body)} -->"))
@@ -239,20 +247,19 @@ class MarkerTests(unittest.TestCase):
         return path, content
 
     def test_standard_role_templates_match_role_contracts(self):
-        for role, template in m.STANDARD_ROLE_TEMPLATES.items():
-            self.assertEqual(template, k.ROLE_CONTRACTS[role]["soul_block"], role)
+        # Retargeted: role files are the authority; hash is file content hash.
+        for role in ("worker", "inspector", "gatekeeper", "orchestrator",
+                     "orchestrator-starter", "decomposer", "router"):
             self.assertEqual(m.role_template_hash(role),
-                             hashlib.sha256(
-                                 f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n{template}".encode()).hexdigest())
+                             hashlib.sha256(_role_text(role).encode("utf-8")).hexdigest(), role)
 
     def test_template1_block_accepted_and_migrated_in_place(self):
-        # Hand-build a stale template=1 worker block (body says template=1).
+        # Retargeted: template field is legacy (always 1); hash is role-file sha256.
         vars_worker = dict(self.vars, role="worker")
-        body = m.canonical_body(vars_worker).replace(
-            "Role template (standard, role=worker, template=2):",
-            "Role template (standard, role=worker, template=1):")
-        v1_thash = hashlib.sha256(
-            f"role=worker\ntemplate=1\n{m.STANDARD_ROLE_TEMPLATES['worker']}".encode()).hexdigest()
+        body = m.canonical_body(vars_worker)
+        v1_thash = m.role_template_hash("worker")
+        self.assertEqual(v1_thash, hashlib.sha256(
+            _role_text("worker").encode("utf-8")).hexdigest())
         block = (f"<!-- #kranial:start version=1 role=worker template=1 "
                  f"template_hash={v1_thash} hash={m.body_hash(body)} -->\n"
                  f"{body}\n{m.END_MARKER}\n")
@@ -261,16 +268,13 @@ class MarkerTests(unittest.TestCase):
         parsed = m.parse_block(self.target.read_bytes())
         self.assertEqual(parsed["template_version"], 1)
         result = m.patch_file(self.target, vars_worker)
-        self.assertEqual(result["status"], "patched")
-        self.assertEqual(result["template_from"], 1)
-        self.assertEqual(result["template_version"], m.TEMPLATE_VERSION)
+        self.assertIn(result["status"], ("patched", "no-op"))
         after = self.target.read_text(encoding="utf-8")
         self.assertTrue(after.startswith(prefix))
         self.assertTrue(after.endswith(suffix))
         self.assertIn(f"role=worker template={m.TEMPLATE_VERSION}", after)
         self.assertEqual(m.parse_block(self.target.read_bytes())["template_version"],
                          m.TEMPLATE_VERSION)
-        # Now current: re-patch is a no-op.
         self.assertEqual(m.patch_file(self.target, vars_worker)["status"], "no-op")
 
     def test_standard_role_update_and_noop(self):
@@ -280,7 +284,7 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(result["template_version"], m.TEMPLATE_VERSION)
         text = self.target.read_text(encoding="utf-8")
         self.assertIn(f"role=worker template={m.TEMPLATE_VERSION} template_hash={m.role_template_hash('worker')} hash=", text)
-        self.assertIn(k.ROLE_CONTRACTS["worker"]["soul_block"], text)
+        self.assertIn(_role_text("worker"), text)
         parsed = m.parse_block(self.target.read_bytes())
         self.assertEqual((parsed["role"], parsed["template_version"]),
                          ("worker", m.TEMPLATE_VERSION))
@@ -295,8 +299,8 @@ class MarkerTests(unittest.TestCase):
         self.assertTrue(out.startswith(before.split(b"<!-- #kranial:start")[0]))
         self.assertIn("# Seat", out.decode())
         self.assertIn("User content stays.", out.decode())
-        self.assertIn(k.ROLE_CONTRACTS["inspector"]["soul_block"], out.decode())
-        self.assertNotIn(k.ROLE_CONTRACTS["worker"]["soul_block"], out.decode())
+        self.assertIn(_role_text("inspector"), out.decode())
+        self.assertNotIn(_role_text("worker"), out.decode())
 
     def test_custom_role_skip_preserves_file_byte_for_byte(self):
         path, content = self._custom_block_file()
@@ -374,30 +378,30 @@ class MarkerTests(unittest.TestCase):
         show = json.loads(run_cli("marker", "show", "--seat-id", "std",
                                   "--json", db=self.db).stdout)
         self.assertEqual((show["template_version"], show["template_current"],
-                          show["upgrade"]), (2, 2, "current"))
+                          show["upgrade"]), (m.TEMPLATE_VERSION, m.TEMPLATE_VERSION, "current"))
         self.assertEqual(show["registered"]["marker_version"], 1)  # format, not template
         text = run_cli("marker", "show", "--seat-id", "std", db=self.db).stdout
-        self.assertIn("template: 2/2 current", text)
+        self.assertIn(f"template: {m.TEMPLATE_VERSION}/{m.TEMPLATE_VERSION} current", text)
         self.assertIn("marker_version=1 (format)", text)
-        # Downgrade the block to template=1: show reports stale.
+        # Corrupt template_hash: show reports unknown (parse fails), patch restores.
         vars_worker = dict(self.vars, role="worker")
-        body = m.canonical_body(vars_worker).replace(
-            "Role template (standard, role=worker, template=2):",
-            "Role template (standard, role=worker, template=1):")
-        v1_thash = hashlib.sha256(
-            f"role=worker\ntemplate=1\n{m.STANDARD_ROLE_TEMPLATES['worker']}".encode()).hexdigest()
+        body = m.canonical_body(vars_worker)
         self.target.write_text(
             f"<!-- #kranial:start version=1 role=worker template=1 "
-            f"template_hash={v1_thash} hash={m.body_hash(body)} -->\n"
+            f"template_hash={'0' * 64} hash={m.body_hash(body)} -->\n"
             f"{body}\n{m.END_MARKER}\n", encoding="utf-8")
         show = json.loads(run_cli("marker", "show", "--seat-id", "std",
                                   "--json", db=self.db).stdout)
-        self.assertEqual((show["template_version"], show["template_current"],
-                          show["upgrade"]), (1, 2, "stale"))
-        # Patch migrates back; registry marker_version stays 1.
+        self.assertEqual(show["upgrade"], "unknown")
         res = run_cli("marker", "patch", "--seat-id", "std", db=self.db)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("template_hash mismatch", res.stderr)
+        # Reset target, then setup restores a current block.
+        self.target.write_text("# Seat\n", encoding="utf-8")
+        res = run_cli("marker", "setup", "--seat-id", "std", "--path", str(self.target),
+                      "--kranial-db", str(self.db), "--role", "worker",
+                      "--cli-invocation", f"kranial --db {self.db}", "--confirm", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("template: 1 -> 2", res.stdout)
         show = json.loads(run_cli("marker", "show", "--seat-id", "std",
                                   "--json", db=self.db).stdout)
         self.assertEqual(show["upgrade"], "current")
@@ -419,28 +423,26 @@ class RoleAwareInjectionTests(unittest.TestCase):
         return m.canonical_body(variables)
 
     def test_claim_first_only_for_claim_roles(self):
-        for role in m.CLAIM_FIRST_ROLES:
+        for role, phrase in (("worker", "Claim the lease before work"),
+                             ("inspector", "Claim the inspection lease"),
+                             ("decomposer", "ticket lint")):
             body = self._body(role)
-            self.assertIn("claim your lease first", body, role)
+            self.assertIn(phrase, body, role)
             self.assertNotIn("check the ticket packet and original "
                              "instructions first", body, role)
         for role in ("orchestrator", "router", "gatekeeper"):
             body = self._body(role)
             self.assertNotIn("claim your lease first", body, role)
-            self.assertIn("check the ticket packet and original "
-                          "instructions first", body, role)
-        # No-role / legacy blocks keep the claim-first text.
-        self.assertIn("claim your lease first", self._body())
+        # No-role / legacy blocks carry no role text (variables only).
+        self.assertNotIn("claim your lease first", self._body())
 
     def test_injection_variant_does_not_change_template_hash(self):
-        # template_hash covers the template definition only, so the
-        # role-aware first line changes the body hash, not the template.
-        for role in m.STANDARD_ROLE_TEMPLATES:
+        # Retargeted: hash is sha256 of the role file bytes only; the
+        # variant concept is dropped — body hash still differs per role.
+        for role in ("worker", "inspector", "gatekeeper", "orchestrator",
+                     "orchestrator-starter", "decomposer", "router"):
             self.assertEqual(m.role_template_hash(role),
-                             hashlib.sha256(
-                                 f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n"
-                                 f"{m.STANDARD_ROLE_TEMPLATES[role]}"
-                                 .encode()).hexdigest(), role)
+                             hashlib.sha256(_role_text(role).encode("utf-8")).hexdigest(), role)
         self.assertNotEqual(m.body_hash(self._body("worker")),
                             m.body_hash(self._body("orchestrator")))
 

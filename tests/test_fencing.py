@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fencing (schema v10), inspector gate, auto-release on close, and
 orchestrator marker tests. Scratch DBs only — never the live DB."""
+import pathlib
 import json
 import re
 import subprocess
@@ -13,6 +14,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import kranial as k  # noqa: E402
 from kranial import marker as m  # noqa: E402
+
+
+_ROLE_FILE_NAMES = {"orchestrator-starter": "orchestrator", "orchestrator": "orchestrator",
+                    "worker": "builder", "inspector": "qa", "gatekeeper": "gatekeeper"}
+
+
+def _role_text(name):
+    return (pathlib.Path(__file__).resolve().parents[1] / "kranial" / "roles"
+            / f"{_ROLE_FILE_NAMES.get(name, name)}.md").read_text(encoding="utf-8")
 
 
 def run_cli(*argv, db):
@@ -250,17 +260,10 @@ class OrchestratorMarkerTests(unittest.TestCase):
     def test_orchestrator_contract_distinct_from_router(self):
         orch, rout = k.ROLE_CONTRACTS["orchestrator"], k.ROLE_CONTRACTS["router"]
         self.assertTrue(orch["optional"] and rout["optional"])
-        self.assertNotEqual(orch["soul_block"], rout["soul_block"])
-        self.assertIn("Orchestrator:", orch["soul_block"])
-        self.assertIn("router is an optional layer only", orch["soul_block"])
-        self.assertIn("not a forced sub-pass", orch["soul_block"])
-        self.assertIn("records the routing flow in the DB", orch["soul_block"])
-        self.assertIn("harness transports", orch["soul_block"])
-        self.assertIn("single marker block", orch["soul_block"].lower())
-        self.assertTrue(any("Never record an acceptance gate" in d or
-                            "Record an acceptance gate" in d
-                            for d in orch["does_not"]))
-        self.assertEqual(orch["soul_block"], m.STANDARD_ROLE_TEMPLATES["orchestrator"])
+        self.assertNotEqual(_role_text("orchestrator"), _role_text("router"))
+        self.assertIn("Dispatch each child to exactly one named teammate", _role_text("orchestrator"))
+        self.assertIn("One named worker only", _role_text("router"))
+        self.assertIn("routing is not a gate", _role_text("router"))
 
     def test_orchestrator_marker_patch_injects_and_is_noop(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,10 +277,10 @@ class OrchestratorMarkerTests(unittest.TestCase):
             self.assertEqual(result["status"], "injected")
             text = target.read_text(encoding="utf-8")
             self.assertIn(f"role=orchestrator template={m.TEMPLATE_VERSION}", text)
-            self.assertIn("Orchestrator:", text)
+            self.assertIn("# Orchestrator", text)
             self.assertEqual(m.patch_file(target, variables)["status"], "no-op")
 
     def test_worker_and_inspector_templates_carry_fence_rules(self):
-        self.assertIn("Use the fence returned by claim", m.STANDARD_ROLE_TEMPLATES["worker"])
+        self.assertIn("Fence/evidence/verify/policy details", _role_text("worker"))
         self.assertIn("validates the fence and an unexpired lease, not the claim holder",
-                      m.STANDARD_ROLE_TEMPLATES["inspector"])
+                      _role_text("inspector"))

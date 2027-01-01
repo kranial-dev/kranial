@@ -4,7 +4,7 @@
 
 CI runs the test suite on Python 3.10, 3.11, 3.12, and 3.13.
 
-> **Status: alpha, version `0.1.0a22`. Community-supported. No support
+> **Status: alpha, version `0.1.0a23`. Community-supported. No support
 > commitment and no SLA.** Expect rough edges and breaking changes between
 > alpha releases. Issues and pull requests are welcome; response times are
 > best-effort.
@@ -426,8 +426,8 @@ Prerequisites: **Python 3.10+** (CI-tested on 3.10, 3.11, 3.12, and
 ```sh
 python -m venv .venv && source .venv/bin/activate   # PowerShell: .venv\Scripts\Activate.ps1
 # fish: python -m venv .venv && source .venv/bin/activate.fish
-pip install --pre kranial          # or pin: pip install "kranial==0.1.0a22"
-kranial --version                  # prints 0.1.0a22, exit 0
+pip install --pre kranial          # or pin: pip install "kranial==0.1.0a23"
+kranial --version                  # prints 0.1.0a23, exit 0
 kranial --help
 ```
 
@@ -459,7 +459,7 @@ fails, fix that step before continuing — do not skip ahead.
 1. **Install.** Install the CLI from PyPI (alpha):
 
    ```sh
-   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a22"
+   pip install --pre kranial   # or pin: pip install "kranial==0.1.0a23"
    kranial --version
    kranial --help
    ```
@@ -609,11 +609,64 @@ Roles are contracts, not required seats: seven contracts —
 the optional `router`, `orchestrator`, and `orchestrator-starter`
 (recommended multi-seat default) — stored in `agent_profile.role`. The novice
 default is one seat, one model, roles worn as passes, with
-structural gate separation and a human final gate. The Production
-lifecycle for every ticket is the same: read the seat guide, claim
-first, checkpoint after each completed step with `--require-lease`
-and the claim fence, record evidence with hash, stop at the named
-gate, and let a different seat record the gate and run `verify`.
+structural gate separation and a human final gate.
+
+### File-driven roles
+
+Seat instructions are plain files, not Python strings or JSON. A rendered
+seat file is assembled, in order, from whole files only — no inference,
+no conditional blocks:
+
+- `kranial/hygiene.md` — shared hygiene, all seats.
+- `kranial/roles/<role>.md` — role procedure (orchestrator, builder,
+  qa, gatekeeper, decomposer, router).
+- `kranial/directions/<direction>.md` — direction behaviour (for example
+  framework production or a game-production direction).
+- `kranial/teams/<project>.md`, `kranial/workers/<direction>.md`,
+  `projects/<project>/deltas/<seat>.md` — team list, worker clauses,
+  and per-seat deltas (specialty included).
+- `composition.toml` — one per project home, the single source for that
+  project: `[seat."<name>"]` entries list `files` in render order.
+  A project composition replaces the packaged default whole; there is
+  no merge. Thresholds live in `policy.toml`, checks in `checks.toml`
+  (including per-role byte budgets), first-run defaults in `setup.toml`.
+
+Render and apply from the project home:
+
+```sh
+kranial render show --seat <name> --home <project-home>
+kranial render check --seat <name> --home <project-home>   # exit 0 ok, 1 validation, 2 over budget
+kranial render diff --seat <name> --home <project-home> --target <seat-file>
+kranial render apply --seat <name> --home <project-home> --target <seat-file> [--dry-run]
+```
+
+`check`/`diff` validate and report only — tool calls (claim, checkpoint)
+never rewrite a seat file mid-session. `apply` validates before writing,
+writes atomically (temp file + replace), backs up first (bounded, oldest
+pruned), and updates the registry `marker_hash` (whole-file SHA-256 of
+canonical UTF-8/LF bytes) only on a successful write; a bad edit keeps
+last-known-good. Tool calls report a hash change with "re-read if
+mid-session"; apply runs at setup, session start, manual apply, or
+pre-claim. Byte budgets per role live in `checks.toml` `[budgets]`
+(orchestrator-starter/orchestrator 4150, worker/builder 2900, inspector/qa
+2150, gatekeeper 2000, custom 2900); a custom role needs an explicit
+`budget_key` or `budget` — an unknown role with no mapping is an error,
+never unlimited. The old marker-template authority is deleted:
+`marker_hash` is the whole-file hash and `marker_version` is retired.
+
+Behaviour is tuned by editing these files. Tool versions change only
+for mechanism, schema, CLI, or security changes. Direction, team, and
+hardware packs are importable file packs: a pack is a directory with
+`directions/<direction>.md`, optional `teams/<project>.md` and
+`workers/<direction>.md`, seat `deltas/*.md`, and its share of
+`composition.toml` entries — copy it in, point a project composition
+at it, and run `render check`.
+
+The Production lifecycle for every ticket is the same: read the seat
+guide, claim first, checkpoint after each completed step with
+`--require-lease` and the claim fence, record evidence with hash, stop
+at the named gate, and let a different seat record the gate and run
+`verify`.
 
 Depth: [`kranial/KRANIAL_SEAT_GUIDE.md`](kranial/KRANIAL_SEAT_GUIDE.md)
 and [`kranial/ROLES.md`](kranial/ROLES.md).

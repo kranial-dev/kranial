@@ -1,8 +1,16 @@
-# Kranial roles & topology (T-KRANIAL-ROLES-TOPOLOGY)
+# Kranial roles & topology
 
 **Roles are contracts, not required seats.** A role is a set of
 responsibilities, inputs, outputs, and forbidden actions (below, and
-machine-readable via `python kranial.py roles show --role <role>`).
+machine-readable via `kranial roles show --role <role>`).
+
+**File-driven sources (current).** Role behaviour is plain Markdown in
+`kranial/roles/<role>.md`, assembled with `kranial/hygiene.md`, a
+direction file, and per-seat deltas by the project's `composition.toml`
+(whole files only, in listed order). `kranial roles show` prints the
+contract plus the role file path; there are no embedded soul blocks or
+template versions — the content hash is the version. Render with
+`kranial render check|diff|apply --seat <name> --home <project-home>`.
 One seat may wear several roles on different passes; several seats may
 share one role. A seat needs only to be registered
 (`agent add`) and to claim/checkpoint under its current role. Roles

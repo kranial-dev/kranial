@@ -1,0 +1,98 @@
+# DRAFT inventory for Step 2 — values copied from code, not yet validated schema.
+# Each value names its source file:line in a comment. Precedence today:
+# explicit CLI arg > env var > config key > built-in default (config.py:113-129).
+
+[lease]
+# cli.py:262, 270, 316; poll.py:74 DEFAULT_TICKET_TTL_SECONDS; setup.py:36
+default_ttl_seconds = 900
+# cli.py:91 — setup first-run guidance: silent job answer + 300s buffer, else 900
+silent_job_buffer_seconds = 300
+
+[poll]
+# poll.py:70-78 (named thresholds, pinned by tests)
+active_poll_seconds = 60
+idle_poll_seconds = 3600
+quiet_start_hour_sgt = 2
+quiet_end_hour_sgt = 5
+parked_idle_seconds = 900
+never_claimed_budget_seconds = 1200
+max_restarts = 2
+cooldown_seconds = 900
+history_interventions_per_ticket = 20
+# poll.py:79-81, 87-88
+history_version = 1
+history_filename = "poll-history.json"
+terminal_statuses = ["PASS"]
+ready_statuses = ["ready", "working"]
+
+[stall]
+# dashboard.py:424-429, 594-602; cli.py:109-114, 150-154, 172-175
+heartbeat_threshold_minutes = 30
+age_threshold_hours = 24
+
+[checkpoint]
+# lifecycle.py:1262-1264 POLICY_LEVELS / DEFAULT_POLICY; cli.py:319
+policy_levels = ["light", "batch", "standard"]
+default_policy = "standard"
+# lifecycle.py:24 CHECKPOINT_PAGE_SIZE; cli.py:6
+page_size = 20
+
+[tickets]
+# roles.py:264 TICKET_KINDS; lifecycle.py:509 STRUCTURE_KINDS (same list)
+kinds = ["task", "parent", "instance", "qa", "publish", "standing"]
+# cli.py:245 — add-ticket default kind
+default_kind = "task"
+# cli.py:251 — auto-close flag default 0; lifecycle.py:781-786, 2605-2607
+default_auto_close = 0
+# lifecycle.py:412 TICKET_NEW_MAX_CHARS
+ticket_new_max_chars = 800
+# lifecycle.py:1590 PACKET_STATE_LIMIT_CHARS
+packet_state_limit_chars = 4000
+# lifecycle.py:1629-1631; cli.py:377-381
+packet_default_max_chars = 8000
+packet_min_max_chars = 256
+# lifecycle.py:21; cli.py:385, 411
+original_instructions_preview_chars = 2000
+# roles.py:63, 119 — ticketed surgical retries, default 3
+default_surgical_retries = 3
+
+[gates]
+# lifecycle.py:34 DEFAULT_GATEKEEPER; cli.py:86, 441
+default_gatekeeper = "HUMAN"
+# gate names in use: cli.py:425-437 (HUMAN/REVIEWER/LEAD), lifecycle.py:2462-2463
+gate_names = ["HUMAN", "REVIEWER", "LEAD"]
+outcomes = ["APPROVED", "REJECTED", "BLOCKED"]
+# cli.py:313, 312 — evidence kind default
+default_evidence_kind = "report"
+
+[verify]
+# lifecycle.py:1927-1929; cli.py:395-400
+default_timeout_seconds = 30
+default_max_output_chars = 500
+
+[orchestrator]
+# Heartbeat-reading + per-ticket TTL detail lives here / in profile / packet —
+# NOT rendered except the single dispatch bullet in roles/orchestrator.md.
+# cli.py:261-270, 314-316; poll.py:74; lifecycle.py:628-633
+heartbeat_reading = "fresh heartbeat within ticket TTL + unexpired lease, no new checkpoint = long silent step; stale past TTL (lease expired) = stalled"
+per_ticket_ttl_flag = "ttl_seconds / --ttl-seconds on claim, heartbeat and checkpoint renewal; never rely on default_ttl_seconds for a single ticket"
+
+[dashboard]
+# dashboard.py:454-460; cli.py:109, 150, 220, 459
+port_min = 1
+port_max = 65535
+port_default = 8765
+host_default = "127.0.0.1"
+max_fallbacks = 10
+default_limit = 20
+default_out = "dashboard.html"
+# dashboard.py:378 — rendered page min width
+min_width_px = 1100
+
+[cleanup]
+# cleanup.py:23-26
+categories = ["active-use", "keep", "archive", "delete-eligible", "unknown"]
+selections = ["keep", "archive", "delete", "unselected"]
+layout_subdirs = ["data", "workspace", "evidence", "archives", "backups", "shared"]
+# NOTE: no numeric retention/archive age found in cleanup.py — age is
+# caller-driven (dashboard/sweep age_threshold_hours above). Flag for Step 2.

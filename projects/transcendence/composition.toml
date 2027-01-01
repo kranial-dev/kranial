@@ -1,0 +1,118 @@
+# Project composition: transcendence only. Replaces packaged seat entries whole, no merge.
+
+[seat."Transcendence Lead"]
+role = "orchestrator-starter"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/orchestrator.md",
+  "kranial/directions/transcendence-game.md",
+  "teams/transcendence.md",
+]
+
+[seat."Carrie"]
+role = "gatekeeper"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/gatekeeper.md",
+  "kranial/directions/transcendence-game.md",
+  "deltas/carrie.md",
+]
+
+[seat."Sherry"]
+role = "worker"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/transcendence-game.md",
+  "kranial/workers/transcendence.md",
+  "deltas/sherry.md",
+]
+
+[seat."Terra Designer"]
+role = "worker"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/transcendence-game.md",
+  "kranial/workers/transcendence.md",
+  "deltas/terra-designer.md",
+]
+
+[seat."Terra Writer"]
+role = "worker"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/transcendence-game.md",
+  "kranial/workers/transcendence.md",
+  "deltas/terra-writer.md",
+]
+
+[seat."Terra Art"]
+role = "worker"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/transcendence-game.md",
+  "kranial/workers/transcendence.md",
+  "deltas/terra-art.md",
+]
+
+[seat."Terra Sound"]
+role = "worker"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/transcendence-game.md",
+  "kranial/workers/transcendence.md",
+  "deltas/terra-sound.md",
+]
+
+[seat."Terra QA"]
+role = "inspector"
+project = "transcendence"
+project_home = "D:/Agents/Shared/kranial-projects/transcendence"
+db_path = "D:/Agents/Shared/kranial-projects/transcendence/data/kranial.sqlite"
+repo = "D:/Transcendence"
+shared_folder = "D:/Agents/Shared"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/qa.md",
+  "kranial/directions/transcendence-game.md",
+  "deltas/terra-qa.md",
+]

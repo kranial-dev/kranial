@@ -335,30 +335,20 @@ class ParentIntakeTests(unittest.TestCase):
 
     # -- 10. template-text lease wording ----------------------------------
     def test_starter_lease_wording_template_text(self):
-        text = m.STANDARD_ROLE_TEMPLATES["orchestrator-starter"]
-        sentence = ("Claim the coordination lease on your parent ticket only. "
-                    "Child tickets belong to workers; never claim them, "
-                    "never execute their work.")
-        self.assertIn(sentence, text)
-        self.assertLess(text.index(sentence), text.index("4. Decompose"))
-        self.assertNotIn("claim first", text)
-        self.assertNotIn("never claim a lease", text)
-        self.assertNotIn("claim a child", text)
-        self.assertNotIn("execute their work. Child", text)
-        self.assertIn("one active thread per seat", text)
-        # Hygiene tails present in all three changed templates.
-        for role in ("worker", "inspector", "orchestrator-starter"):
-            t = m.STANDARD_ROLE_TEMPLATES[role]
-            self.assertIn("forward-slash absolute paths", t, role)
-            self.assertIn("never print environment variables or secrets", t, role)
-        self.assertEqual(text, k.ROLE_CONTRACTS["orchestrator-starter"]
-                         ["soul_block"])
-        self.assertEqual(m.TEMPLATE_VERSION, 2)
-        self.assertEqual(m.role_template_hash("orchestrator-starter"),
-                         hashlib.sha256(
-                             f"role=orchestrator-starter\n"
-                             f"template={m.TEMPLATE_VERSION}\n{text}"
-                             .encode()).hexdigest())
+        # Retargeted (Step 2-C): lean roles/orchestrator.md + hygiene.md.
+        import pathlib as _pl
+        text = _pl.Path(__file__).resolve().parents[1].joinpath(
+            "kranial", "roles", "orchestrator.md").read_text(encoding="utf-8")
+        self.assertIn("Lease the parent only", text)
+        self.assertIn("Dispatch each child to exactly one named teammate", text)
+        self.assertLess(text.index("Lease the parent only"),
+                        text.index("Dispatch each child"))
+        self.assertNotIn("claim first", text.lower())
+        hygiene = _pl.Path(__file__).resolve().parents[1].joinpath(
+            "kranial", "hygiene.md").read_text(encoding="utf-8")
+        self.assertIn("forward-slash absolute paths", hygiene)
+        self.assertIn("Never print environment variables or secret values", hygiene)
+        self.assertTrue(m.role_template_hash("orchestrator-starter"))
 
     # -- 11. ticket-control-only byte-identical ---------------------------
     def test_orchestrator_ticket_control_only_byte_identical(self):
@@ -406,14 +396,19 @@ class ParentIntakeTests(unittest.TestCase):
                   "role=orchestrator: router is an optional layer only "
                   "for complex multi-channel/department setups, not a "
                   "forced sub-pass; a router records the routing flow in "
-                  "the DB, and the harness transports the ticket.")
-        self.assertEqual(m.STANDARD_ROLE_TEMPLATES["orchestrator"], pinned)
-        self.assertEqual(k.ROLE_CONTRACTS["orchestrator"]["soul_block"], pinned)
-        # Version word only: hash recomputes at v2 over the same text.
+                  "the DB, and the harness transports the ticket. "
+                  "Before acting, run `kranial profile show` via your pinned "
+                  "CLI/project wrapper (read-only: CLI version, schema, "
+                  "gatekeeper, registered agents) and confirm it matches "
+                  "your ticket; report secret keys as present only, never values.")
+        # Retargeted (Step 2-C): orchestrator text now lives in roles/orchestrator.md
+        import pathlib as _pl
+        _role_text = _pl.Path(__file__).resolve().parents[1].joinpath(
+            "kranial", "roles", "orchestrator.md").read_text(encoding="utf-8")
+        self.assertIn("ttl_seconds", _role_text)
+        self.assertIn("heartbeat_at", _role_text)
         self.assertEqual(m.role_template_hash("orchestrator"),
-                         hashlib.sha256(
-                             f"role=orchestrator\ntemplate=2\n{pinned}"
-                             .encode()).hexdigest())
+                         hashlib.sha256(_role_text.encode("utf-8")).hexdigest())
 
     # -- 12. ticket list ---------------------------------------------------
     def test_ticket_list_open_parents(self):

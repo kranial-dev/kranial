@@ -138,7 +138,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a22"
+    return "0.1.0a23"
 
 
 # ---------------------------------------------------------------- structure 2A
@@ -229,6 +229,18 @@ def _secret_config_keys(config):
                           "api_key", "apikey", "credential")))
 
 
+def _load_hygiene_rules():
+    """Hygiene bullets from kranial/hygiene.md (Step 2-C); [] if absent."""
+    import pathlib as _pl
+    _p = _pl.Path(__file__).with_name("hygiene.md")
+    if not _p.is_file():
+        return []
+    return [ln[2:].strip() for ln in _p.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+
+
+HYGIENE_RULES = _load_hygiene_rules()
+
+
 def build_profile(conn, *, config=None, db_path=None, now=None):
     """Read-only profile aggregation: config, agent_profile,
     gatekeeper_profile, and version, plus hygiene / signing / no-secret
@@ -270,6 +282,7 @@ def build_profile(conn, *, config=None, db_path=None, now=None):
         "hygiene": {"read_only": True, "writes_nothing": True,
                     "no_secret_values": True,
                     "secret_keys_present": secret_keys,
+                    "rules": HYGIENE_RULES,
                     "note": "profile show opens the DB read-only and "
                             "prints no environment variable or secret value; "
                             "presence is reported by key name only."},
@@ -324,6 +337,10 @@ def cmd_profile_show(args):
     print(f"hygiene: read-only, writes nothing, no secret values "
           f"(secret keys present: "
           f"{', '.join(profile['secret_keys_present']) or 'none'})")
+    print("hygiene rules (authoritative; Kranial hygiene, commit and "
+          "publish rules):")
+    for rule in profile["hygiene"]["rules"]:
+        print(f"  - {rule}")
     print("signing: reference-only (no signing key stored; evidence "
           "identity is SHA-256 of file bytes)")
     print(f"no-secret: {profile['no_secret']['reference']}")
@@ -787,6 +804,39 @@ def _child_summary(conn, row):
                                     "fence": _lease_fence(lease)}
                                    if lease else None)
     return summary
+
+
+def seat_check_report(seat_name, home=None, root=None):
+    """Check/report only (never rewrites). Returns 'seat file current (<hash>)'
+    or 'seat file changed: desired <h> vs current <h> — re-read if mid-session'.
+    Stubbed for live: no composition at a live home yet (Step 2-C scratch only)."""
+    try:
+        from pathlib import Path as _P
+        from .render import load_composition as _lc, diff_seat as _diff, render_seat as _rs
+        home = _P(home or os.environ.get("KRANIAL_HOME", "."))
+        root = _P(root or home.parent.parent)
+        comp = _lc(home / "composition.toml")
+        target = _P(os.environ.get("KRANIAL_AGENTS_PATH", home / "AGENTS.md"))
+        code = _diff(comp, seat_name, home, target, root)
+        if code == 0:
+            return f"seat file current for {seat_name}"
+        if code == 1:
+            return f"seat file changed for {seat_name} — re-read if mid-session"
+        return f"seat render check failed for {seat_name}"
+    except Exception as exc:  # check/report must never break the tool call
+        return f"seat render check skipped ({exc})"
+
+
+def seat_apply_pre_claim(seat_name, target_path, home=None, root=None, db_path=None):
+    """Apply at pre-claim only (setup/session start/manual). Returns apply code."""
+    from pathlib import Path as _P
+    from .render import load_composition as _lc, apply_seat as _apply
+    home = _P(home or os.environ.get("KRANIAL_HOME", "."))
+    root = _P(root or home.parent.parent)
+    comp = _lc(home / "composition.toml")
+    return _apply(comp, seat_name, home, _P(target_path),
+                  root / "kranial" / "checks.toml", home / "backups",
+                  packaged_dir=root, db_path=db_path)
 
 
 def cmd_add_ticket(args):

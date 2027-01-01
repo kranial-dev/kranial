@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """T-KRANIAL-MUSTFIX-PUBLISH must-fix batch. Scratch DBs only."""
+import pathlib
 import json
 import subprocess
 import sys
@@ -11,6 +12,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import kranial as k  # noqa: E402
 from kranial import marker as m  # noqa: E402
+
+
+_ROLE_FILE_NAMES = {"orchestrator-starter": "orchestrator", "orchestrator": "orchestrator",
+                    "worker": "builder", "inspector": "qa", "gatekeeper": "gatekeeper"}
+
+
+def _role_text(name):
+    return (pathlib.Path(__file__).resolve().parents[1] / "kranial" / "roles"
+            / f"{_ROLE_FILE_NAMES.get(name, name)}.md").read_text(encoding="utf-8")
 
 
 def run_cli(*argv, db):
@@ -35,49 +45,42 @@ GOOD_TICKET = """\
 
 class InjectionTests(unittest.TestCase):
     def test_numbered_positive_steps_and_common_rule(self):
-        for name, c in k.ROLE_CONTRACTS.items():
-            block = c["soul_block"]
-            self.assertTrue(block.startswith(name.capitalize()), name)
-            self.assertIn("1. ", block, name)
-            self.assertIn("Invent nothing: omit or use null for unknown "
-                          "hash, path, or evidence values", block, name)
-            self.assertIn("hashes come only from tools that compute them "
-                          "from file bytes", block, name)
-            self.assertIn("acceptance is a check or criterion unless a "
-                          "source hash is pinned from evidence", block, name)
-            self.assertIn("escalate when a required tool is missing",
-                          block, name)
-            self.assertEqual(block, m.STANDARD_ROLE_TEMPLATES[name], name)
+        # Retargeted: numbered steps live in builder/orchestrator/qa files;
+        # common rules live in hygiene.md (one owner each).
+        hygiene = (pathlib.Path(__file__).resolve().parents[1]
+                   / "kranial" / "hygiene.md").read_text(encoding="utf-8")
+        self.assertIn("Never invent a hash, path, evidence row or completion claim", hygiene)
+        for fname, needle in (("builder", "1. Feasibility preflight"),
+                              ("orchestrator", "1. Clarify before dispatch"),
+                              ("qa", "1. Claim the inspection lease")):
+            text = (pathlib.Path(__file__).resolve().parents[1]
+                    / "kranial" / "roles" / f"{fname}.md").read_text(encoding="utf-8")
+            self.assertIn(needle, text, fname)
 
     def test_orchestrator_positive_sequence_no_lease_priming(self):
-        block = k.ROLE_CONTRACTS["orchestrator"]["soul_block"]
+        block = _role_text("orchestrator")
         self.assertNotIn("never claim a lease", block.lower())
-        self.assertLess(block.index("Check the atomic packet"),
+        self.assertLess(block.index("Clarify before dispatch"),
                         block.index("ticket lint"))
         self.assertLess(block.index("ticket lint"),
-                        block.index("add-ticket"))
-        self.assertLess(block.index("add-ticket"),
-                        block.index("Verify the return from disk"))
-        self.assertLess(block.index("Verify the return from disk"),
-                        block.index("Stop at the named gate"))
-        self.assertIn("dispatch to exactly one named worker or decomposer",
-                      block)
+                        block.index("Dispatch each child"))
+        self.assertLess(block.index("Dispatch each child"),
+                        block.index("Verify returns from disk"))
+        self.assertIn("exactly one named teammate", block)
 
     def test_worker_and_inspector_sequences(self):
-        worker = k.ROLE_CONTRACTS["worker"]["soul_block"]
-        self.assertLess(worker.index("Preflight feasibility"),
-                        worker.index("claim first"))
-        self.assertLess(worker.index("Choose the checkpoint policy"),
-                        worker.index("claim first"))
-        self.assertLess(worker.index("claim first"),
-                        worker.index("Checkpoint per the chosen policy"))
-        self.assertLess(worker.index("Checkpoint per the chosen policy"),
-                        worker.index("evidence add"))
+        worker = _role_text("worker")
+        self.assertLess(worker.index("Feasibility preflight"),
+                        worker.index("Claim the lease before work"))
+        self.assertLess(worker.index("Claim the lease before work"),
+                        worker.index("Choose checkpoint policy at preflight"))
+        self.assertLess(worker.index("Claim the lease before work"),
+                        worker.index("Checkpoint after completed steps"))
         self.assertIn("Stop at the named gate", worker)
-        inspector = k.ROLE_CONTRACTS["inspector"]["soul_block"]
-        self.assertLess(inspector.index("Verify evidence from disk"),
-                        inspector.index("Record the gate only"))
-        self.assertIn("record the gate only", inspector.lower())
+        inspector = _role_text("inspector")
+        self.assertLess(inspector.index("Verify from disk"),
+                        inspector.index("Record only the REVIEWER verdict"))
+        self.assertIn("record only the reviewer verdict", inspector.lower())
 
 
 class MarkerRegistryTests(unittest.TestCase):
@@ -137,7 +140,7 @@ class MarkerRegistryTests(unittest.TestCase):
         self.assertIn("orchestrator", [r["role"] for r in rows])
         res = run_cli("roles", "show", "--role", "orchestrator", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Orchestrator:", res.stdout)
+        self.assertIn("Role file: kranial/roles/orchestrator.md", res.stdout)
 
 
 class DbSafetyTests(unittest.TestCase):

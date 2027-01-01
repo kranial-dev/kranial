@@ -45,24 +45,24 @@ class LegacyMigrationTests(unittest.TestCase):
         self.target.write_bytes(text.encode("utf-8"))
 
     def test_template_flags_and_consult_standard(self):
-        worker = m.STANDARD_ROLE_TEMPLATES["worker"]
-        self.assertIn("Checkpoint per the chosen policy, never "
-                      "mid-step and never before compaction", worker)
+        # Retargeted: role files are the authority; hash = file sha256.
+        import pathlib as _pl
+        def _rt(name):
+            return _pl.Path(__file__).resolve().parents[1].joinpath(
+                "kranial", "roles", f"{name}.md").read_text(encoding="utf-8")
+        worker = _rt("builder")
+        self.assertIn("Checkpoint after completed steps only, never mid-step", worker)
         self.assertNotIn("before any long", worker)
-        self.assertNotIn("before compaction", worker.split("never ")[0])
-        gate = m.STANDARD_ROLE_TEMPLATES["gatekeeper"]
+        gate = _rt("gatekeeper")
         self.assertIn("Consult mode (read-only)", gate)
-        self.assertIn("never claim a lease or commit unless ticketed", gate)
-        self.assertIn("stop at the named gate", gate)
-        for role, template in m.STANDARD_ROLE_TEMPLATES.items():
-            self.assertEqual(template, k.ROLE_CONTRACTS[role]["soul_block"], role)
-            self.assertEqual(m.role_template_hash(role), hashlib.sha256(
-                f"role={role}\ntemplate={m.TEMPLATE_VERSION}\n{template}".encode()).hexdigest(), role)
-        # No standard template uses the old before-long-step wording.
-        for template in m.STANDARD_ROLE_TEMPLATES.values():
-            self.assertNotIn("before any long step", template)
-            self.assertNotIn("before every long step", template)
-        self.assertEqual(m.LEGACY_BODY_RELEASE_PREP, SOUL_BLOCK)
+        self.assertIn("claim a lease or commit unless explicitly ticketed", gate)
+        self.assertIn("Final gate is Albert", gate)
+        for name, fname in (("worker", "builder"), ("inspector", "qa"),
+                            ("gatekeeper", "gatekeeper"), ("orchestrator", "orchestrator")):
+            self.assertEqual(m.role_template_hash(name),
+                             hashlib.sha256(_rt(fname).encode("utf-8")).hexdigest(), name)
+            self.assertNotIn("before any long step", _rt(fname))
+        self.assertNotEqual(m.LEGACY_BODY_RELEASE_PREP, m.LEGACY_BODY_A10)
 
     def test_exact_a10_marked_migrates_outside_preserved(self):
         self._write(

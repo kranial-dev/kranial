@@ -26,7 +26,7 @@ def _package_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0a22"
+    return "0.1.0a23"
 
 
 def cmd_poll(args):
@@ -552,6 +552,9 @@ def build_parser():
     a = pr_sub.add_parser("env", help="print KRANIAL_HOME/KRANIAL_DB for a project home")
     a.set_defaults(fn=cmd_project_env)
     a.add_argument("--home", required=True, help="project home created by `kranial project setup`")
+
+    from .render_cli import register_render
+    register_render(sub)
 
     cl = sub.add_parser("cleanup", help="preview-first inventory cleanup (archive/delete)")
     cl_sub = cl.add_subparsers(dest="cleanup_cmd", required=True)

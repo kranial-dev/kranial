@@ -1,0 +1,42 @@
+# DRAFT inventory for Step 2 — values copied from code, not yet validated schema.
+
+[first_run]
+# setup.py:13-36, 72-119 — non-interactive runs never block on stdin.
+# Ask gatekeeper name (default "HUMAN", lifecycle.py:34) and lease TTL
+# (default 900) only on a tty; --gatekeeper / --lease-ttl-seconds win.
+ask_gatekeeper_on_tty = true
+ask_lease_ttl_on_tty = true
+# owner: policy.toml [gates] default_gatekeeper
+# gatekeeper_default = "HUMAN"
+# owner: policy.toml [lease] default_ttl_seconds
+# lease_ttl_default_seconds = 900
+# setup.py:119 — guidance text: silent job answer + 300s buffer, else 900
+# owner: policy.toml [lease] silent_job_buffer_seconds
+# silent_job_buffer_seconds = 300
+
+[config]
+# config.py:82-107 default_config: generic fresh-install defaults only,
+# no project-specific paths; DB from --db / env / existing config.
+# config.py:113-129 precedence: explicit > env > config > built-in.
+# config.py:96, 163-178 default_holder: --holder > $KRANIAL_DEFAULT_HOLDER
+# > config default_holder > OS user; "unknown" is not a valid holder.
+# config.py:106-107 timezone: system local at setup, recorded in config.
+
+[stack]
+# guided_setup.py:32 LAYER_NAMES; detect.py LAYER_NAMES
+layers = ["harness", "runtime", "endpoint", "engine", "model"]
+# guided_setup.py:150-152 — cloud endpoint default, probe /health, /models, /v1/models
+default_endpoint = "http://localhost:8080"
+probe_paths = ["/health", "/models", "/v1/models"]
+# guided_setup.py:137-140 — ENGINE_NO_MODEL: VRAM-sized default from
+# setup --plan seed_profiles, or the 3.04 GiB smoke profile
+smoke_profile_gib = 3.04
+
+[presets]
+# roles.py:425-455 PRESETS / _MODEL_TIERS / PRESET_ORDER (roles.py:774)
+# Order: solo, small, large, custom. Tiers are VRAM-shorthand model picks
+# (e.g. roles.py:448 ">=20 GiB": Qwen3-32B Q4_K_M) — values stay in code
+# in Step 1; move only if Step 2 proves a file need.
+preset_order = ["solo", "small", "large", "custom"]
+# cli.py:470 — roles apply experience choices
+experience_choices = ["novice", "veteran", "solo", "small", "large"]

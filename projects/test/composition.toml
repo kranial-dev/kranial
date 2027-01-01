@@ -1,0 +1,73 @@
+# Project composition: test only. Replaces packaged seat entries whole, no merge.
+
+[seat."Test Lead"]
+role = "orchestrator-starter"
+project = "test"
+project_home = "D:/Agents/Shared/kranial-projects/test"
+db_path = "D:/Agents/Shared/kranial-projects/test/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/orchestrator.md",
+  "kranial/directions/test-proving-ground.md",
+  "teams/test.md",
+]
+
+[seat."Test Builder"]
+role = "worker"
+project = "test"
+project_home = "D:/Agents/Shared/kranial-projects/test"
+db_path = "D:/Agents/Shared/kranial-projects/test/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/test-proving-ground.md",
+  "deltas/test-builder.md",
+]
+
+[seat."Test QA"]
+role = "inspector"
+project = "test"
+project_home = "D:/Agents/Shared/kranial-projects/test"
+db_path = "D:/Agents/Shared/kranial-projects/test/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/qa.md",
+  "kranial/directions/test-proving-ground.md",
+  "deltas/test-qa.md",
+]
+
+[seat."Test Gatekeeper"]
+role = "gatekeeper"
+project = "test"
+project_home = "D:/Agents/Shared/kranial-projects/test"
+db_path = "D:/Agents/Shared/kranial-projects/test/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/gatekeeper.md",
+  "kranial/directions/test-proving-ground.md",
+  "deltas/test-gatekeeper.md",
+]
+
+[seat."Test Subject 1"]
+role = "worker"
+project = "test"
+project_home = "D:/Agents/Shared/kranial-projects/test"
+db_path = "D:/Agents/Shared/kranial-projects/test/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/test-proving-ground.md",
+  "deltas/test-subject.md",
+]
+
+[seat."Test Subject 2"]
+role = "worker"
+project = "test"
+project_home = "D:/Agents/Shared/kranial-projects/test"
+db_path = "D:/Agents/Shared/kranial-projects/test/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/test-proving-ground.md",
+  "deltas/test-subject.md",
+]

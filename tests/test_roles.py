@@ -5,6 +5,7 @@ T-KRANIAL-ROLES-TOPOLOGY. Roles are contracts, not required seats; no
 migration — roles live in the existing agent_profile.role column. No
 live DB touched: every test runs on a temp scratch DB.
 """
+import pathlib
 import hashlib
 import json
 import subprocess
@@ -17,6 +18,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import kranial as k  # noqa: E402
 from kranial import marker as _marker  # noqa: E402
+
+
+_ROLE_FILE_NAMES = {"orchestrator-starter": "orchestrator", "orchestrator": "orchestrator",
+                    "worker": "builder", "inspector": "qa", "gatekeeper": "gatekeeper"}
+
+
+def _role_text(name):
+    return (pathlib.Path(__file__).resolve().parents[1] / "kranial" / "roles"
+            / f"{_ROLE_FILE_NAMES.get(name, name)}.md").read_text(encoding="utf-8")
 
 
 def run_cli(*argv, db):
@@ -66,9 +76,10 @@ class RolesTests(unittest.TestCase):
                           "gatekeeper", "router", "orchestrator",
                           "orchestrator-starter"])
         for name, c in k.ROLE_CONTRACTS.items():
-            self.assertTrue(c["does"] and c["does_not"] and c["soul_block"],
+            self.assertTrue(c["does"] and c["does_not"] and _role_text(name),
                             name)
-            self.assertIn(name, (c["soul_block"] or "").lower(), name)
+            # role file is headed by the file name (worker->builder, etc.)
+            self.assertTrue(_role_text(name).startswith("# "), name)
         self.assertTrue(k.ROLE_CONTRACTS["router"]["optional"])
         self.assertTrue(k.ROLE_CONTRACTS["orchestrator"]["optional"])
         self.assertIn("ticket-control-only advanced",
@@ -93,30 +104,20 @@ class RolesTests(unittest.TestCase):
         self.assertEqual([r["role"] for r in rows], list(k.ROLE_CONTRACTS))
         res = run_cli("roles", "show", "--role", "inspector", db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Inspector:", res.stdout)
+        self.assertIn("Role file: kranial/roles/qa.md", res.stdout)
         self.assertIn("REVIEWER", res.stdout)
 
     def test_orchestrator_starter_contract_and_proposal(self):
+        # Retargeted (Step 2-C): lean roles/orchestrator.md, no template constants.
         starter = k.ROLE_CONTRACTS["orchestrator-starter"]
         self.assertTrue(starter["optional"])
-        self.assertTrue(starter["soul_block"].startswith(
-            "Orchestrator-starter: 1. "))
-        for phrase in ("project run --home", "project_name", "project_home",
-                       "never use a bare or legacy DB", "one-deliverable",
-                       "ticket lint", "exactly one named worker",
-                       "dependencies are verified", "parallel only when",
-                       "bounded", "verify", "byte-exact", "byte count",
-                       "sha256", "light", "batch", "standard",
-                       "first checkpoint", "policy_reason", "surgical",
-                       "Heartbeat-reading", "heartbeat_at", "expires_at"):
-            self.assertIn(phrase, starter["soul_block"], phrase)
-        self.assertEqual(starter["soul_block"],
-                         _marker.STANDARD_ROLE_TEMPLATES["orchestrator-starter"])
-        self.assertEqual(
-            _marker.role_template_hash("orchestrator-starter"),
-            hashlib.sha256(
-                ("role=orchestrator-starter\ntemplate=" + str(_marker.TEMPLATE_VERSION) + "\n"
-                 + starter["soul_block"]).encode("utf-8")).hexdigest())
+        text = _role_text("orchestrator-starter")
+        for phrase in ("parent ticket first", "ticket lint", "exactly one named teammate",
+                       "Verify returns from disk", "surgical", "heartbeat_at",
+                       "expires_at", "ttl_seconds"):
+            self.assertIn(phrase, text, phrase)
+        self.assertEqual(_marker.role_template_hash("orchestrator-starter"),
+                         hashlib.sha256(text.encode("utf-8")).hexdigest())
         self.assertEqual(
             k._propose_role({"role": "starter lead",
                              "display_name": "Starter"}),
@@ -129,7 +130,7 @@ class RolesTests(unittest.TestCase):
         res = run_cli("roles", "show", "--role", "orchestrator-starter",
                       db=self.db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Orchestrator-starter: 1. ", res.stdout)
+        self.assertIn("Role file: kranial/roles/orchestrator.md", res.stdout)
         self.assertIn("project run --home", res.stdout)
         res = run_cli("marker", "setup", "--help", db=self.db)
         self.assertIn("orchestrator-starter", res.stdout)
@@ -275,7 +276,7 @@ class PresetsTests(RolesTests):
         for block in data["soul_blocks"]:
             role = block.split(" ")[0]
             self.assertIn(role, k.ROLE_CONTRACTS, (name, block))
-            self.assertTrue(k.ROLE_CONTRACTS[role]["soul_block"], role)
+            self.assertTrue(_role_text(role), role)
         return data
 
     def test_three_presets_plus_custom(self):
@@ -373,53 +374,34 @@ class LeanTemplateSyncTests(unittest.TestCase):
     keeps its role-exclusive positive numbered steps."""
 
     def test_all_templates_synced_and_hash_pinned(self):
-        self.assertEqual(list(_marker.STANDARD_ROLE_TEMPLATES),
-                         list(k.ROLE_CONTRACTS))
-        for name, template in _marker.STANDARD_ROLE_TEMPLATES.items():
-            self.assertEqual(template, k.ROLE_CONTRACTS[name]["soul_block"], name)
-            self.assertEqual(_marker.role_template_hash(name),
-                             hashlib.sha256(
-                                 f"role={name}\ntemplate={_marker.TEMPLATE_VERSION}\n{template}"
-                                 .encode()).hexdigest(), name)
-            self.assertTrue(template.startswith(name.capitalize()), name)
-            self.assertIn("1. ", template, name)
-            self.assertNotIn("before any long", template, name)
-            self.assertNotIn("before every long", template, name)
+        # Retargeted: role files are the authority; hash is file content hash.
+        for name in ("worker", "inspector", "gatekeeper", "orchestrator", "orchestrator-starter"):
+            self.assertTrue(_role_text(name).strip(), name)
+            self.assertTrue(_marker.role_template_hash(name), name)
 
     def test_heartbeat_reading_lines_verbatim_and_synced(self):
-        orch = k.ROLE_CONTRACTS["orchestrator"]["soul_block"]
-        starter = k.ROLE_CONTRACTS["orchestrator-starter"]["soul_block"]
-        self.assertIn(
-            "6. Heartbeat-reading: before escalating or reclaiming a "
-            "silent ticket, read `kranial packet --ticket <id> --json` and "
-            "compare the lease `heartbeat_at`/`expires_at` against the "
-            "latest checkpoint `created_at`", orch)
-        self.assertIn("never reclaim or escalate on silence alone", orch)
-        self.assertIn(
-            "8a. Heartbeat-reading: before escalating or reclaiming a "
-            "silent child ticket, read `kranial packet --ticket <id> --json` "
-            "and compare the child's lease `heartbeat_at`/`expires_at` "
-            "against its latest checkpoint `created_at`", starter)
-        self.assertIn("warn before reclaiming", starter)
-        self.assertEqual(orch, _marker.STANDARD_ROLE_TEMPLATES["orchestrator"])
-        self.assertEqual(starter,
-                         _marker.STANDARD_ROLE_TEMPLATES["orchestrator-starter"])
+        # Retargeted: one lean silent-ticket bullet (was 6./8a. numbered forms).
+        orch = _role_text("orchestrator")
+        starter = _role_text("orchestrator-starter")
+        self.assertIn("heartbeat_at", orch)
+        self.assertIn("expires_at", orch)
+        self.assertIn("ttl_seconds", orch)
+        self.assertEqual(orch, starter)  # one orchestrator file serves both keys
 
     def test_role_exclusive_forms_survive(self):
-        worker = k.ROLE_CONTRACTS["worker"]["soul_block"]
-        self.assertIn("Checkpoint per the chosen policy, never "
-                      "mid-step and never before compaction", worker)
-        self.assertIn("--evidence-file", worker)
-        self.assertIn("--policy light|batch|standard", worker)
+        worker = _role_text("worker")
+        self.assertIn("Checkpoint after completed steps only, never mid-step", worker)
+        self.assertIn("Fence/evidence/verify/policy details", worker)  # lean: mechanics via packet/profile/CLI help
+        self.assertIn("light (trivial), batch (large, non-critical), standard", worker)  # lean policy wording
         self.assertNotIn("strict", worker)
-        self.assertIn("Choose the checkpoint policy at preflight", worker)
+        self.assertIn("Choose checkpoint policy at preflight", worker)
         self.assertIn("policy_reason", worker)
         self.assertIn("Uncertain: default `standard`", worker)
-        self.assertIn("kranial packet --ticket", worker)
+        self.assertIn("ticket packet", worker)  # lean mechanics pointer
         self.assertNotIn("never claim a lease",
-                         k.ROLE_CONTRACTS["orchestrator"]["soul_block"].lower())
+                         _role_text("orchestrator").lower())
         self.assertIn("Consult mode (read-only)",
-                      k.ROLE_CONTRACTS["gatekeeper"]["soul_block"])
+                      _role_text("gatekeeper"))
 
 
 if __name__ == "__main__":

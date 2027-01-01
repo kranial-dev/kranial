@@ -35,7 +35,7 @@ from .lifecycle import (
 )
 
 SERVER_NAME = "kranial"
-SERVER_VERSION = "0.1.0a22"
+SERVER_VERSION = "0.1.0a23"
 PROTOCOL_VERSION = "2024-11-05"
 
 _FENCE_RE = re.compile(r"fence=(\d+)")
@@ -364,6 +364,11 @@ def _dispatch_claim(args, db, home):
     code, out = _run_cmd(cmd_claim, ns)
     if code not in (0, None):
         return _tool_error(out or "error: claim failed")
+    try:
+        from .lifecycle import seat_check_report as _scr
+        out = out.rstrip() + "\n" + _scr(args["holder"], home=home)
+    except Exception:
+        pass
     match = _FENCE_RE.search(out)
     structured = {"output": out.strip()}
     if match:
@@ -406,6 +411,12 @@ def _dispatch_checkpoint(args, db, home):
     ns.batch_steps_json = (json.dumps(args["batch_steps"])
                            if args.get("batch_steps") else None)
     code, out = _run_cmd(cmd_checkpoint, ns)
+    if out:
+        try:
+            from .lifecycle import seat_check_report as _scr
+            out = out.rstrip() + "\n" + _scr(args["holder"], home=home)
+        except Exception:
+            pass
     return _tool_result(out, is_error=code not in (0, None)) if out else \
         _tool_error("error: checkpoint failed")
 
@@ -571,4 +582,12 @@ def serve(db=None, home=None, *, stdin=None, stdout=None):
 
 
 def cmd_mcp(args):
+    # Session start: apply rendered seat files before serving (best-effort).
+    try:
+        from .render_cli import apply_all_seats
+        for _name, _code in apply_all_seats(
+                getattr(args, "home", None) or ".", getattr(args, "db", None) or ""):
+            print(f"render apply {_name}: exit {_code}", file=sys.stderr)
+    except Exception as _exc:
+        print(f"render apply (session start) skipped: {_exc}", file=sys.stderr)
     raise SystemExit(serve(getattr(args, "db", None), getattr(args, "home", None)))

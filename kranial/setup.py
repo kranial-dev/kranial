@@ -158,6 +158,13 @@ def cmd_setup(args):
     print(f"setup ok: db={db} migrated={applied if applied else 'already up to date'}"
           + (f"; gatekeeper={chosen_gatekeeper}" if chosen_gatekeeper else "")
           + (f"; lease_ttl_seconds={chosen_ttl}" if chosen_ttl else ""))
+    # Session start: apply rendered seat files for registered seats (best-effort).
+    try:
+        from .render_cli import apply_all_seats
+        for _name, _code in apply_all_seats(home, db):
+            print(f"render apply {_name}: exit {_code}")
+    except Exception as _exc:  # setup must not fail on render
+        print(f"render apply skipped: {_exc}")
 
 
 

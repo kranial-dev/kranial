@@ -516,10 +516,29 @@ seats, propose, diff, then `roles apply --dry-run` / `--confirm`
 opt-in. Roles live in `agent_profile.role`; this ticket changed no
 schema, no Soul, and no live DB.
 
-## 7. Deterministic `#kranial` marker patcher
+## 7. File-driven render (current) and `#kranial` marker block
 
-Instead of hand-pasting the Soul pointer, registered seats carry one
-managed block in their target file (`Souls.md` or `AGENTS.md`):
+Seat files are rendered from source files — `kranial/hygiene.md`,
+`kranial/roles/<role>.md`, a direction file, team/worker files, and a
+per-seat delta — assembled in the order listed in the project home's
+`composition.toml` (whole files only, no inference). Use:
+
+```sh
+kranial render check --seat <name> --home <project-home>
+kranial render diff --seat <name> --home <project-home> --target <seat-file>
+kranial render apply --seat <name> --home <project-home> --target <seat-file> [--dry-run]
+```
+
+`check`/`diff` validate and report only; tool calls (claim, checkpoint)
+report a hash change and never rewrite mid-session. `apply` validates
+first, writes atomically, backs up first (bounded), and updates the
+registry `marker_hash` — whole-file SHA-256 of canonical UTF-8/LF bytes;
+`marker_version` is retired. A bad edit (TOML, Markdown, duplicate,
+budget, unresolved placeholder) keeps last-known-good. Custom roles
+need an explicit `budget_key` or `budget` in the composition entry.
+
+Registered seats also carry one managed block in their target file
+(`Souls.md` or `AGENTS.md`):
 
 ```text
 <!-- #kranial:start version=1 [role=<standard> template=1 template_hash=<sha256>] hash=<sha256> -->
@@ -527,16 +546,13 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
 <!-- #kranial:end -->
 ```
 
-- **Standard role templates only (this Kranial version).** Standardized
-  rollout updates only the standard role templates for this version:
-  `decomposer`, `worker`, `inspector`, `gatekeeper`, `router`,
-  `orchestrator` (`template=1`, text from `ROLE_CONTRACTS`). A standard block's start
-  line carries `role=` + `template=` + `template_hash=` (SHA-256 of
-  `role=<role>\ntemplate=1\n<template text>`) in fixed order after
-  `version=` and before `hash=`; legacy blocks without those fields
-  still parse. Detection is exact: only the 5-token legacy or 8-token
-  role-extended start shapes are valid. Custom templates are a
-  veteran extension, not standardized rollout scope.
+- **Role files, not templates.** A standard block's start line carries
+  `role=` + `template=` + `template_hash=` (SHA-256 of the role file's
+  bytes) in fixed order after `version=` and before `hash=`; legacy
+  blocks without those fields still parse. Detection is exact: only
+  the 5-token legacy or 8-token role-extended start shapes are valid.
+  Custom roles (no role file) are a veteran extension, not standardized
+  rollout scope.
 - **Undefined / custom seats are skipped, never overwritten.** Role
   resolves as `--role` > registered `agent_profile.role` > existing
   block `role=`. If the resolved role is undefined (none) the patch
@@ -559,11 +575,12 @@ managed block in their target file (`Souls.md` or `AGENTS.md`):
   current (no-op) only when declared hash, recomputed hash, body,
   role and template_hash all equal the desired values.
 - **Naming.** `marker_version` is the marker *format* version (`version=1`);
-  `template_version` is the role-template version (`template=2`).
-  `marker show` prints both: `marker_version=<n> (format)` and
+  the `template=` field is a legacy marker field (always 1) and
+  `template_hash` is the role file's content hash. `marker show` prints
+  `marker_version=<n> (format)` and
   `template: <block>/<current> stale|current|unknown`, derived from the
-  target file (no registry rename/migration). Blocks with `template=1`
-  are accepted as stale and migrated to template 2 in place by `patch`
+  target file (no registry rename/migration). Blocks with a stale
+  `template_hash` are accepted and rewritten in place by `patch`
   (outside bytes preserved).
 - **Registry (schema v9).** `agent_profile` holds `db_path`,
   `cli_invocation`, `holder`, `marker_target_path`, and the last-applied

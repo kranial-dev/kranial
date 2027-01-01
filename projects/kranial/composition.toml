@@ -1,0 +1,54 @@
+# Project composition: kranial only. Replaces packaged seat entries whole, no merge.
+
+[seat."Kranial Lead"]
+role = "orchestrator-starter"
+project = "kranial"
+project_home = "D:/Agents/Shared/kranial-projects/kranial"
+db_path = "D:/Agents/Shared/kranial-projects/kranial/data/kranial.sqlite"
+repo = "D:/Agents/Shared/kranial-inspect"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/orchestrator.md",
+  "kranial/directions/kranial-framework.md",
+  "teams/kranial.md",
+  "deltas/kranial-lead.md",
+]
+
+[seat."Kranial Builder"]
+role = "worker"
+project = "kranial"
+project_home = "D:/Agents/Shared/kranial-projects/kranial"
+db_path = "D:/Agents/Shared/kranial-projects/kranial/data/kranial.sqlite"
+repo = "D:/Agents/Shared/kranial-inspect"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+  "kranial/directions/kranial-framework.md",
+  "deltas/kranial-builder.md",
+]
+
+[seat."Kranial QA"]
+role = "inspector"
+project = "kranial"
+project_home = "D:/Agents/Shared/kranial-projects/kranial"
+db_path = "D:/Agents/Shared/kranial-projects/kranial/data/kranial.sqlite"
+repo = "D:/Agents/Shared/kranial-inspect"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/qa.md",
+  "kranial/directions/kranial-framework.md",
+  "deltas/kranial-qa.md",
+]
+
+[seat."Kranial Gatekeeper"]
+role = "gatekeeper"
+project = "kranial"
+project_home = "D:/Agents/Shared/kranial-projects/kranial"
+db_path = "D:/Agents/Shared/kranial-projects/kranial/data/kranial.sqlite"
+repo = "D:/Agents/Shared/kranial-inspect"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/gatekeeper.md",
+  "kranial/directions/kranial-framework.md",
+  "deltas/kranial-gatekeeper.md",
+]

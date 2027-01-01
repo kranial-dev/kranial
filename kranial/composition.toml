@@ -1,0 +1,42 @@
+# Packaged default composition — generic examples only; no fleet names/paths.
+# A project home's composition.toml replaces this whole file (no merge).
+
+[seat."Example Orchestrator"]
+role = "orchestrator-starter"
+project = "example"
+project_home = "EXAMPLE_HOME"
+db_path = "EXAMPLE_HOME/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/orchestrator.md",
+]
+
+[seat."Example Worker"]
+role = "worker"
+project = "example"
+project_home = "EXAMPLE_HOME"
+db_path = "EXAMPLE_HOME/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/builder.md",
+]
+
+[seat."Example QA"]
+role = "inspector"
+project = "example"
+project_home = "EXAMPLE_HOME"
+db_path = "EXAMPLE_HOME/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/qa.md",
+]
+
+[seat."Example Gatekeeper"]
+role = "gatekeeper"
+project = "example"
+project_home = "EXAMPLE_HOME"
+db_path = "EXAMPLE_HOME/data/kranial.sqlite"
+files = [
+  "kranial/hygiene.md",
+  "kranial/roles/gatekeeper.md",
+]

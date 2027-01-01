@@ -45,63 +45,27 @@ from pathlib import Path
 from .timeutil import SGT as _SGT, now_sgt
 
 MARKER_VERSION = 1
-TEMPLATE_VERSION = 2
+TEMPLATE_VERSION = 1  # legacy marker field only; content hash is the version
 START_PREFIX = "<!-- #kranial:start "
 END_MARKER = "<!-- #kranial:end -->"
 LOCAL_VARIABLE_KEYS = ("db_path", "cli_invocation", "holder",
                        "seat_id", "target_path")
-
-INJECTION_TEXT = (
-    "Kranial: on every ticket, claim your lease first, then check the ticket "
-    "packet and original instructions. Preflight feasibility against context "
-    "and tools; if the ticket cannot fit or tools are missing, stop before "
-    "work and ask to re-scope or issue better tools. If explicitly resuming, "
-    "continue from the last checkpoint hash and next step. If fresh, checkpoint "
-    "after every completed step, record evidence with hash, continue "
-    "immediately, and stop only at the named gate or deliverable. Retrieve "
-    "checkpoints in bounded pages; never dump the whole ticket or DB into "
-    "context."
-)
-# Check-first variant for roles that never claim a lease themselves
-# (orchestrator, router, gatekeeper): same body as INJECTION_TEXT, only
-# the opening priming differs. Their role template supplies the positive
-# first step (check packet / one named worker / decide the gate).
-INJECTION_TEXT_NO_CLAIM = (
-    "Kranial: on every ticket, check the ticket packet and original "
-    "instructions first. Preflight feasibility against context and tools; "
-    "if the ticket cannot fit or tools are missing, stop before work and "
-    "ask to re-scope or issue better tools. If explicitly resuming, "
-    "continue from the last checkpoint hash and next step. If fresh, "
-    "checkpoint after every completed step, record evidence with hash, "
-    "continue immediately, and stop only at the named gate or deliverable. "
-    "Retrieve checkpoints in bounded pages; never dump the whole ticket or "
-    "DB into context."
-)
 CLAIM_FIRST_ROLES = ("decomposer", "worker", "inspector")
-
-
-def injection_text_for_role(role):
-    """Claim-first priming only for claim roles; check-first otherwise.
-
-    No role (legacy / no-role blocks) keeps the claim-first text."""
-    if not role or role in CLAIM_FIRST_ROLES:
-        return INJECTION_TEXT
-    return INJECTION_TEXT_NO_CLAIM
-
-
-TRIGGER_TEXT = (
-    "Fresh chat: if the user's whole message is only a short resume intent "
-    "with no other task content, treat it as dropped-ticket resume only if "
-    "exactly one open, not live-leased ticket exists for this seat; if "
-    "multiple, list and ask; if none, ask what to continue; if lease is live "
-    "elsewhere, warn before reclaiming."
-)
-PROCEDURE_TEXT = (
+LEGACY_MARKER_START = "<!-- kranial-seat-block:v1 -->"
+LEGACY_MARKER_END = "<!-- /kranial-seat-block:v1 -->"
+LEGACY_BODY_A10 = (
+    "Kranial: on every ticket, claim your lease first, checkpoint state before "
+    "any long step or context compaction, record evidence with hash, and stop "
+    "at the named gate — a claim or checkpoint without its hash is not done.\n"
     "Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo "
     "(kranial-dev/kranial, main) before your first claim — lifecycle commands, "
     "checkpoint minimum, evidence/gate/close, contention, resume drill. "
     "If the guide is missing, STOP and report; do not improvise the lifecycle."
 )
+LEGACY_BODY_RELEASE_PREP = LEGACY_BODY_A10 + "\nRelease prep note."  # historical fixture only
+# Templates retired (Step 2-C): role/hygiene text lives in kranial/roles/*.md + hygiene.md;
+# render via kranial/render.py. No template version (content hash is the version).
+
 class MarkerError(Exception):
     """The file/block/variables cannot be patched safely; nothing written."""
 
@@ -115,41 +79,6 @@ class MarkerVariablesMissing(MarkerError):
             "missing pinned local variables: " + ", ".join(self.missing))
 
 
-# Standard role injection templates for this Kranial version only
-# (0.1.0a18). Texts are the ROLE_CONTRACTS soul_block values in
-# kranial/__init__.py (kept in sync by tests/test_marker_patcher.py).
-# Custom templates are a veteran extension, not standardized rollout:
-# a role not listed here is undefined/custom under standardized rollout
-# and its seat is skipped, never overwritten.
-STANDARD_ROLE_TEMPLATES = {
-    "decomposer":  "Decomposer: 1. Take producer intent and the approved method and canon. 2. Split into one-deliverable atomic tickets per `kranial ticket schema`. 3. Run `kranial ticket lint --file <ticket>` until ok:true. 4. Route each ticket to exactly one named worker; no production work, self-approval, or merges. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
-    "worker":  "Worker: 1. Preflight feasibility; stop and ask to re-scope or issue better tools if the ticket cannot fit. Choose the checkpoint policy at preflight, after inspecting the work: `light` (trivial/short; checkpoint at end/milestones only, evidence optional), `batch` (large but non-critical, many micro-steps; record several completed micro-steps per checkpoint with `--batch-steps-json`/`--batch-steps-file`), or `standard` (important/precise/risky/irreversible/handoff-likely; checkpoint each completed step, `--evidence-file` only when a completed step produced an artifact worth proving). Uncertain: default `standard`. Record the chosen policy and reason (`policy`, `policy_reason` in the state) in the first checkpoint. 2. Fresh ticket: claim first: `kranial claim --ticket <id> --holder <seat>` (record expiry and fence). Resume: `kranial packet --ticket <id> --json` or `kranial resume --ticket <id> --reason compaction|dropped-ticket|explicit`. 3. Execute the ticket as written, one deliverable. 4. Checkpoint per the chosen policy, never mid-step and never before compaction, in one call: `kranial checkpoint --ticket <id> --holder <seat> --require-lease --fence <token> --state-file <state.json> --policy light|batch|standard [--evidence-file <path>] [--batch-steps-json <json>|--batch-steps-file <file>]` (hashes computed, lease renewed). Off-checkpoint only: `kranial evidence add --ticket <id> --path <path> --kind <kind> --fence <token>`. Use the fence returned by claim on every write; a stale fence is rejected with no row written, so reclaim and resume first. 5. Stop at the named gate and return for inspection; record no acceptance gate; change no method, recipe, source, or destination. Use forward-slash absolute paths in every ticket; never print environment variables or secrets in diagnostics, tickets, or reports: check presence and length only, values redacted, and escalate on any exposure. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
-    "inspector":  "Inspector: 1. Read the ticket and `kranial packet --ticket <id> --json`; bounded `kranial ticket checkpoints --ticket <id> --limit N` pages. 2. Verify evidence from disk: open each named file, check bytes/sha256 vs its evidence row, run the acceptance check, inspect diffs, tests, and captures; claim is not evidence. 3. Record the gate only: `kranial gate --ticket <id> --gate REVIEWER --inspector <name> --outcome APPROVED|REJECTED|BLOCKED --fence <token from active claim>`; REJECTED names the exact failed check. The gate validates the fence and an unexpired lease, not the claim holder; a stale fence is rejected with no row written. 4. Return fixes to the named worker; fix nothing in an inspection; no same-model approval without independent value. Use forward-slash absolute paths in every ticket; never print environment variables or secrets in diagnostics, tickets, or reports: check presence and length only, values redacted, and escalate on any exposure. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
-    "gatekeeper":  "Gatekeeper (human final gate): 1. Decide the named final gate (canon, method, visual approval, batch, promotion, spending, merge) from inspected evidence only. 2. Record it with `kranial gate --ticket <id> --gate HUMAN --inspector <name> --outcome APPROVED|REJECTED|BLOCKED --verbatim \"<decision, word-for-word, dated>\" [--fence <token from active claim>]`; LEAD only for method sign-off or before a v4 attempt. 3. Hold batch, promotion, and wiring until passed; chat-only decisions did not happen. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing. Consult mode (read-only): method/QA only - tickets, leases, checkpoints via pinned CLI/DB; preflight, challenge assumptions early, never claim a lease or commit unless ticketed; stop at the named gate.",
-    "router":  "Router (optional): 1. One named worker only. 2. Delegate verbatim, changing nothing. 3. Return faithfully, separating the worker's claim from independent verification. Escalate ambiguity, approvals, spending, and conflicts instead of deciding them; routing is not a gate. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.",
-    "orchestrator":  "Orchestrator: 1. Check the atomic packet first (fields per `kranial ticket schema`). 2. Run `kranial ticket lint --file <ticket>` and a feasibility check against context and tools; stop before dispatch if the ticket cannot fit or tools are missing. 3. Create or confirm the ticket with `kranial add-ticket --ticket <id> --assignee <named seat> [--instructions \"<verbatim>\"]`, then dispatch to exactly one named worker or decomposer. When a ticket states its own TTL (known generation/sleep work), the worker passes `ttl_seconds` / `--ttl-seconds` on claim and on every heartbeat and checkpoint renewal; state the TTL in the ticket and verify the claim used it — never rely on the 900 s default or `KRANIAL_LEASE_TTL_SECONDS` for a single ticket. 4. Verify the return from disk: `kranial packet --ticket <id> --json`, bounded `kranial ticket checkpoints --ticket <id> --limit N`, evidence, hashes, diffs, and tests against the acceptance check - separate claim from independent verification. 5. Retry at most the ticketed surgical retries (default 3 after the initial attempt, each naming the failed check and what must stay unchanged), then escalate a repeated defect, canon, method, spending, batch, promotion, merge, visual approval, ambiguity, conflict, or secret upward. 6. Heartbeat-reading: before escalating or reclaiming a silent ticket, read `kranial packet --ticket <id> --json` and compare the lease `heartbeat_at`/`expires_at` against the latest checkpoint `created_at`; a fresh heartbeat — `heartbeat_at` within the ticket\'s TTL and the lease unexpired — with no new checkpoint means a long silent step, so leave the ticket alone; only a heartbeat/checkpoint stale beyond the ticket\'s TTL (lease expired) is stalled, so escalate with the packet and checkpoint history — never reclaim or escalate on silence alone. Stop at the named gate: inspector records REVIEWER first and the human records the final gate; the orchestrator records no gate, dispatch and return-check are not a gate, and no production work is executed here. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing. Single marker block, role=orchestrator: router is an optional layer only for complex multi-channel/department setups, not a forced sub-pass; a router records the routing flow in the DB, and the harness transports the ticket.",
-    "orchestrator-starter":  'Orchestrator-starter: 1. Set the project home first: every command runs as `kranial project run --home <project-home> -- kranial <command>` with the project DB under <project-home>/data/kranial.sqlite; put project_name and project_home in every ticket packet, and never use a bare or legacy DB. 2. Parent ticket first, before decomposing: if the order is multi-step, delegated to more than one worker or with dependent steps, irreversible, or likely to outlive one context, create a parent ticket first (assignee: your own seat, status OPEN) and store the order verbatim with `kranial add-ticket --ticket <parent-id> --assignee <your seat> --instructions-file <order file>`; the CLI computes and stores its SHA-256. Record your interpretation only in the parent checkpoint state, never in the original-instructions field and never overwriting it. Before creating a parent, check for an existing open parent for this seat with the same order hash: resume that parent instead of duplicating it, and list-and-ask if more than one open parent matches or is open. Casual chat with no dispatch, gate, or handoff stays unticketed. Every child ticket carries the parent ticket ID in its packet text and in its --instructions first line `Parent ticket: <parent-id>`, and in its first checkpoint state as `parent_ticket_id`. 3. Coordination lease: Claim the coordination lease on your parent ticket only. Child tickets belong to workers; never claim them, never execute their work. Use the fence from the claim on every parent checkpoint, heartbeat before expiry, and warn before reclaiming a lease held live elsewhere; one active thread per seat on a shared working copy, same-seat tickets sequentially. 4. Decompose intent into atomic, one-deliverable tickets per `kranial ticket schema` (assignee, attempt, working folder, exact inputs, deliverable, constraints, prior failures, must-remain-unchanged, acceptance check, named gate); run `kranial ticket lint --file <ticket>` until ok:true and a feasibility check against context and tools, stopping before dispatch if it cannot fit or tools are missing. 5. Select exactly one named worker seat by skill and folder access, never substituting and never inventing a seat; dispatch dependents only after their dependencies are verified, and run tickets in parallel only when they are independent (distinct tickets, files, and resources). Log assumptions in the parent checkpoint before dispatch; ask before dispatch only when a missing detail changes scope, cost, or irreversibility, otherwise proceed on the logged assumption where it can be corrected at the gate. When a ticket states its own TTL (known generation/sleep work), the worker passes `ttl_seconds` / `--ttl-seconds` on claim and on every heartbeat and checkpoint renewal; state the TTL in the ticket and verify the claim used it — never rely on the 900 s default or `KRANIAL_LEASE_TTL_SECONDS` for a single ticket. 6. Verify every return from disk: `kranial packet --ticket <id> --json`, bounded `kranial ticket checkpoints --ticket <id> --limit N`, `kranial verify --ticket <id>`, and evidence hashes, diffs, and tests against the acceptance check; a byte-exact check means byte count plus a tool-computed sha256 when the spec pins format, hash, or size. A worker never approves its own evidence; separate claim from independent verification. 7. Recommend a checkpoint policy to each worker at dispatch - `light` (trivial/short), `batch` (large, non-critical, many micro-steps), or `standard` (important/precise/risky/irreversible/handoff-likely) - uncertain means `standard`; the worker records policy and policy_reason in its first checkpoint. Checkpoint the parent after every completed decomposition decision, dispatch, verification, assumption, and clarification, with child ticket IDs and the next step, completed steps only, never mid-step and never before compaction; checkpoint that a gate was reached and, once relayed, that the verdict was received. Record a gate row only from an actual relayed verdict, verbatim, never invented and never as your own decision. 8. Escalate, deciding nothing yourself: canon, method, batches, spending, merges, publishing, visual/canary approval, DB migration or splitting, seat creation or removal, ambiguity, conflict, and secrets. Stop at the named gate: the inspector records REVIEWER first and the final gate is human; record no gate yourself. 8a. Heartbeat-reading: before escalating or reclaiming a silent child ticket, read `kranial packet --ticket <id> --json` and compare the child\'s lease `heartbeat_at`/`expires_at` against its latest checkpoint `created_at`; a fresh heartbeat — `heartbeat_at` within that ticket\'s TTL and the lease unexpired — with no new checkpoint means a long silent step, so leave it alone and warn before touching any lease held live elsewhere; only a heartbeat/checkpoint stale beyond the ticket\'s TTL (lease expired) is stalled, so escalate with the packet and checkpoint history and warn before reclaiming — never reclaim or escalate on silence alone. Retry only ticketed surgical retries (default 3 after the initial attempt), each naming the failed check and what must stay unchanged. Use forward-slash absolute paths in every ticket, and never print environment variables or secrets in diagnostics, tickets, or reports: check presence and length only, values redacted, and escalate on any exposure. On resume, read the open parent only: verbatim order, latest checkpoint, and next step via a bounded packet; the parent closes at the human gate on completion and its lease auto-releases on close. Invent nothing: omit or use null for unknown hash, path, or evidence values; hashes come only from tools that compute them from file bytes; acceptance is a check or criterion unless a source hash is pinned from evidence; escalate when a required tool is missing.',
-}
-
-
-# Legacy a10 boilerplate variants (exact standard forms found in repo
-# history at/before 7387572 and in the prepared release-prep work).
-# Bodies are LF-joined, without surrounding marker lines; the
-# marker-delimited forms wrap the body in the legacy
-# kranial-seat-block markers. Anything not byte-exact (after CRLF
-# normalisation) is modified/custom and is never migrated.
-LEGACY_MARKER_START = "<!-- kranial-seat-block:v1 -->"
-LEGACY_MARKER_END = "<!-- /kranial-seat-block:v1 -->"
-LEGACY_BODY_A10 = (
-    "Kranial: on every ticket, claim your lease first, checkpoint state before "
-    "any long step or context compaction, record evidence with hash, and stop "
-    "at the named gate \u2014 a claim or checkpoint without its hash is not done.\n"
-    "Procedure: read KRANIAL_SEAT_GUIDE.md in the kranial repo "
-    "(kranial-dev/kranial, main) before your first claim \u2014 lifecycle commands, "
-    "checkpoint minimum, evidence/gate/close, contention, resume drill. "
-    "If the guide is missing, STOP and report; do not improvise the lifecycle."
-)
-LEGACY_BODY_RELEASE_PREP = INJECTION_TEXT + "\n" + TRIGGER_TEXT + "\n" + PROCEDURE_TEXT
 LEGACY_VARIANTS = [
     {"id": "a10-marked", "body": LEGACY_BODY_A10, "marked": True,
      "sources": ["kranial/guided_setup.py SOUL_BLOCK at de8faec..7387572",
@@ -242,16 +171,12 @@ def _nearest_legacy_diff(data):
 
 
 def is_standard_role(role):
-    return bool(role) and role in STANDARD_ROLE_TEMPLATES
+    return _role_file_text(role) is not None if role else False
 
 
 def role_template_hash(role):
-    """Hash over the standard template definition only."""
-    if not is_standard_role(role):
-        raise MarkerError(f"no standard role template for role {role!r}")
-    return hashlib.sha256(
-        f"role={role}\ntemplate={TEMPLATE_VERSION}\n"
-        f"{STANDARD_ROLE_TEMPLATES[role]}".encode("utf-8")).hexdigest()
+    text = _role_file_text(role)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
 
 
 def validate_variables(variables):
@@ -281,20 +206,36 @@ def validate_variables(variables):
     return out
 
 
+_ROLE_FILE_NAMES = {"orchestrator-starter": "orchestrator", "orchestrator": "orchestrator",
+                    "worker": "builder", "inspector": "qa", "gatekeeper": "gatekeeper"}
+
+
+def _role_file_text(role):
+    from pathlib import Path as _P
+    name = _ROLE_FILE_NAMES.get(role, role)
+    path = _P(__file__).with_name("roles") / f"{name}.md"
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def injection_text_for_role(role):
+    """Retired injection priming (Step 2-C): role file text for all roles;
+    claim-first vs check-first is expressed in the role steps themselves."""
+    return _role_file_text(role) or ""
+
+
 def canonical_body(variables):
-    """The exact body text hashed and written between the markers."""
+    """The exact body text hashed and written between the markers.
+
+    Step 2-C: role text comes from kranial/roles/*.md (no template constants)."""
     variables = validate_variables(variables)
-    lines = [injection_text_for_role(variables.get("role")),
-             TRIGGER_TEXT, PROCEDURE_TEXT]
+    lines = []
     if variables.get("role"):
-        if not is_standard_role(variables["role"]):
+        text = _role_file_text(variables["role"])
+        if text is None:
             raise MarkerError(
-                f"role {variables['role']!r} is custom: no standard template "
+                f"role {variables['role']!r} is custom: no role file "
                 "for this Kranial version (veteran extension only)")
-        lines.append(
-            f"Role template (standard, role={variables['role']}, "
-            f"template={TEMPLATE_VERSION}):")
-        lines.append(STANDARD_ROLE_TEMPLATES[variables["role"]])
+        lines.append(text.strip())
     lines.append("Kranial local variables (pinned, version=1):")
     lines += [f"- {key}: {variables[key]}" for key in LOCAL_VARIABLE_KEYS]
     return "\n".join(lines)

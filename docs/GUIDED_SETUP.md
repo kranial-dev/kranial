@@ -60,11 +60,13 @@ seat's `Souls.md` or `AGENTS.md`:
 <!-- #kranial:end -->
 ```
 
-Standardized rollout updates only the standard role templates for
-this Kranial version (`decomposer`, `worker`, `inspector`,
-`gatekeeper`, `router`, `orchestrator`; `template=1`). A standard block's start line
-carries `role=`/`template=`/`template_hash=` in fixed order. Seats
-with an undefined or custom role are skipped untouched
+Current behaviour is file-driven: `kranial render check|diff|apply`
+assembles a seat file from `kranial/hygiene.md`, `kranial/roles/<role>.md`,
+a direction file, and per-seat deltas, in the order listed in the project
+home's `composition.toml`. The marker patcher below is the managed-block
+form of the same idea. A standard block's start line carries
+`role=`/`template=`/`template_hash=` (role-file SHA-256) in fixed order.
+Seats with an undefined or custom role are skipped untouched
 (`skipped-undefined` / `skipped-custom`): custom role/injection is
 a veteran extension, preserved byte-for-byte, never overwritten by
 the standard rollout.
@@ -99,11 +101,10 @@ outside bytes. A modified segment, no boilerplate, or a
 custom/undefined role skips with a diff/reason and no write
 (`skipped-modified` / `skipped-no-boilerplate` / `skipped-custom` /
 `skipped-undefined`); missing variables refuse, never guess.
-Gatekeeper consult mode is standard read-only template text in
-the gatekeeper template itself (no custom overlay): `template_hash`
-covers `role=<role>` + `template=1` + template text only, while
-the body hash covers the full canonical body (pinned lines, role
-template, pinned local variables).
+Gatekeeper consult mode is read-only text in `kranial/roles/gatekeeper.md`
+(no custom overlay): `template_hash` covers the role file's bytes only,
+while the body hash covers the full canonical body (role file, pinned
+local variables).
 
 ## Usage
 

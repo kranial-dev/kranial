@@ -100,6 +100,24 @@ class StructureStep2Tests(unittest.TestCase):
         self.assertEqual(by_id["T-1"]["named_gate"], "NONE")
         self.assertIsNone(by_id["T-1"]["latest_gate_outcome"])
 
+    def test_profile_show_hygiene_rules(self):
+        out = json.loads(self._profile("--json").stdout)
+        rules = out["hygiene"]["rules"]
+        self.assertEqual(len(rules), 7)  # hygiene.md bullets (Step 2-C file authority)
+        joined = "\n".join(rules)
+        self.assertNotIn("{{", joined)  # no raw placeholders in profile show
+        self.assertIn("your pinned CLI/project wrapper", joined)
+        self.assertIn("your project DB", joined)
+        for phrase in ("Run Kranial only through your pinned CLI/project wrapper",
+                       "Never write to the legacy default DB",
+                       "Never print environment variables or secret values",
+                       "Never invent a hash",
+                       "forward-slash absolute paths",
+                       "Heartbeat before lease expiry"):
+            self.assertIn(phrase, joined)
+        text = self._profile().stdout
+        self.assertIn("hygiene rules (authoritative", text)
+
     def test_profile_show_config_gatekeeper_and_secret_redaction(self):
         config = {"project_name": "kranial", "gatekeeper_name": "Albert",
                   "lease_ttl_seconds": 900, "timezone": "Asia/Singapore",
